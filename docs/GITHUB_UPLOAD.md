@@ -91,22 +91,22 @@ npm run build:everything
 构建完成后，主要产物在：
 
 ```text
-release/Komorebi_5.40.1.exe
-release/Komorebi_5.40.1.exe.blockmap
+release/Komorebi_5.40.2.exe
+release/Komorebi_5.40.2.exe.blockmap
 release/latest.yml
 release/win-unpacked/
 ```
 
-如需同时提供免安装版 `.zip`，可将最新的 `release/win-unpacked/` 压缩为 `release/Komorebi_5.40.1_win-x64_portable.zip`（注意不要误上传旧日期的历史压缩包）。如同步发布到 Gitee Releases，因单文件 100 MB 限制，需要分卷并附带合并说明。
+如需同时提供免安装版 `.zip`，可将最新的 `release/win-unpacked/` 压缩为 `release/Komorebi_5.40.2_win-x64_portable.zip`（注意不要误上传旧日期的历史压缩包）。如同步发布到 Gitee Releases，因单文件 100 MB 限制，需要分卷并附带合并说明。
 
 在 GitHub 创建 Release：
 
 1. 进入仓库页面
 2. 点击右侧 `Releases`
 3. 点击 `Draft a new release`
-4. Tag 填 `v5.40.1`
-5. Release title 填 `Komorebi 5.40.1`
-6. 上传 `release/Komorebi_5.40.1.exe`
+4. Tag 填 `v5.40.2`
+5. Release title 填 `Komorebi 5.40.2`
+6. 上传 `release/Komorebi_5.40.2.exe`
 7. 如果要分发工具包，也上传 `tools/ffmpeg.exe`、`tools/ffprobe.exe`、`tools/ncmdump.exe` 和相关 LICENSE 文件
 8. 点击 `Publish release`
 
