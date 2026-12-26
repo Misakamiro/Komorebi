@@ -186,7 +186,11 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 				};
 				file.chunks[taskIndex] = chunk;
 				if (typeof input === 'string') {
-					buffer = (await nodeBridge.getLocalFileChunk(input, offset, chunkSize)).buffer as ArrayBuffer;
+					const localChunk = await nodeBridge.getLocalFileChunk(input, offset, chunkSize);
+					if (!localChunk) {
+						throw new Error(`无法读取本地文件分片: ${input}`);
+					}
+					buffer = localChunk.buffer as ArrayBuffer;
 				} else {
 					const blob = input.slice(offset, offset + chunkSize);
 					buffer = (await blob.arrayBuffer()) as any;
@@ -261,12 +265,12 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 							resolve(0);
 						}
 						worker.onerror = (error) => {
+							hashWorkerRunningList[idleWorkerIndex] = false;
 							reject(`【${notHashedIndex}】哈希计算错误`);
 						}
 						worker.postMessage({ index: notHashedIndex, buffer: file.chunks[notHashedIndex].buffer }, [file.chunks[notHashedIndex].buffer]);
 					});
 				} else {
-					debugger;	// 转锁应当在上面完成，出现在此处不合理
 					await new Promise((resolve) => setTimeout(resolve, 150));	// read 步骤还没读完，转锁
 				}
 				// await new Promise(r => setTimeout(r, 1500));
@@ -372,7 +376,11 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 					if (file.size > memLimit) {
 						// chunk.buffer 已在前一步骤被清除，需要重新读取文件
 						if (typeof input === 'string') {
-							chunk.buffer = (await nodeBridge.getLocalFileChunk(input, offset, chunkSize)).buffer as ArrayBuffer;
+							const localChunk = await nodeBridge.getLocalFileChunk(input, offset, chunkSize);
+							if (!localChunk) {
+								throw new Error(`无法读取本地文件分片: ${input}`);
+							}
+							chunk.buffer = localChunk.buffer as ArrayBuffer;
 						} else {
 							const blob = input.slice(offset, offset + chunkSize);
 							chunk.buffer = (await blob.arrayBuffer()) as any;

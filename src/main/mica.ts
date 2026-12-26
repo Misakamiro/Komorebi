@@ -16,22 +16,25 @@ class BlurWindowManager {
 
     mountEvents() {
         let onWindowShow = () => {
+            if (this.window.isDestroyed()) return;
             this.applyEffect();
             setTimeout(() => {
+                if (this.window.isDestroyed()) return;
                 this.window.hide();
                 this.window.show();
             }, 60);
         }
         this.window.on('show', onWindowShow);
-        this.window.on('close', this.disableEffect);
+        this.window.on('close', () => this.disableEffect());
     }
 
     applyEffect() {
+        if (this.window.isDestroyed()) return;
         osBridge.setBlurBehindWindow(this.window, this.on ? 1 : 0);
     }
 
     enableEffect() {
-        if (this.on) {
+        if (this.on || this.window.isDestroyed()) {
             return;
         }
         this.on = true;
@@ -42,6 +45,13 @@ class BlurWindowManager {
         }
         let retryCount = 0;
         this.marginTimer = setInterval(() => {
+            if (this.window.isDestroyed()) {
+                if (this.marginTimer) {
+                    clearInterval(this.marginTimer);
+                    this.marginTimer = null;
+                }
+                return;
+            }
             try {
                osBridge.setBlurBehindWindow(this.window, 2);
                retryCount++;
@@ -50,11 +60,14 @@ class BlurWindowManager {
                     this.marginTimer = null;
                }
             } catch (error) {
-                clearInterval(this.marginTimer);
-                this.marginTimer = null;
+                if (this.marginTimer) {
+                    clearInterval(this.marginTimer);
+                    this.marginTimer = null;
+                }
             }
         }, 120);
         setTimeout(() => {
+            if (this.window.isDestroyed()) return;
             this.window.hide();
             this.window.show();
         }, 60);
@@ -65,12 +78,16 @@ class BlurWindowManager {
             return;
         }
         this.on = false;
-        osBridge.setBlurBehindWindow(this.window, 0);
         if (this.marginTimer) {
             clearInterval(this.marginTimer);
             this.marginTimer = null;
         }
+        if (this.window.isDestroyed()) {
+            return;
+        }
+        osBridge.setBlurBehindWindow(this.window, 0);
         setTimeout(() => {
+            if (this.window.isDestroyed()) return;
             this.window.hide();
             this.window.show();
         }, 60);

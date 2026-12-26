@@ -9,11 +9,16 @@ import {
 	getKomorebiMediaHints,
 	getKomorebiEffectiveFrameRate,
 	getKomorebiEffectiveGifFps,
-	getKomorebiGifEncodeProfile,
 	getKomorebiOutputDimensions,
 	getKomorebiRecommendedFrameRate,
 	getKomorebiResolutionOptions,
+	defaultKomorebiAmvFrameRate,
+	defaultKomorebiAmvResolution,
+	defaultKomorebiAviFrameRate,
+	defaultKomorebiAviResolution,
+	getKomorebiAmvQualityProfile,
 	komorebiGifMaxFps,
+	isKomorebiAmvFrameRate,
 	isKomorebiAudioFormatAvailable,
 	isKomorebiRemuxContainerAvailable,
 	isKomorebiVideoCodecAvailable,
@@ -21,6 +26,7 @@ import {
 	komorebiAudioFormats,
 	komorebiEncodeSpeeds,
 	komorebiFrameRateOptions,
+	komorebiHardwareEncoders,
 	komorebiNcmFormats,
 	komorebiRemuxContainers,
 	komorebiVideoAspectRatios,
@@ -33,6 +39,7 @@ import {
 	normalizeKomorebiRemuxPreset,
 	normalizeKomorebiVideoPreset,
 } from '@common/komorebiPresets';
+import { estimateKomorebiVideoOutput } from '@common/komorebiEstimator';
 
 const appStore = useAppStore();
 
@@ -41,6 +48,35 @@ const selectedNcmTaskCount = computed(() => [...appStore.selectedTask].filter((i
 const hasVideoExternalAudio = computed(() => appStore.komorebi.video.audioSource === 'external');
 const hasRemuxExternalAudio = computed(() => appStore.komorebi.remux.audioSource === 'external');
 const isGifVideoContainer = computed(() => appStore.komorebi.video.container === 'gif');
+const isAmvVideoContainer = computed(() => appStore.komorebi.video.container === 'amv');
+const lastAppliedVideoSpecialDefaults = ref<{
+	container: 'amv' | 'avi' | null;
+	resolution: KomorebiVideoResolution;
+	frameRate: KomorebiFrameRate;
+}>({
+	container: appStore.komorebi.video.container === 'amv' ? 'amv' : appStore.komorebi.video.container === 'avi' ? 'avi' : null,
+	resolution: appStore.komorebi.video.container === 'amv'
+		? defaultKomorebiAmvResolution
+		: appStore.komorebi.video.container === 'avi'
+			? defaultKomorebiAviResolution
+			: 'source',
+	frameRate: appStore.komorebi.video.container === 'amv'
+		? defaultKomorebiAmvFrameRate as KomorebiFrameRate
+		: appStore.komorebi.video.container === 'avi'
+			? defaultKomorebiAviFrameRate as KomorebiFrameRate
+			: 'auto',
+});
+const lastAppliedRemuxAmvDefaults = ref<{
+	active: boolean;
+	resolution: KomorebiVideoResolution;
+	frameRate: KomorebiFrameRate;
+}>({
+	active: appStore.komorebi.remux.container === 'amv',
+	resolution: defaultKomorebiAmvResolution,
+	frameRate: defaultKomorebiAmvFrameRate as KomorebiFrameRate,
+});
+const lastVideoContainer = ref(appStore.komorebi.video.container);
+const lastRemuxContainer = ref(appStore.komorebi.remux.container);
 const isVideoStream = (stream: StreamInfo) => `${stream.type || ''}`.toLowerCase() === 'video';
 const isAudioStream = (stream: StreamInfo) => `${stream.type || ''}`.toLowerCase() === 'audio';
 const tr = computed(() => {
@@ -94,6 +130,7 @@ const videoCodecOptions = [
 	{ value: 'vp9', label: 'VP9' },
 	{ value: 'mpeg4', label: 'MPEG-4' },
 	{ value: 'gif', label: 'GIF' },
+	{ value: 'amv', label: 'AMV' },
 ] as const;
 const videoContainerOptions = computed(() => komorebiVideoContainers.map((item) => ({
 	...item,
@@ -137,6 +174,7 @@ const getVideoPresetKey = (preset?: Partial<KomorebiVideoPreset>) => {
 		preset.resolution || 'source',
 		preset.frameRate || preset.gifFps || 'auto',
 		preset.encodeSpeed || 'balanced',
+		preset.hardwareEncoder || 'auto',
 	].join('|');
 };
 const currentVideoPresetKey = computed(() => getVideoPresetKey(currentVideoPreset.value));
@@ -146,6 +184,7 @@ const appliedVideoPresetKey = computed(() => {
 		? getVideoPresetKey(normalizeKomorebiVideoPreset(preset as any))
 		: '';
 });
+const currentTaskCpuFallback = computed(() => !!firstSelectedTask.value?.after?.extra?.komorebiCpuFallbackTried);
 const isResolutionAboveSource = (resolution: KomorebiVideoResolution, aspectRatio = 'source') => {
 	if (resolution === 'source') {
 		return false;
@@ -195,6 +234,44 @@ const encodeSpeedOptions = computed(() => komorebiEncodeSpeeds.map((item) => ({
 			? tr.value.options.encodeSpeedLow
 			: tr.value.options.encodeSpeedBalanced,
 })));
+const availableHardwareEncoders = computed<string[]>(() => appStore.currentServer?.data.ffmpegInfo?.availableHardwareEncoders || []);
+const isHardwareProbeReady = computed(() => (
+	Array.isArray(appStore.currentServer?.data.ffmpegInfo?.availableHardwareEncoders)
+	&& !appStore.currentServer?.data.ffmpegInfo?.scanning
+));
+const hardwareEncoderOptions = computed(() => {
+	const codec = currentVideoPreset.value.codec;
+	const supportsHwCodec = codec === 'h264' || codec === 'hevc' || codec === 'av1';
+	const detected = new Set(availableHardwareEncoders.value);
+	const probeReady = isHardwareProbeReady.value && supportsHwCodec;
+	const vendorSuffix: Record<string, string> = {
+		nvidia: 'nvenc',
+		intel: 'qsv',
+		amd: 'amf',
+	};
+	return komorebiHardwareEncoders.map((item) => {
+		const baseLabel = item.value === 'auto'
+			? tr.value.options.hardwareEncoderAuto
+			: item.value === 'nvidia'
+				? tr.value.options.hardwareEncoderNvidia
+				: item.value === 'intel'
+					? tr.value.options.hardwareEncoderIntel
+					: item.value === 'amd'
+						? tr.value.options.hardwareEncoderAmd
+						: tr.value.options.hardwareEncoderCpu;
+		if (!probeReady || item.value === 'auto' || item.value === 'cpu') {
+			return { ...item, label: baseLabel, disabled: false };
+		}
+		const encName = `${codec}_${vendorSuffix[item.value]}`;
+		const isAvailable = detected.has(encName);
+		return {
+			...item,
+			label: `${baseLabel} (${isAvailable ? tr.value.options.hardwareEncoderDetected : tr.value.options.hardwareEncoderUnavailable})`,
+			disabled: !isAvailable && appStore.komorebi.video.hardwareEncoder !== item.value,
+		};
+	});
+});
+const isHardwareEncoderSupported = computed(() => ['h264', 'hevc', 'av1'].includes(currentVideoPreset.value.codec));
 const formatFpsValue = (fps?: number) => {
 	if (!Number.isFinite(fps) || !fps) {
 		return '';
@@ -212,6 +289,23 @@ const buildFrameRateOptions = (mode: 'video' | 'remux') => {
 	const sourceFps = videoSourceFps.value;
 	const sourceFpsText = formatFpsValue(sourceFps);
 	const isAboveSource = (fps: unknown) => isFrameRateAboveSource(fps, sourceFps);
+	const isAmvContainer = mode === 'video'
+		? currentVideoPreset.value.container === 'amv'
+		: currentRemuxPreset.value.container === 'amv';
+	if (isAmvContainer) {
+		const amvAutoFrameRate = mode === 'video'
+			? getKomorebiAmvQualityProfile(currentVideoPreset.value.quality).frameRate
+			: defaultKomorebiAmvFrameRate;
+		return komorebiFrameRateOptions.map((item) => ({
+			...item,
+			label: item.value === 'auto'
+				? `${tr.value.options.frameRateAuto} (${amvAutoFrameRate} FPS)`
+				: typeof item.value === 'number' && !isKomorebiAmvFrameRate(item.value)
+					? `${item.label} (${tr.value.options.frameRateLimited(amvAutoFrameRate)})`
+					: item.label,
+			disabled: typeof item.value === 'number' && !isKomorebiAmvFrameRate(item.value),
+		}));
+	}
 	if (mode === 'video' && isGifVideoContainer.value) {
 		const autoFps = getKomorebiRecommendedFrameRate(currentVideoPreset.value, videoSourceFps.value, 'video');
 		return komorebiFrameRateOptions.map((item) => ({
@@ -314,91 +408,7 @@ const getRatioText = (sourceSize: number, outputSize: number, actual = false) =>
 	}
 	return actual ? tr.value.estimate.actualFlat : tr.value.estimate.flat;
 };
-const clampNumber = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
-const codecEfficiency = (codec: string) => {
-	const normalized = codec.toLowerCase();
-	if (/av1/.test(normalized)) return 1.85;
-	if (/hevc|h265|x265/.test(normalized)) return 1.55;
-	if (/vp9/.test(normalized)) return 1.35;
-	if (/h264|avc|x264/.test(normalized)) return 1;
-	if (/mpeg4|mp4v/.test(normalized)) return 0.62;
-	if (/mpeg|h263|wmv|vc1|flv/.test(normalized)) return 0.5;
-	return 0.86;
-};
-const targetReferenceKbps = (codec: string, quality: number) => {
-	const q = clampNumber(quality, 1, 4);
-	const table: Record<string, Record<number, number>> = {
-		av1: { 1: 2800, 2: 1750, 3: 1100, 4: 680 },
-		hevc: { 1: 3400, 2: 2200, 3: 1400, 4: 860 },
-		vp9: { 1: 3800, 2: 2400, 3: 1550, 4: 950 },
-		h264: { 1: 5200, 2: 3400, 3: 2150, 4: 1320 },
-		mpeg4: { 1: 6800, 2: 4500, 3: 2850, 4: 1750 },
-	};
-	const key = codec === 'av1' || codec === 'hevc' || codec === 'vp9' || codec === 'h264' || codec === 'mpeg4'
-		? codec
-		: 'h264';
-	return table[key][q] || table.h264[2];
-};
-const qualitySourceFactor = (quality: number) => ({ 1: 0.92, 2: 0.62, 3: 0.42, 4: 0.28 } as Record<number, number>)[quality] || 0.62;
-const sceneBitrateFactor = (scene: string) => {
-	if (scene === 'anime') return 0.86;
-	if (scene === 'screen') return 0.78;
-	return 1;
-};
-const estimateGifBytes = (
-	duration: number,
-	sourceBytes: number,
-	sourceKbps: number,
-	targetPixels: number,
-	quality: number,
-	scene: string,
-	fps: number,
-) => {
-	const frames = Math.max(1, duration * fps);
-	const bytesPerPixelFrame: Record<number, number> = { 1: 0.019, 2: 0.012, 3: 0.008, 4: 0.0052 };
-	const sceneFactor = scene === 'screen' ? 0.72 : scene === 'anime' ? 0.82 : 1;
-	const sourceComplexity = clampNumber(sourceKbps / 3500, 0.55, 1.25);
-	const estimatedByFrames = frames * targetPixels * (bytesPerPixelFrame[quality] || 0.012) * sceneFactor * sourceComplexity;
-	const sourceCap: Record<number, number> = { 1: 0.16, 2: 0.095, 3: 0.062, 4: 0.038 };
-	const cap = sourceBytes * (sourceCap[quality] || 0.095);
-	return clampNumber(estimatedByFrames, 128 * 1024, Math.max(512 * 1024, cap));
-};
-const estimateVideoBytes = (
-	duration: number,
-	sourceBytes: number,
-	sourceKbps: number,
-	sourceCodec: string,
-	targetCodec: string,
-	sourcePixels: number,
-	targetPixels: number,
-	sourceFps: number,
-	targetFps: number,
-	quality: number,
-	scene: string,
-	audioKbps: number,
-) => {
-	const pixelRatio = clampNumber(targetPixels / sourcePixels, 0.05, 3);
-	const fpsRatio = clampNumber(targetFps / sourceFps, 0.05, 1.5);
-	const sourceGuidedKbps = sourceKbps
-		* (codecEfficiency(sourceCodec) / codecEfficiency(targetCodec))
-		* Math.pow(pixelRatio, 0.74)
-		* Math.pow(fpsRatio, 0.58)
-		* qualitySourceFactor(quality)
-		* sceneBitrateFactor(scene);
-	const referenceKbps = targetReferenceKbps(targetCodec, quality)
-		* Math.pow(targetPixels / (1920 * 1080), 0.82)
-		* Math.pow(targetFps / 30, 0.55)
-		* sceneBitrateFactor(scene);
-	const sourceDensity = sourceKbps / Math.max(250, referenceKbps * (codecEfficiency(targetCodec) / Math.max(0.5, codecEfficiency(sourceCodec))));
-	const sourceWeight = sourceDensity < 0.65 ? 0.78 : sourceDensity > 1.55 ? 0.45 : 0.62;
-	const rawTargetKbps = sourceGuidedKbps * sourceWeight + referenceKbps * (1 - sourceWeight);
-	const lowerBound = Math.max(120, referenceKbps * 0.22);
-	const upperBound = sourceKbps * (pixelRatio > 1.05 ? 1.7 : quality <= 2 ? 1.18 : 1.02);
-	const targetVideoKbps = clampNumber(rawTargetKbps, Math.min(lowerBound, upperBound), Math.max(lowerBound, upperBound));
-	return Math.max(64 * 1024, (targetVideoKbps + audioKbps) * duration * 1000 / 8);
-};
-
-const estimateVideoSize = computed(() => {
+const estimateVideoDisplay = computed(() => {
 	const input = videoInputInfo.value;
 	const videoPreset = currentVideoPreset.value;
 	currentVideoPresetKey.value;
@@ -409,68 +419,51 @@ const estimateVideoSize = computed(() => {
 		&& actualOutputBytes.value
 		&& sourceBytes;
 	if (canUseActualResult) {
-		return tr.value.estimate.actualSummary(
-			formatSize(actualOutputBytes.value, appStore.frontendSettings.useIEC),
-			formatSize(sourceBytes, appStore.frontendSettings.useIEC),
-			getRatioText(sourceBytes, actualOutputBytes.value, true),
-		);
+		return {
+			text: tr.value.estimate.actualSummary(
+				formatSize(actualOutputBytes.value, appStore.frontendSettings.useIEC),
+				formatSize(sourceBytes, appStore.frontendSettings.useIEC),
+				getRatioText(sourceBytes, actualOutputBytes.value, true),
+			),
+			isLargeGrowth: actualOutputBytes.value! / sourceBytes! >= 1.5,
+		};
 	}
 	if (!input?.duration) {
-		return tr.value.estimate.waiting;
+		return { text: tr.value.estimate.waiting, isLargeGrowth: false };
+	}
+	if (!Number.isFinite(sourceBytes) || !sourceBytes || sourceBytes <= 0) {
+		return { text: tr.value.estimate.unknown, isLargeGrowth: false };
 	}
 	const videoStream = input.streams.find(isVideoStream) as StreamInfo | undefined;
+	const audioStream = input.streams.find(isAudioStream) as StreamInfo | undefined;
 	const { width, height } = parseKomorebiResolution(videoStream?.resolution);
-	const pixels = Math.max(1, width * height);
-	const sourceKbps = sourceBytes * 8 / 1000 / input.duration;
-	if (!Number.isFinite(input.duration) || input.duration <= 0 || !Number.isFinite(sourceKbps) || sourceKbps <= 0) {
-		return tr.value.estimate.unknown;
-	}
-	const sourceCodec = (videoStream?.codec || '').toLowerCase();
-	const targetCodec = videoPreset.container === 'gif' ? 'gif'
-		: videoPreset.codec;
-	const outputDimensions = getKomorebiOutputDimensions(width, height, videoPreset, targetCodec === 'gif' ? 'gif' : 'video');
-	const targetPixels = Math.max(1, outputDimensions.width * outputDimensions.height);
-	if (!Number.isFinite(sourceBytes) || sourceBytes <= 0) {
-		return tr.value.estimate.unknown;
-	}
-	if (targetCodec === 'gif') {
-		const profile = getKomorebiGifEncodeProfile(videoPreset.quality, videoPreset.frameRate || videoPreset.gifFps, videoStream?.fps);
-		const estimatedBytes = estimateGifBytes(input.duration, sourceBytes, sourceKbps, targetPixels, videoPreset.quality, videoPreset.scene, profile.fps);
-		return tr.value.estimate.summary(
-			formatSize(estimatedBytes, appStore.frontendSettings.useIEC),
-			formatSize(sourceBytes, appStore.frontendSettings.useIEC),
-			getRatioText(sourceBytes, estimatedBytes),
-		);
-	}
-	const sourceFps = Number.isFinite(videoStream?.fps) && videoStream!.fps! > 0 ? videoStream!.fps! : undefined;
-	const effectiveSourceFps = sourceFps || 30;
-	const targetFps = videoPreset.frameRate === 'auto'
-		? getKomorebiRecommendedFrameRate(videoPreset, sourceFps, 'video') || effectiveSourceFps
-		: getKomorebiEffectiveFrameRate(videoPreset.frameRate, sourceFps) || effectiveSourceFps;
-	const audioKbps = videoPreset.audioSource === 'none' || videoPreset.container === 'gif' ? 0 : 192;
-	const estimatedBytes = estimateVideoBytes(
-		input.duration,
+	const result = estimateKomorebiVideoOutput({
+		durationSec: input.duration,
 		sourceBytes,
-		sourceKbps,
-		sourceCodec,
-		targetCodec,
-		pixels,
-		targetPixels,
-		effectiveSourceFps,
-		targetFps,
-		videoPreset.quality,
-		videoPreset.scene,
-		audioKbps,
-	);
-	if (!Number.isFinite(estimatedBytes) || estimatedBytes < 0) {
-		return tr.value.estimate.unknown;
+		sourceWidth: width,
+		sourceHeight: height,
+		sourceFps: videoStream?.fps,
+		sourceVideoCodec: videoStream?.codec,
+		sourceVideoBitrateKbps: videoStream?.bitrate,
+		sourceAudioBitrateKbps: audioStream?.bitrate,
+		hasAudio: Boolean(audioStream),
+		preset: videoPreset,
+		availableHardwareEncoders: availableHardwareEncoders.value,
+		forceCpu: currentTaskCpuFallback.value,
+	});
+	if (!result || !Number.isFinite(result.estimatedBytes) || result.estimatedBytes < 0) {
+		return { text: tr.value.estimate.unknown, isLargeGrowth: false };
 	}
-	return tr.value.estimate.summary(
-		formatSize(estimatedBytes, appStore.frontendSettings.useIEC),
-		formatSize(sourceBytes, appStore.frontendSettings.useIEC),
-		getRatioText(sourceBytes, estimatedBytes),
-	);
+	return {
+		text: tr.value.estimate.summary(
+			formatSize(result.estimatedBytes, appStore.frontendSettings.useIEC),
+			formatSize(sourceBytes, appStore.frontendSettings.useIEC),
+			getRatioText(sourceBytes, result.estimatedBytes),
+		),
+		isLargeGrowth: result.isLargeGrowth,
+	};
 });
+const estimateVideoSize = computed(() => estimateVideoDisplay.value.text);
 
 const chooseExternalAudio = async (target: 'video' | 'remux') => {
 	const [file] = await nodeBridge.showOpenDialog({
@@ -568,10 +561,66 @@ watch(
 watch(videoContainerOptions, (items) => {
 	appStore.komorebi.video.container = pickFirstEnabled(items, appStore.komorebi.video.container) as any;
 }, { immediate: true });
-watch(() => appStore.komorebi.video.container, () => {
+watch(() => [appStore.komorebi.video.container, appStore.komorebi.video.quality] as const, () => {
+	const previousVideoContainer = lastVideoContainer.value;
 	const normalized = normalizeKomorebiVideoPreset(appStore.komorebi.video);
+	const currentFrameRate = appStore.komorebi.video.frameRate || appStore.komorebi.video.gifFps || 'auto';
+	if (normalized.container === 'amv') {
+		const amvProfile = getKomorebiAmvQualityProfile(normalized.quality);
+		const switchingToAmv = previousVideoContainer !== 'amv';
+		if (
+			switchingToAmv ||
+			(lastAppliedVideoSpecialDefaults.value.container === 'amv' && appStore.komorebi.video.resolution === lastAppliedVideoSpecialDefaults.value.resolution)
+		) {
+			normalized.resolution = amvProfile.resolution;
+		}
+		if (
+			switchingToAmv ||
+			currentFrameRate === 'auto' ||
+			(lastAppliedVideoSpecialDefaults.value.container === 'amv' && currentFrameRate === lastAppliedVideoSpecialDefaults.value.frameRate)
+		) {
+			normalized.frameRate = amvProfile.frameRate;
+			normalized.gifFps = amvProfile.frameRate;
+		}
+		lastAppliedVideoSpecialDefaults.value = {
+			container: 'amv',
+			resolution: amvProfile.resolution,
+			frameRate: amvProfile.frameRate,
+		};
+	} else if (normalized.container === 'avi') {
+		if (previousVideoContainer !== 'avi') {
+			normalized.resolution = defaultKomorebiAviResolution;
+			normalized.frameRate = defaultKomorebiAviFrameRate;
+			normalized.gifFps = defaultKomorebiAviFrameRate;
+			lastAppliedVideoSpecialDefaults.value = {
+				container: 'avi',
+				resolution: defaultKomorebiAviResolution,
+				frameRate: defaultKomorebiAviFrameRate as KomorebiFrameRate,
+			};
+		}
+	} else if (
+		(previousVideoContainer === 'amv' || previousVideoContainer === 'avi')
+		&& lastAppliedVideoSpecialDefaults.value.container === previousVideoContainer
+	) {
+		if (appStore.komorebi.video.resolution === lastAppliedVideoSpecialDefaults.value.resolution) {
+			normalized.resolution = 'source';
+		}
+		if (currentFrameRate === lastAppliedVideoSpecialDefaults.value.frameRate) {
+			normalized.frameRate = 'auto';
+			normalized.gifFps = 'auto';
+		}
+		lastAppliedVideoSpecialDefaults.value = {
+			container: null,
+			resolution: 'source',
+			frameRate: 'auto',
+		};
+	}
 	appStore.komorebi.video.codec = normalized.codec;
 	appStore.komorebi.video.audioSource = normalized.audioSource;
+	appStore.komorebi.video.frameRate = normalized.frameRate;
+	appStore.komorebi.video.gifFps = normalized.gifFps;
+	appStore.komorebi.video.resolution = normalized.resolution;
+	lastVideoContainer.value = normalized.container;
 }, { immediate: true });
 watch(videoCodecSelectOptions, (items) => {
 	appStore.komorebi.video.codec = pickFirstEnabled(items, appStore.komorebi.video.codec) as any;
@@ -599,6 +648,34 @@ watch(audioFormatOptions, (items) => {
 }, { immediate: true });
 watch(remuxContainerOptions, (items) => {
 	appStore.komorebi.remux.container = pickFirstEnabled(items, appStore.komorebi.remux.container) as any;
+}, { immediate: true });
+watch(() => appStore.komorebi.remux.container, () => {
+	const previousRemuxContainer = lastRemuxContainer.value;
+	const normalized = normalizeKomorebiRemuxPreset(appStore.komorebi.remux);
+	if (normalized.container === 'amv' && previousRemuxContainer !== 'amv') {
+		normalized.resolution = defaultKomorebiAmvResolution;
+		normalized.frameRate = defaultKomorebiAmvFrameRate as KomorebiFrameRate;
+		lastAppliedRemuxAmvDefaults.value = {
+			active: true,
+			resolution: defaultKomorebiAmvResolution,
+			frameRate: defaultKomorebiAmvFrameRate as KomorebiFrameRate,
+		};
+	} else if (previousRemuxContainer === 'amv' && normalized.container !== 'amv' && lastAppliedRemuxAmvDefaults.value.active) {
+		if (appStore.komorebi.remux.resolution === lastAppliedRemuxAmvDefaults.value.resolution) {
+			normalized.resolution = 'source';
+		}
+		if (appStore.komorebi.remux.frameRate === lastAppliedRemuxAmvDefaults.value.frameRate) {
+			normalized.frameRate = 'auto';
+		}
+		lastAppliedRemuxAmvDefaults.value = {
+			active: false,
+			resolution: 'source',
+			frameRate: 'auto',
+		};
+	}
+	appStore.komorebi.remux.frameRate = normalized.frameRate;
+	appStore.komorebi.remux.resolution = normalized.resolution;
+	lastRemuxContainer.value = normalized.container;
 }, { immediate: true });
 watch(ncmFormatOptions, (items) => {
 	appStore.komorebi.ncm.targetFormat = pickFirstEnabled(items, appStore.komorebi.ncm.targetFormat) as any;
@@ -652,8 +729,9 @@ watch(
 		</Transition>
 		<section v-if="appStore.komorebi.workflow === 'video-compress'" class="panel">
 			<Transition name="estimatePulse" mode="out-in">
-				<div class="estimate summary" :key="`${estimateVideoSize}-${interactionPulseKey}`">{{ estimateVideoSize }}</div>
+				<div class="estimate summary" :class="{ warning: estimateVideoDisplay.isLargeGrowth }" :key="`${estimateVideoSize}-${interactionPulseKey}`">{{ estimateVideoSize }}</div>
 			</Transition>
+			<div v-if="estimateVideoDisplay.isLargeGrowth" class="estimate-warning">{{ tr.notes.sizeGrowWarning }}</div>
 			<div class="grid">
 				<label>
 					<span>{{ tr.fields.scene }}</span>
@@ -668,6 +746,13 @@ watch(
 					<select v-model="appStore.komorebi.video.codec" :disabled="isGifVideoContainer" @change="replayInteractionPulse">
 						<option v-for="item in videoCodecSelectOptions" :key="item.value" :value="item.value" :disabled="item.disabled">{{ item.label }}</option>
 					</select>
+				</label>
+				<label :class="{ disabled: !isHardwareEncoderSupported }">
+					<span>{{ tr.fields.hardwareEncoder }}</span>
+					<select v-model="appStore.komorebi.video.hardwareEncoder" :disabled="!isHardwareEncoderSupported" @change="replayInteractionPulse">
+						<option v-for="item in hardwareEncoderOptions" :key="item.value" :value="item.value" :disabled="item.disabled">{{ item.label }}</option>
+					</select>
+					<span v-if="currentTaskCpuFallback" class="cpu-fallback-note">{{ tr.notes.cpuFallback }}</span>
 				</label>
 				<label>
 					<span>{{ tr.fields.quality }}</span>
@@ -712,7 +797,7 @@ watch(
 					<span>{{ tr.fields.audioTrack }}</span>
 					<select v-model="appStore.komorebi.video.audioSource" :disabled="isGifVideoContainer" @change="replayInteractionPulse">
 						<option value="source">{{ tr.options.keepSourceAudio }}</option>
-						<option value="none">{{ tr.options.muteVideo }}</option>
+						<option value="none" :disabled="isAmvVideoContainer">{{ tr.options.muteVideo }}</option>
 						<option value="external">{{ tr.options.useExternalAudio }}</option>
 					</select>
 				</label>
@@ -942,6 +1027,11 @@ watch(
 			opacity: 0.55;
 			transform: translateY(1px);
 		}
+		.cpu-fallback-note {
+			color: #b85c00;
+			font-size: 12px;
+			line-height: 18px;
+		}
 	}
 	input, select {
 		height: 30px;
@@ -1047,7 +1137,23 @@ watch(
 			border: 1px solid hwb(var(--primaryColor) / 0.16);
 			color: var(--44);
 			box-shadow: 0 6px 16px hwb(var(--primaryColor) / 0.06);
+			&.warning {
+				background: rgba(217, 119, 6, 0.11);
+				border-color: rgba(217, 119, 6, 0.38);
+				color: #9a3412;
+				box-shadow: 0 6px 16px rgba(217, 119, 6, 0.10);
+			}
 		}
+	}
+	.estimate-warning {
+		margin: -8px 0 12px;
+		padding: 6px 10px;
+		border-radius: 6px;
+		font-size: 12px;
+		line-height: 18px;
+		background: rgba(217, 119, 6, 0.09);
+		border: 1px solid rgba(217, 119, 6, 0.28);
+		color: #b45309;
 	}
 	.actions {
 		max-width: 1120px;

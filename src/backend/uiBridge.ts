@@ -32,8 +32,28 @@ let wss: WebSocket.Server | null;
 let clients = new Map<string, Client>();
 let ffboxService: FFBoxService | null;
 
-const uploadDir = os.tmpdir() + '/FFBoxUploadCache'; // 文件上传目录
-const downloadDir = os.tmpdir() + '/FFBoxDownloadCache'; // 文件下载目录
+const uploadDir = path.resolve(os.tmpdir(), 'FFBoxUploadCache'); // 文件上传目录
+const downloadDir = path.resolve(os.tmpdir(), 'FFBoxDownloadCache'); // 文件下载目录
+
+export function resolveSafeUploadPath(rawName: unknown, baseDir = uploadDir): string | null {
+	if (typeof rawName !== 'string') {
+		return null;
+	}
+	const trimmed = rawName.trim();
+	if (!trimmed || trimmed.includes('\0') || /[\\/]/.test(trimmed)) {
+		return null;
+	}
+	const baseName = path.basename(trimmed);
+	if (!baseName || baseName === '.' || baseName === '..' || baseName !== trimmed) {
+		return null;
+	}
+	const root = path.resolve(baseDir);
+	const resolved = path.resolve(root, baseName);
+	if (!resolved.startsWith(root + path.sep)) {
+		return null;
+	}
+	return resolved;
+}
 
 const uiBridge = {
 	init(self: FFBoxService): void {
@@ -76,15 +96,16 @@ const uiBridge = {
 			ctx.response.set('Access-Control-Allow-Origin', '*');
 			ctx.response.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 			ctx.response.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-			ctx.response.set('Access-Control-Max-Age', '999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999');
+			ctx.response.set('Access-Control-Max-Age', '86400');
 			if (ctx.request.method === 'OPTIONS') {
 				ctx.response.status = 204;
 				// ctx.response.message = '多 9 余';
 				return;	// 直接返回，不走后续逻辑
 			}
 			if (ctx.path.startsWith('/download')) {
-				const fileBaseName = ctx.query.fileBaseName as string || path.basename(ctx.path);
-				ctx.response.set('Content-Disposition', `attachment; filename="${encodeURI(fileBaseName)}`);
+				const rawBaseName = (ctx.query.fileBaseName as string) || path.basename(ctx.path);
+				const safeBaseName = path.basename(rawBaseName).replace(/["\r\n]/g, '');
+				ctx.response.set('Content-Disposition', `attachment; filename="${encodeURI(safeBaseName)}"`);
 			}
 			try {
 				await next();
@@ -141,8 +162,10 @@ const uiBridge = {
 		});
 
 		const port = +(getSingleArgvValue('--port') || 33269);
-		server.listen(port, '::');
-		log.info(`HTTP/WebSocket 服务开始监听端口 ${port}。`);
+		const rawHost = getSingleArgvValue('--host');
+		const host = typeof rawHost === 'string' && rawHost.trim() ? rawHost.trim() : '127.0.0.1';
+		server.listen(port, host);
+		log.info(`HTTP/WebSocket 服务开始监听 ${host}:${port}。`);
 
 		// 挂载主 WebSocket 服务器相关事件
 		wss.on('connection', mountWebSocketEvents);
@@ -1161,7 +1184,12 @@ function getRouter(): Router {
 		const hashs = ctx.request.body.hashs as Array<string>;
 		const ret: Array<number> = [];
 		for (const hash of hashs) {
-			const filePath = uploadDir + '/' + hash;
+			const filePath = resolveSafeUploadPath(hash);
+			if (!filePath) {
+				ctx.status = 400;
+				ctx.body = { error: 'Invalid hash' };
+				return;
+			}
 			if (fs.existsSync(filePath)) {
 				ret.push(1);
 			} else {
@@ -1207,7 +1235,15 @@ function getRouter(): Router {
 		const file = ctx.request.files.file as any;
 		const body = ctx.request.body;
 		log.info('收到文件', file.originalFilename);
-		const destPath = uploadDir + '/' + body.name;
+		const destPath = resolveSafeUploadPath(body?.name);
+		if (!destPath) {
+			if (file?.filepath) {
+				fs.unlink(file.filepath, () => {});
+			}
+			ctx.status = 400;
+			ctx.body = { error: 'Invalid file name' };
+			return;
+		}
 		try {
 			fs.renameSync(file.filepath, destPath);
 			log.info('文件已缓存至', destPath);

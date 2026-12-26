@@ -41,9 +41,21 @@ const handleSelectAllClick = () => {
 	appStore.taskSelectionModified = false;
 };
 const handleApplyAllClick = () => {
-	const newSet = new Set([...Object.keys(appStore.currentServer.data.tasks).map(Number)]);
-	newSet.delete(-1);
-	appStore.applyParameters('applyToAllTasks', newSet);
+	if (!appStore.currentServer?.data) {
+		return;
+	}
+	if (appStore.komorebiMode === 'normal') {
+		appStore.applyKomorebiNormalPreset('all');
+		return;
+	}
+	const newSet = new Set(
+		Object.keys(appStore.currentServer.data.tasks)
+			.map(Number)
+			.filter((id) => id >= 0 && appStore.currentServer?.data.tasks[id]?.kind !== 'ncm')
+	);
+	if (newSet.size) {
+		appStore.applyParameters('applyToAllTasks', newSet);
+	}
 	appStore.taskSelectionModified = false;
 };
 

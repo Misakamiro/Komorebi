@@ -39,6 +39,7 @@ class ElectronApp {
 	// electronStore: ElectronStore;
 	service: ProcessInstance | null = null;
 	servicePort = 33269;
+	shutdownPromise: Promise<void> | null = null;
 	blockWindowClose = true;
 	isQuitting = false;
 	downloadMap: Map<string, DownloadMap> = new Map();
@@ -75,7 +76,7 @@ class ElectronApp {
 		});
 		// macOS dock 操作相关适配，未验证
 		app.on('activate', () => {
-			if (BrowserWindow.getAllWindows()) {
+			if (BrowserWindow.getAllWindows().length > 0) {
 				this.mainWindow?.focus();
 			} else {
 				this.createMainWindow();
@@ -86,11 +87,14 @@ class ElectronApp {
 			// 但在 macOS 上，主进程退出不会导致 service 退出；在 linux 上，主进程调用了 app.exit() 之后依然会等待 service 退出
 			// 故保险起见主动关闭
 			this.isQuitting = true;
-			void this.shutdownService().finally(() => app.exit());
+			void this.shutdownService().finally(() => app.exit(0));
 		});
-		app.on('before-quit', () => {
+		app.on('before-quit', (event) => {
 			this.isQuitting = true;
-			void this.shutdownService();
+			if (this.service || this.shutdownPromise) {
+				event.preventDefault();
+				void this.shutdownService().finally(() => app.exit(0));
+			}
 		});
 
 		// Set app user model id for windows
@@ -262,7 +266,7 @@ class ElectronApp {
 				.once('listening', () => {
 					tester.close(() => resolve(true));
 				})
-				.listen(port, '::');
+				.listen(port, '127.0.0.1');
 		});
 	}
 
@@ -305,15 +309,14 @@ class ElectronApp {
 			]);
 		}
 		// this.mainWindow.webContents.send('debugMessage', '选出路径', servicePath);
+		if (!servicePath) {
+			throw new Error('KomorebiService executable was not found.');
+		}
 		const service = new ProcessInstance();
 		const port = await this.getAvailableServicePort();
 		this.service = service;
 		this.servicePort = port;
 		return new Promise((resolve, reject) => {
-			if (!servicePath) {
-				reject(new Error('KomorebiService executable was not found.'));
-				return;
-			}
 			let settled = false;
 			const finish = (error?: Error) => {
 				if (settled) {
@@ -355,20 +358,28 @@ class ElectronApp {
 		});
 	}
 
-	private async shutdownService(): Promise<void> {
+	private shutdownService(): Promise<void> {
+		if (this.shutdownPromise) {
+			return this.shutdownPromise;
+		}
 		const service = this.service;
 		if (!service) {
-			return;
+			return Promise.resolve();
 		}
 		this.service = null;
-		try {
-			await service.killTree();
-		} catch (error) {
-			console.warn(`Failed to terminate KomorebiService process tree: ${error}`);
+		this.shutdownPromise = (async () => {
 			try {
-				service.sendSig(9);
-			} catch {}
-		}
+				await service.killTree();
+			} catch (error) {
+				console.warn(`Failed to terminate KomorebiService process tree: ${error}`);
+				try {
+					service.sendSig(9);
+				} catch {}
+			} finally {
+				this.shutdownPromise = null;
+			}
+		})();
+		return this.shutdownPromise;
 	}
 
 	mountIpcEvents(): void {
@@ -416,7 +427,10 @@ class ElectronApp {
 
 		// 打开文件
 		ipcMain.on('openFile', (event, url: string) => {
-			shell.openPath(url);
+			const targetPath = cleanPathInput(String(url ?? ''));
+			if (targetPath) {
+				shell.openPath(targetPath);
+			}
 		});
 
 		// 将包含多行路径的字符串归类为本地文件、本地目录、远程文件的数量统计，及每行的类型
@@ -489,15 +503,24 @@ class ElectronApp {
 				const resultArr: Array<string> = [];
 				const directoriesArr: Array<string> = [];
 				const filesArr: Array<string> = [];
-				const fnd = await fs.readdir(basePath);
+				let fnd: string[] = [];
+				try {
+					fnd = await fs.readdir(basePath);
+				} catch {
+					return { filesArr, directoriesArr, resultArr };
+				}
 				for (const fileName of fnd) {
 					const filePath = path.join(basePath, fileName);
-					const stats = await fs.stat(filePath);
-					if (stats.isFile()) {
-						filesArr.push(fullPath ? filePath : fileName);
-					}
-					if (stats.isDirectory()) {
-						directoriesArr.push(fullPath ? filePath : fileName);
+					try {
+						const stats = await fs.stat(filePath);
+						if (stats.isFile()) {
+							filesArr.push(fullPath ? filePath : fileName);
+						}
+						if (stats.isDirectory()) {
+							directoriesArr.push(fullPath ? filePath : fileName);
+						}
+					} catch {
+						// Ignore broken symlinks or inaccessible entries.
 					}
 				}
 				if (options.mode === 'getFiles') {
@@ -519,13 +542,17 @@ class ElectronApp {
 					resultArr, // 依据选项查找的结果
 				};
 			}
-	
-			const stats = await fs.stat(options.path);
-			if (stats.isFile()) {
-				return undefined;
+
+			try {
+				const stats = await fs.stat(options.path);
+				if (!stats.isDirectory()) {
+					return [];
+				}
+				const result = await dfs(options.path, options.recursive, options.fullPath);
+				return result.resultArr;
+			} catch {
+				return [];
 			}
-			const result = await dfs(options.path, options.recursive, options.fullPath);
-			return result.resultArr;
 		});
 
 		// 获取本地文件属性
@@ -565,15 +592,18 @@ class ElectronApp {
 
 		// 设置任务栏 / dock 进度状态
 		ipcMain.on('setProgressBar', (event, progress: number, options: Electron.ProgressBarOptions | undefined) => {
+			if (!this.mainWindow || this.mainWindow.isDestroyed()) {
+				return;
+			}
 			const mode = options?.mode || 'normal';
 			const safeProgress = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0;
 			if (mode === 'none') {
-				this.mainWindow!.setProgressBar(-1, { mode: 'none' });
-				this.mainWindow!.setTitle(APP_NAME);
+				this.mainWindow.setProgressBar(-1, { mode: 'none' });
+				this.mainWindow.setTitle(APP_NAME);
 				return;
 			}
-			this.mainWindow!.setProgressBar(safeProgress * 0.99 + 0.01, options);
-			this.mainWindow!.setTitle(`${APP_NAME}${['normal', 'paused'].includes(mode) ? ` - ${(safeProgress * 100).toFixed(0)}%` : ''}`);
+			this.mainWindow.setProgressBar(safeProgress * 0.99 + 0.01, options);
+			this.mainWindow.setTitle(`${APP_NAME}${['normal', 'paused'].includes(mode) ? ` - ${(safeProgress * 100).toFixed(0)}%` : ''}`);
 		});
 
 		// 打开开发者工具

@@ -159,6 +159,7 @@ export interface I11n {
 			fields: {
 				scene: string;
 				encoder: string;
+				hardwareEncoder: string;
 				quality: string;
 				container: string;
 				aspectRatio: string;
@@ -198,6 +199,13 @@ export interface I11n {
 				encodeSpeedFast: string;
 				encodeSpeedBalanced: string;
 				encodeSpeedLow: string;
+				hardwareEncoderAuto: string;
+				hardwareEncoderNvidia: string;
+				hardwareEncoderIntel: string;
+				hardwareEncoderAmd: string;
+				hardwareEncoderCpu: string;
+				hardwareEncoderUnavailable: string;
+				hardwareEncoderDetected: string;
 				keepSourceAudio: string;
 				muteVideo: string;
 				useExternalAudio: string;
@@ -236,6 +244,8 @@ export interface I11n {
 				actualFlat: string;
 			};
 			notes: {
+				cpuFallback: string;
+				sizeGrowWarning: string;
 				remux: string;
 				ncm: string;
 			};

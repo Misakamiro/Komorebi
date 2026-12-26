@@ -22,37 +22,59 @@ export function spawnInvoker(command: string, args: ReadonlyArray<string> | unde
 	return new Promise((resolve, reject) => {
 		let process: ChildProcess;
 
+		let settled = false;
+		const finishResolve = (child: ChildProcess) => {
+			if (settled) return;
+			settled = true;
+			resolve(child);
+		};
+		const finishReject = (reason: any) => {
+			if (settled) return;
+			settled = true;
+			reject(reason);
+		};
+
 		function trySpawn(times: number): void {
 			try {
 				process = spawn(command, args || [], options);
-				setTimeout(() => {
+				process.once('spawn', () => {
 					if (process.killed) {
-						reject(ErrorType.DEAD);
+						finishReject(ErrorType.DEAD);
 					} else {
-						resolve(process);
+						finishResolve(process);
 					}
-				}, 0);
-				process.on('error', (e) => {
+				});
+				process.once('error', (e) => {
 					const err = e as any;
+					if (err.code === 'EPERM' && times > 0) {
+						setTimeout(() => {
+							trySpawn(times - 1);
+						}, 0);
+						return;
+					}
 					if (err.code === 'ENOENT') {
-						reject(ErrorType.NON_EXISTENT);
+						finishReject(ErrorType.NON_EXISTENT);
+					} else if (err.code === 'EACCES' || err.code === 'EISDIR' || err.code === 'ENOEXEC') {
+						finishReject(ErrorType.NON_EXECUTABLE);
+					} else if (err.code === 'EPERM') {
+						finishReject(ErrorType.NO_PERMISSION);
 					} else {
-						reject(ErrorType.DEAD);
+						finishReject(ErrorType.DEAD);
 					}
 				});
 			} catch (e: any) {
 				if (e.code === 'EACCES' || e.code === 'EISDIR' || e.code === 'ENOEXEC') {
-					reject(ErrorType.NON_EXECUTABLE);
+					finishReject(ErrorType.NON_EXECUTABLE);
 				} else if (e.code === 'EPERM') {
 					if (times === 0) {
-						reject(ErrorType.NO_PERMISSION);
+						finishReject(ErrorType.NO_PERMISSION);
 					} else {
 						setTimeout(() => {
 							trySpawn(times - 1);
 						}, 0);
 					}
 				} else {
-					reject(ErrorType.DEAD);
+					finishReject(ErrorType.DEAD);
 				}
 			}
 		}

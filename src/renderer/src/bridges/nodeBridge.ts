@@ -53,7 +53,6 @@ const nodeBridge = {
 						} catch (error) {
 							resolve(localStorage.getItem(key));
 						}
-						resolve(localStorage.getItem(key));
 					}
 				});
 			},
@@ -116,7 +115,6 @@ const nodeBridge = {
 						resolve(localStorage.removeItem(key))
 					}
 				});
-				return new Promise((resolve) => resolve(localStorage.removeItem(key)));
 			},
 		}
 	},
@@ -134,8 +132,7 @@ const nodeBridge = {
 	// },
 
 	get os(): 'Windows' | 'Linux' | 'MacOS' | 'Unix' | 'Android' | 'iPadOS' | 'iOS' | 'unknown' {
-		// TODO this.isElectron 不可用
-		if (this.isElectron) {
+		if (this.env === 'electron' && typeof process !== 'undefined' && process.platform) {
 			// electron 环境
 			let platform : NodeJS.Platform = process.platform
 			switch (platform) {
@@ -233,7 +230,10 @@ const nodeBridge = {
 	},
 
 	listItemsInDirectory(path: string, options?: { mode?: 'getFiles' | 'getDirectories', recursive?: boolean, fullPath?: boolean }): Promise<string[]> {
-		return window.jsb?.ipcRenderer.invoke('listItemsInDirectory', { path, ...options });
+		if (!window.jsb?.ipcRenderer) {
+			return Promise.resolve([]);
+		}
+		return window.jsb.ipcRenderer.invoke('listItemsInDirectory', { path, ...options }).then((result) => Array.isArray(result) ? result : []);
 	},
 
 	flashFrame(value = true): void {

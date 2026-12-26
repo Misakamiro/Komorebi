@@ -3,7 +3,7 @@
 这份指南假设项目目录是：
 
 ```text
-C:\Users\misakamiro\Documents\Codex\2026-04-25\files-mentioned-by-the-user-gui-2\Komorebi-FFBox
+E:\视频转换器
 ```
 
 ## 1. 上传前确认
@@ -17,8 +17,9 @@ C:\Users\misakamiro\Documents\Codex\2026-04-25\files-mentioned-by-the-user-gui-2
 - `Komorebi-FFBox-source-*.zip`
 - `Komorebi-FFBox-source-*.zip.b64.txt`
 - `tools/*.exe`
+- `android/`、`_codex_archive/`、`scripts/monitor-komorebi-android.ps1`、`start-adb-monitor.bat`（本地未跟踪的 Android 实验与归档文件，除非明确发布 Android 端，否则不要 `git add .` 一并提交）
 
-这些规则已经写进 `.gitignore`。
+这些构建产物与大文件规则已经写进 `.gitignore`。
 
 `tools/ffmpeg.exe` 和 `tools/ffprobe.exe` 超过 GitHub 单文件 100 MB 限制，不能直接提交。建议发布软件时把它们放到 GitHub Releases 的附件里。
 
@@ -36,7 +37,7 @@ C:\Users\misakamiro\Documents\Codex\2026-04-25\files-mentioned-by-the-user-gui-2
 在 PowerShell 里进入项目目录：
 
 ```powershell
-cd "C:\Users\misakamiro\Documents\Codex\2026-04-25\files-mentioned-by-the-user-gui-2\Komorebi-FFBox"
+cd "E:\视频转换器"
 ```
 
 初始化 Git：
@@ -71,6 +72,15 @@ pnpm install
 pnpm run build:everything
 ```
 
+如果当前 PowerShell 未将 `pnpm` 加入 `PATH`，可直接分步构建：
+
+```powershell
+.\node_modules\.bin\tsc.cmd --noEmit
+node scripts/build-frontend.mjs
+node scripts/build-backend.mjs
+.\node_modules\.bin\electron-builder.cmd
+```
+
 如果你使用 npm：
 
 ```powershell
@@ -78,11 +88,16 @@ npm install
 npm run build:everything
 ```
 
-构建完成后，安装包在：
+构建完成后，主要产物在：
 
 ```text
 release/Komorebi_5.40.1.exe
+release/Komorebi_5.40.1.exe.blockmap
+release/latest.yml
+release/win-unpacked/
 ```
+
+如需同时提供免安装版 `.zip`，可将最新的 `release/win-unpacked/` 压缩为 `release/Komorebi_5.40.1_win-x64_portable.zip`（注意不要误上传旧日期的历史压缩包）。如同步发布到 Gitee Releases，因单文件 100 MB 限制，需要分卷并附带合并说明。
 
 在 GitHub 创建 Release：
 

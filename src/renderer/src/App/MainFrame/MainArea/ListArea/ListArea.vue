@@ -210,7 +210,10 @@ const handleDownloadFFmpegClicked = () => {
 // 新任务加入，滚动到底
 watch(() => tasks.value.length, (newValue, oldValue) => {
 	if (newValue > oldValue) {
-		const elem = taskListRef.value.parentElement;
+		const elem = taskListRef.value?.parentElement;
+		if (!elem) {
+			return;
+		}
 		const elemHeight = elem.getBoundingClientRect().height;
 		if (elem.scrollTop + elemHeight > elem.scrollHeight - elemHeight * 1) {
 			elem.scrollTop = elem.scrollHeight - elem.getBoundingClientRect().height;
@@ -236,7 +239,7 @@ const intersectProps = computed(() => ({ onChange: handleEntry, options: {  } })
 					:task="appStore.currentServer.data.tasks[id]"
 					:id="id"
 					:index="index"
-					:show="isVisible.get(index - 2) || isVisible.get(index + 2) || isVisible.get(index)"
+					:show="isVisible.get(index - 2) || isVisible.get(index - 1) || isVisible.get(index) || isVisible.get(index + 1) || isVisible.get(index + 2)"
 					:ref="bindItemRef"
 					:selected="appStore.selectedTask.has(id)"
 					:should-handle-hover="true"

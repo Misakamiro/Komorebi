@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { TaskStatus, WorkingStatus } from '@common/types';
 import { version } from '@common/constants';
 import { useAppStore } from '@renderer/stores/appStore';
@@ -331,12 +331,15 @@ const handleParaButtonClicked = (index: number) => {
 	selectedPanelIndex.value = index;
 };
 
+let keydownListener: ((event: KeyboardEvent) => void) | undefined;
+let keyupListener: ((event: KeyboardEvent) => void) | undefined;
+
 onMounted(() => {
 	nodeBridge.ipcRenderer?.removeAllListeners('menuItemClicked');
 	nodeBridge.ipcRenderer?.on('menuItemClicked', (event, value: any) => {
 		handleMenuItemClicked(event, value);
 	});
-	const keydownListener = (event: KeyboardEvent) => {
+	keydownListener = (event: KeyboardEvent) => {
 		if (event.key === 'Alt' && appStore.showMenuCenter === 0) {
 			appStore.showMenuCenter = 1;
 		} else if (event.altKey) {
@@ -346,13 +349,27 @@ onMounted(() => {
 			}
 		}
 	};
-	const keyupListener = (event: KeyboardEvent) => {
+	keyupListener = (event: KeyboardEvent) => {
 		if (event.key === 'Alt' && appStore.showMenuCenter === 1 && selectedMenuIndex.value === -1) {
 			appStore.showMenuCenter = 0;
 		}
 	};
 	document.addEventListener('keydown', keydownListener);
 	document.addEventListener('keyup', keyupListener);
+});
+
+onBeforeUnmount(() => {
+	if (keydownListener) {
+		document.removeEventListener('keydown', keydownListener);
+	}
+	if (keyupListener) {
+		document.removeEventListener('keyup', keyupListener);
+	}
+	currentOpenedMenuRef.value?.close();
+	for (const elem of topMenuButtonsMousemoveElems.value) {
+		elem.remove();
+	}
+	topMenuButtonsMousemoveElems.value.splice(0, Number.MAX_SAFE_INTEGER);
 });
 </script>
 

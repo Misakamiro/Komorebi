@@ -29,6 +29,8 @@ export interface FFmpegInfo {
 	muxersCount: number;
 	demuxersCount: number;
 	filtersCount: number;
+	availableHardwareEncoders?: string[];
+	hardwareProbed?: boolean;
 }
 
 // #endregion

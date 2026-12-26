@@ -10,6 +10,15 @@ import IconX from '@renderer/assets/×.svg?component';
 
 const appStore = useAppStore();
 
+const isUndoneTaskStatus = (status: TaskStatus) => [
+	TaskStatus.idle_queued,
+	TaskStatus.paused,
+	TaskStatus.paused_queued,
+	TaskStatus.running,
+	TaskStatus.stopping,
+	TaskStatus.finishing,
+].includes(status);
+
 const serverStyle = computed(() => {
 	const map: {
 		[key: string]: {
@@ -19,7 +28,7 @@ const serverStyle = computed(() => {
 		}
 	} = {};
 	for (const server of appStore.servers) {
-		const hasUndoneWork = server.data.tasks.some((task) => [TaskStatus.idle_queued, TaskStatus.paused, TaskStatus.paused_queued, TaskStatus.running, TaskStatus.stopping, TaskStatus.finishing].includes(task.status));
+		const hasUndoneWork = Object.values(server.data.tasks).some((task) => task && isUndoneTaskStatus(task.status));
 		const obj = {
 			colorStyle: { width: hasUndoneWork ? `${server.data.progress * 100}%` : '0%' },
 			text: server.data.name + (hasUndoneWork ? ` (${(server.data.progress * 100).toFixed(0)}%)` : ''),
@@ -30,15 +39,29 @@ const serverStyle = computed(() => {
 	return map;
 });
 
+const hasCurrentServerUndoneWork = computed(() => {
+	const serverData = appStore.currentServer?.data;
+	if (!serverData) {
+		return false;
+	}
+	return serverData.workingStatus === WorkingStatus.running
+		|| Object.values(serverData.tasks).some((task) => task && isUndoneTaskStatus(task.status));
+});
+
 watch(
-	[() => appStore.currentServerId, () => appStore.currentServer?.data?.progress, () => appStore.currentServer?.data?.workingStatus],
+	[
+		() => appStore.currentServerId,
+		() => appStore.currentServer?.data?.progress,
+		() => appStore.currentServer?.data?.workingStatus,
+		() => hasCurrentServerUndoneWork.value,
+	],
 	() => {
 		const serverData = appStore.currentServer?.data;
 		if (!serverData) {
 			nodeBridge.setProgressBar(0, { mode: 'none' });
 			return;
 		}
-		const hasUndoneWork = serverData.workingStatus === WorkingStatus.running || serverData.tasks.some((task) => [TaskStatus.idle_queued, TaskStatus.paused, TaskStatus.paused_queued, TaskStatus.running, TaskStatus.stopping, TaskStatus.finishing].includes(task.status));
+		const hasUndoneWork = hasCurrentServerUndoneWork.value;
 		const mode = (() => {
 			if (hasUndoneWork) {
 				if (serverData.workingStatus === WorkingStatus.running) {

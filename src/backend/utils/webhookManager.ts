@@ -264,10 +264,9 @@ export class WebhookManager {
 			headers['X-FFBox-Signature'] = `sha256=${this.sign(body, webhook.secret)}`;
 		}
 
+		const controller = new AbortController();
+		const timeoutId = setTimeout(() => controller.abort(), TIMEOUT);
 		try {
-			const controller = new AbortController();
-			const timeoutId = setTimeout(() => controller.abort(), TIMEOUT);
-
 			const response = await fetch(webhook.url, {
 				method: 'POST',
 				headers,
@@ -275,10 +274,11 @@ export class WebhookManager {
 				signal: controller.signal,
 			});
 
-			clearTimeout(timeoutId);
 			return response.ok;
 		} catch (error) {
 			return false;
+		} finally {
+			clearTimeout(timeoutId);
 		}
 	}
 

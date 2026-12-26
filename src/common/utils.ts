@@ -9,11 +9,15 @@ import { deleteNode } from './params/filter';
  * 传入秒数，返回 --:--:--.--
  */
 export function formatTimeToFFmpegStyle(second: number): string {
-	if (!isNaN(second) && second !== -1) {
-		const Hour = Math.floor(second / 3600);
-		const Minute = Math.floor((second - Hour * 3600) / 60);
-		const Second = second - Hour * 3600 - Minute * 60;
-		return ('0' + Hour).slice(-2) + ':' + ('0' + Minute).slice(-2) + ':' + ('0' + Second.toFixed(2)).slice(-5);
+	if (Number.isFinite(second) && second >= 0) {
+		const roundedCentiseconds = Math.round(second * 100);
+		const totalSeconds = Math.floor(roundedCentiseconds / 100);
+		const centiseconds = roundedCentiseconds % 100;
+		const Hour = Math.floor(totalSeconds / 3600);
+		const Minute = Math.floor((totalSeconds % 3600) / 60);
+		const Second = totalSeconds % 60;
+		const hourText = Hour >= 100 ? `${Hour}` : (`0${Hour}`).slice(-2);
+		return `${hourText}:${(`0${Minute}`).slice(-2)}:${(`0${Second}`).slice(-2)}.${(`0${centiseconds}`).slice(-2)}`;
 	} else {
 		return '时长未知';
 	}
@@ -23,11 +27,12 @@ export function formatTimeToFFmpegStyle(second: number): string {
  * 传入 ffmpeg 支持的时间格式（如 --:--:--.-- 或 ---.--），返回秒数（如格式错误则返回 -1）
  */
 export function parseTimeString(timeString: string): number {
-	if (timeString === 'N/A') {
+	if (!timeString || timeString === 'N/A') {
 		return -1;
 	}
-	let exp: RegExpExecArray;
-	if (exp = /^(\d+):([0-5]?[0-9]):([0-5]?[0-9])(.\d+)?$/.exec(timeString)) {
+	const trimmed = timeString.trim();
+	let exp: RegExpExecArray | null;
+	if ((exp = /^(\d+):([0-5]?[0-9]):([0-5]?[0-9])(\.\d+)?$/.exec(trimmed))) {
 		// (时):(分):(秒)(.小)
 		const hour = Number(exp[1]);
 		const minute = Number(exp[2]);
@@ -36,8 +41,8 @@ export function parseTimeString(timeString: string): number {
 		if (minute >= 60 || second >= 60) {
 			return -1;
 		}
-		return hour * 3600 + minute * 60 + second + Number(mili);
-	} else if (exp = /^([0-5]?[0-9]):([0-5]?[0-9])(.\d+)?$/.exec(timeString)) {
+		return hour * 3600 + minute * 60 + second + mili;
+	} else if ((exp = /^([0-5]?[0-9]):([0-5]?[0-9])(\.\d+)?$/.exec(trimmed))) {
 		// (分):(秒)(.小)
 		const minute = Number(exp[1]);
 		const second = Number(exp[2]);
@@ -45,10 +50,10 @@ export function parseTimeString(timeString: string): number {
 		if (minute >= 60 || second >= 60) {
 			return -1;
 		}
-		return minute * 60 + second + Number(mili);
-	} else if (/^(\d+)(.\d+)?$/.test(timeString)) {
+		return minute * 60 + second + mili;
+	} else if (/^(\d+)(\.\d+)?$/.test(trimmed)) {
 		// (秒)(.小)
-		return Number(timeString);
+		return Number(trimmed);
 	}
 	return -1;
 }

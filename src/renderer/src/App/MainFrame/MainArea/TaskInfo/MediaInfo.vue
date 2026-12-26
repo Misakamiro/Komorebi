@@ -20,7 +20,7 @@ const openFile = (task: Task, filePath: string, outputIndex?: number) => {
 	const entity = appStore.currentServer.entity;
 	if ([TaskStatus.finished, TaskStatus.error].includes(task.status)) {
 		if (entity.ip === 'localhost') {
-			nodeBridge.openFile(`"${filePath}"`);
+			nodeBridge.openFile(filePath);
 		} else {
 			const newFileBaseName = getOutputFileBaseName(task.after.outputs[outputIndex].mux, task.taskName);
 			const url = `http://${entity.ip}:${entity.port}/download/${filePath}`;

@@ -22,8 +22,19 @@ const isConnecting = computed(() => [ServiceBridgeStatus.Connecting, ServiceBrid
 const isDisconnected = computed(() => [ServiceBridgeStatus.Disconnected, ServiceBridgeStatus.Reconnecting].includes(appStore.currentServer?.entity.status));
 
 const handleReconnectClicked = async () => {
-	if (location.href.startsWith('file') && appStore.currentServer?.entity.ip === 'localhost') {
-		nodeBridge.startService();
+	const server = appStore.currentServer;
+	if (!server) {
+		return;
+	}
+	if (location.href.startsWith('file') && server.entity.ip === 'localhost') {
+		try {
+			const port = await nodeBridge.startService();
+			if (Number.isFinite(port)) {
+				server.entity.port = port;
+			}
+		} catch (error) {
+			console.warn('Restart local service failed', error);
+		}
 	}
 	appStore.reConnectServer(appStore.currentServerId);
 };

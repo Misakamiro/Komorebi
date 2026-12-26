@@ -1,5 +1,5 @@
 ﻿<script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { ServiceBridgeStatus } from '@renderer/bridges/serviceBridge';
 import { showAddTaskPrompt } from '@renderer/components/misc/AddTasks';
@@ -60,22 +60,43 @@ const switchWorkflowForPaths = (paths: string[]) => {
 	return nextWorkflow;
 };
 
+const activeFastStartTimers = new Set<ReturnType<typeof setInterval>>();
+
+onBeforeUnmount(() => {
+	for (const timer of activeFastStartTimers) {
+		clearInterval(timer);
+	}
+	activeFastStartTimers.clear();
+});
+
 const startAddedTasksIfNeeded = (addTasksPromise: Promise<number[]>) => {
 	if (!fastStartMode.value) {
 		return;
 	}
 	addTasksPromise.then(() => {
 		const server = appStore.currentServer;
+		if (!server) {
+			return;
+		}
 		if (server.data.uploadFiles.length) {
 			// 轮询检查是否所有文件都上传好了（暂时没给上传完成设监听机制，所以轮询）
-			const checkStatusHandler = () => {
+			let elapsedChecks = 0;
+			const checkStatusTimer = setInterval(() => {
+				elapsedChecks++;
+				const disconnected = server.entity.status !== ServiceBridgeStatus.Connected;
 				const isOKList = server.data.uploadFiles.map((uploadFile) => !uploadFile.readTask && !uploadFile.hashTask && !uploadFile.uploadTask);
+				if (disconnected || elapsedChecks > 2400) {
+					clearInterval(checkStatusTimer);
+					activeFastStartTimers.delete(checkStatusTimer);
+					return;
+				}
 				if (isOKList.every((value) => value)) {
 					server.entity.queueStart();
 					clearInterval(checkStatusTimer);
+					activeFastStartTimers.delete(checkStatusTimer);
 				}
-			};
-			const checkStatusTimer = setInterval(checkStatusHandler, 250);
+			}, 250);
+			activeFastStartTimers.add(checkStatusTimer);
 		} else {
 			// 不需要上传，直接开始
 			server.entity.queueStart();
@@ -92,7 +113,7 @@ const addDroppedPaths = async (rawPaths: string[]) => {
 	if (workflow === 'ncm') {
 		const taskId = await appStore.addNcmTasksFromInputs(paths);
 		if (fastStartMode.value && typeof taskId === 'number' && taskId >= 0) {
-			appStore.currentServer?.entity.taskStart(taskId);
+			appStore.currentServer?.entity.queueStart();
 		}
 		return;
 	}

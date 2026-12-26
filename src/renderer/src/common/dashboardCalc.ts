@@ -7,19 +7,34 @@ import { ServerData, UITask } from '@renderer/types';
  * （progressBar 的修改由 titlebar.vue 负责）
  */
 export function overallProgressTimer(currentServer: ServerData) {
-	let tasks = currentServer.tasks;
-	let totalTime = 0.000001;
-	let totalProcessedTime = 0;
+	const tasks = currentServer.tasks;
+	const activeStatuses = new Set<TaskStatus>([
+		TaskStatus.running,
+		TaskStatus.paused,
+		TaskStatus.idle_queued,
+		TaskStatus.paused_queued,
+		TaskStatus.stopping,
+		TaskStatus.finishing,
+	]);
+	let totalWeight = 0;
+	let totalProcessed = 0;
 	for (const task of Object.values(tasks)) {
-		// 排除未在队列的
-		if (!task.before[0]?.duration || [TaskStatus.idle].includes(task.status)) {
+		if (!task || !activeStatuses.has(task.status)) {
 			continue;
 		}
-		totalTime += task.before[0].duration;
-		totalProcessedTime += task.dashboard_smooth.progress * task.before[0].duration;
+		const outputDuration = task.kind === 'ncm' ? 0 : getOutputDuration(task);
+		const duration = Number.isFinite(outputDuration) && outputDuration > 0
+			? outputDuration
+			: (task.before?.[0]?.duration && task.before[0].duration > 0 ? task.before[0].duration : 0);
+		const weight = task.kind === 'ncm'
+			? Math.max(1, task.ncm?.inputs?.length || 1)
+			: (duration > 0 ? duration : 1);
+		const taskProgress = task.dashboard_smooth?.progress ?? task.dashboard?.progress ?? 0;
+		const clampedProgress = Number.isFinite(taskProgress) ? Math.max(0, Math.min(1, taskProgress)) : 0;
+		totalWeight += weight;
+		totalProcessed += clampedProgress * weight;
 	}
-	let progress = totalProcessedTime / totalTime;
-	currentServer.progress = progress;
+	currentServer.progress = totalWeight > 0 ? Math.max(0, Math.min(1, totalProcessed / totalWeight)) : 0;
 }
 
 /**
@@ -145,8 +160,11 @@ export function dashboardTimer(task: UITask, deltaMs = 200) {
 
 	// 任务进度计算
 	let progress: number;
-	if (task.before[0].duration !== -1) {
-		progress = currentTime / getOutputDuration(task);
+	const firstBeforeDuration = task.before?.[0]?.duration;
+	if (typeof firstBeforeDuration === 'number' && firstBeforeDuration > 0) {
+		const outputDuration = getOutputDuration(task);
+		const denominator = Number.isFinite(outputDuration) && outputDuration > 0 ? outputDuration : firstBeforeDuration;
+		progress = denominator > 0 ? currentTime / denominator : 0;
 		progress = !Number.isFinite(progress) || progress < 0 ? 0 : Math.min(progress, 1);
 	} else {
 		progress = 0;

@@ -182,7 +182,10 @@ export function handleTaskUpdate(server: Server, id: number, content: Task) {
  * 增量更新 cmdData
  */
 export function handleCmdUpdate(server: Server, id: number, content: string, append: boolean) {
-	let task = server.data.tasks[id];
+	const task = server.data.tasks[id];
+	if (!task) {
+		return;
+	}
 	if (append) {
 		task.cmdData += content;
 	} else {
@@ -194,6 +197,9 @@ export function handleCmdUpdate(server: Server, id: number, content: string, app
  */
 export function handleProgressUpdate(server: Server, id: number, time: number, status: FFmpegProgress | undefined, functionLevel: number) {
 	const task = server.data.tasks[id];
+	if (!task) {
+		return;
+	}
 	if (status) {
 		for (const parameter of ['time', 'frame', 'size']) {
 			const _parameter = parameter as 'time' | 'frame' | 'size';

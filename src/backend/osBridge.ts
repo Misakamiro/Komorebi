@@ -42,13 +42,28 @@ try {
 }
 `;
 
+const pidQueues = new Map<number, Promise<void>>();
+
 export default {
 	pauseNresumeProcess(turnON: boolean, pid: number): Promise<void> {
 		if (process.platform !== 'win32') {
 			return Promise.resolve();
 		}
-		return runPowerShell(suspendScript(turnON, pid)).catch((error) => {
-			log.warn(`Windows process ${turnON ? 'pause' : 'resume'} failed for pid ${pid}: ${error}`);
+		const prev = pidQueues.get(pid) || Promise.resolve();
+		const next = prev
+			.catch(() => {})
+			.then(() => runPowerShell(suspendScript(turnON, pid)))
+			.catch((error) => {
+				log.warn(`Windows process ${turnON ? 'pause' : 'resume'} failed for pid ${pid}: ${error}`);
+				throw error;
+			});
+		const tracked = next.catch(() => {});
+		pidQueues.set(pid, tracked);
+		tracked.finally(() => {
+			if (pidQueues.get(pid) === tracked) {
+				pidQueues.delete(pid);
+			}
 		});
+		return next;
 	},
 };

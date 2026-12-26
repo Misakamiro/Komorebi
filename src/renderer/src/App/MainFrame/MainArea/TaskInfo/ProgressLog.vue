@@ -256,9 +256,16 @@ const getScaleUnit = (total: number, viewWidth: number, isClockUnit = false, thr
 };
 
 const render = () => {
-	const canvasWidth = canvasRef.value.width / window.devicePixelRatio;
-	const canvasHeight = canvasRef.value.height / window.devicePixelRatio;
-	const context = canvasRef.value.getContext('2d');
+	const canvas = canvasRef.value;
+	if (!canvas) {
+		return;
+	}
+	const canvasWidth = canvas.width / window.devicePixelRatio;
+	const canvasHeight = canvas.height / window.devicePixelRatio;
+	const context = canvas.getContext('2d');
+	if (!context) {
+		return;
+	}
 
 	const task = selectedTasks.value.task;
 	if (!task) {
@@ -267,146 +274,162 @@ const render = () => {
 	}
 	if (rendering === 1) {
 		rendering = 2;
+		return;
 	}
 	if (rendering) {
 		return;
 	}
 	rendering = 1;
 
-	// 更新横纵轴端点
-	if (task.progressLog.frame.length >= 5 && task.progressLog.size.length >= 2) {
-		const latestMaxTimeSize = getEstimatedMaxTimeSize();
-		totalTime_smooth.value = finitePositive(totalTime_smooth.value * 0.92 + latestMaxTimeSize.time * 0.08, 10);
-		totalSize_smooth.value = finitePositive(totalSize_smooth.value * 0.92 + latestMaxTimeSize.size * 0.08, 1000);
-	}
-	
-	// 绘画准备
-	const horizontalMax = finitePositive([totalTime_smooth.value, outputDuration.value, outputDuration.value, outputDuration.value][
-		['progress', 'size', 'bitrate', 'speed'].indexOf(chartType.value)
-	], 1);
-	const horizontalUnit = getScaleUnit(horizontalMax, canvasWidth, true, 70);
-	const verticalMax = finitePositive([100, totalSize_smooth.value, bitrateGraphData.value.maxY, speedGraphData.value.maxY][
-		['progress', 'size', 'bitrate', 'speed'].indexOf(chartType.value)
-	], 1);
-	const verticalUnit = getScaleUnit(verticalMax, canvasHeight, false, 40, chartType.value === 'speed' ? 0.1 : 1);
+	let shouldRerender = false;
+	try {
+		// 更新横纵轴端点
+		if (task.progressLog.frame.length >= 5 && task.progressLog.size.length >= 2) {
+			const latestMaxTimeSize = getEstimatedMaxTimeSize();
+			totalTime_smooth.value = finitePositive(totalTime_smooth.value * 0.92 + latestMaxTimeSize.time * 0.08, 10);
+			totalSize_smooth.value = finitePositive(totalSize_smooth.value * 0.92 + latestMaxTimeSize.size * 0.08, 1000);
+		}
+		
+		// 绘画准备
+		const horizontalMax = finitePositive([totalTime_smooth.value, outputDuration.value, outputDuration.value, outputDuration.value][
+			['progress', 'size', 'bitrate', 'speed'].indexOf(chartType.value)
+		], 1);
+		const horizontalUnit = getScaleUnit(horizontalMax, canvasWidth, true, 70);
+		const verticalMax = finitePositive([100, totalSize_smooth.value, bitrateGraphData.value.maxY, speedGraphData.value.maxY][
+			['progress', 'size', 'bitrate', 'speed'].indexOf(chartType.value)
+		], 1);
+		const verticalUnit = getScaleUnit(verticalMax, canvasHeight, false, 40, chartType.value === 'speed' ? 0.1 : 1);
 
-	context.clearRect(0, 0, canvasWidth, canvasHeight);
+		context.clearRect(0, 0, canvasWidth, canvasHeight);
 
-	// 横坐标和刻度线
-	context.strokeStyle = '#77777777'; // 线颜色
-	context.lineWidth = 1;
-	context.textAlign = 'center';
-	context.textBaseline = 'top';
-	context.fillStyle = isDark.value ? '#eee' : '#333'; // 字体颜色
-	context.font = '14px 华文中宋 black';
-	for (let value = 0; value < horizontalMax; value += horizontalUnit) {
-		const x = (value / horizontalMax) * (canvasWidth - 100) + 100;
-		context.beginPath();
-		context.moveTo(x, 0);
-		context.lineTo(x, canvasHeight - 30);
-		context.stroke();
-		context.fillText(timeFilter(value, false), x, canvasHeight - 30 + 8);
-	}
+		// 横坐标和刻度线
+		context.strokeStyle = '#77777777'; // 线颜色
+		context.lineWidth = 1;
+		context.textAlign = 'center';
+		context.textBaseline = 'top';
+		context.fillStyle = isDark.value ? '#eee' : '#333'; // 字体颜色
+		context.font = '14px 华文中宋 black';
+		for (let value = 0; value < horizontalMax; value += horizontalUnit) {
+			const x = (value / horizontalMax) * (canvasWidth - 100) + 100;
+			context.beginPath();
+			context.moveTo(x, 0);
+			context.lineTo(x, canvasHeight - 30);
+			context.stroke();
+			context.fillText(timeFilter(value, false), x, canvasHeight - 30 + 8);
+		}
 
-	// 纵坐标
-	context.textAlign = 'right';
-	context.textBaseline = 'middle';
-	context.fillStyle = isDark.value ? '#eee' : '#333'; // 字体颜色
-	context.font = '14px 华文中宋 black';
-	for (let value = 0; value < verticalMax; value += verticalUnit) {
-		const y = (1 - value / verticalMax) * (canvasHeight - 30);
-		const displayText = [value + '%', graphSizeFilter(value), beforeBitrateFilter(value), value.toFixed(1) + '×', value + '%', transferrateFilter(value)][
-			['progress', 'size', 'bitrate', 'speed', 'transferProgress', 'transferSpeed'].indexOf(chartType.value)
-		];
-		context.fillText(displayText, 100 - 8, y);
-	}
+		// 纵坐标
+		context.textAlign = 'right';
+		context.textBaseline = 'middle';
+		context.fillStyle = isDark.value ? '#eee' : '#333'; // 字体颜色
+		context.font = '14px 华文中宋 black';
+		for (let value = 0; value < verticalMax; value += verticalUnit) {
+			const y = (1 - value / verticalMax) * (canvasHeight - 30);
+			const displayText = [value + '%', graphSizeFilter(value), beforeBitrateFilter(value), value.toFixed(1) + '×', value + '%', transferrateFilter(value)][
+				['progress', 'size', 'bitrate', 'speed', 'transferProgress', 'transferSpeed'].indexOf(chartType.value)
+			];
+			context.fillText(displayText, 100 - 8, y);
+		}
 
-	// 点
-	context.lineWidth = 1.5;
-	if (chartType.value === 'progress') {
-		context.fillStyle = '#4499EE33';
-		context.strokeStyle = '#4499EE';
-		context.beginPath();
-		for (let i = 0; i < task.progressLog.time.length; i++) {
-			const elem = task.progressLog.time[i];
-			const x = (elem[0] / horizontalMax) * (canvasWidth - 100) + 100;
-			const y = (1 - safeDivide(elem[1], outputDuration.value, 0)) * (canvasHeight - 30);
-			context.lineTo(x, y);
-		}
-		context.stroke();
-		const lastX = task.progressLog.time[task.progressLog.time.length - 1][0] / horizontalMax * (canvasWidth - 100) + 100;
-		context.lineTo(lastX, canvasHeight - 30);
-		context.lineTo(100, canvasHeight - 30);
-		context.fill();
-	} else if (chartType.value === 'size') {
-		context.fillStyle = '#9955EE33';
-		context.strokeStyle = '#9955EE';
-		context.beginPath();
-		const logSize = dedupProgressLogSize.value;
-		for (let i = 0; i < logSize.length; i++) {
-			const elem = logSize[i];
-			const x = (elem[1] / horizontalMax) * (canvasWidth - 100) + 100;
-			const y = (1 - elem[2] / verticalMax) * (canvasHeight - 30);
-			context.lineTo(x, y);
-		}
-		context.stroke();
-		const lastX = logSize[logSize.length - 1][1] / horizontalMax * (canvasWidth - 100) + 100;
-		context.lineTo(lastX, canvasHeight - 30);
-		context.lineTo(100, canvasHeight - 30);
-		context.fill();
-	} else if (chartType.value === 'bitrate') {
-		if (!bitrateGraphData.value.data.length) {
-			rendering = 0;
-			return;
-		}
-		context.fillStyle = '#66BB3333';
-		context.strokeStyle = '#66BB33';
-		context.beginPath();
-		const data = bitrateGraphData.value.data;
-		for (let i = 0; i < data.length; i++) {
-			const elem = data[i];
-			const x = (elem[0] / horizontalMax) * (canvasWidth - 100) + 100;
-			const y = (1 - elem[1] / verticalMax) * (canvasHeight - 30);
-			context.lineTo(x, y);
-		}
-		context.stroke();
-		const lastX = data[data.length - 1][0] / horizontalMax * (canvasWidth - 100) + 100;
-		const firstX = data[0][0] / horizontalMax * (canvasWidth - 100) + 100;
-		context.lineTo(lastX, canvasHeight - 30);
-		context.lineTo(firstX, canvasHeight - 30);
-		context.fill();
-	} else if (chartType.value === 'speed') {
-		if (!speedGraphData.value.data.length) {
-			rendering = 0;
-			return;
-		}
-		context.fillStyle = '#DD884433';
-		context.strokeStyle = '#DD8844';
-		context.beginPath();
-		const data = speedGraphData.value.data;
-		for (let i = 0; i < data.length; i++) {
-			const elem = data[i];
-			const x = (elem[0] / horizontalMax) * (canvasWidth - 100) + 100;
-			const y = (1 - elem[1] / verticalMax) * (canvasHeight - 30);
-			if (i === 0) {
-				context.moveTo(x, y);
-			} else {
-				context.lineTo(x, y);
+		// 点
+		context.lineWidth = 1.5;
+		if (chartType.value === 'progress') {
+			if (task.progressLog.time.length > 0) {
+				context.fillStyle = '#4499EE33';
+				context.strokeStyle = '#4499EE';
+				context.beginPath();
+				for (let i = 0; i < task.progressLog.time.length; i++) {
+					const elem = task.progressLog.time[i];
+					const x = (elem[0] / horizontalMax) * (canvasWidth - 100) + 100;
+					const y = (1 - safeDivide(elem[1], outputDuration.value, 0)) * (canvasHeight - 30);
+					if (i === 0) {
+						context.moveTo(x, y);
+					} else {
+						context.lineTo(x, y);
+					}
+				}
+				context.stroke();
+				const lastX = task.progressLog.time[task.progressLog.time.length - 1][0] / horizontalMax * (canvasWidth - 100) + 100;
+				context.lineTo(lastX, canvasHeight - 30);
+				context.lineTo(100, canvasHeight - 30);
+				context.fill();
 			}
-			context.lineTo(x, y);
+		} else if (chartType.value === 'size') {
+			const logSize = dedupProgressLogSize.value;
+			if (logSize.length > 0) {
+				context.fillStyle = '#9955EE33';
+				context.strokeStyle = '#9955EE';
+				context.beginPath();
+				for (let i = 0; i < logSize.length; i++) {
+					const elem = logSize[i];
+					const x = (elem[1] / horizontalMax) * (canvasWidth - 100) + 100;
+					const y = (1 - elem[2] / verticalMax) * (canvasHeight - 30);
+					if (i === 0) {
+						context.moveTo(x, y);
+					} else {
+						context.lineTo(x, y);
+					}
+				}
+				context.stroke();
+				const lastX = logSize[logSize.length - 1][1] / horizontalMax * (canvasWidth - 100) + 100;
+				context.lineTo(lastX, canvasHeight - 30);
+				context.lineTo(100, canvasHeight - 30);
+				context.fill();
+			}
+		} else if (chartType.value === 'bitrate') {
+			const data = bitrateGraphData.value.data;
+			if (data.length > 0) {
+				context.fillStyle = '#66BB3333';
+				context.strokeStyle = '#66BB33';
+				context.beginPath();
+				for (let i = 0; i < data.length; i++) {
+					const elem = data[i];
+					const x = (elem[0] / horizontalMax) * (canvasWidth - 100) + 100;
+					const y = (1 - elem[1] / verticalMax) * (canvasHeight - 30);
+					if (i === 0) {
+						context.moveTo(x, y);
+					} else {
+						context.lineTo(x, y);
+					}
+				}
+				context.stroke();
+				const lastX = data[data.length - 1][0] / horizontalMax * (canvasWidth - 100) + 100;
+				const firstX = data[0][0] / horizontalMax * (canvasWidth - 100) + 100;
+				context.lineTo(lastX, canvasHeight - 30);
+				context.lineTo(firstX, canvasHeight - 30);
+				context.fill();
+			}
+		} else if (chartType.value === 'speed') {
+			const data = speedGraphData.value.data;
+			if (data.length > 0) {
+				context.fillStyle = '#DD884433';
+				context.strokeStyle = '#DD8844';
+				context.beginPath();
+				for (let i = 0; i < data.length; i++) {
+					const elem = data[i];
+					const x = (elem[0] / horizontalMax) * (canvasWidth - 100) + 100;
+					const y = (1 - elem[1] / verticalMax) * (canvasHeight - 30);
+					if (i === 0) {
+						context.moveTo(x, y);
+					} else {
+						context.lineTo(x, y);
+					}
+				}
+				context.stroke();
+				const lastX = data[data.length - 1][0] / horizontalMax * (canvasWidth - 100) + 100;
+				const firstX = data[0][0] / horizontalMax * (canvasWidth - 100) + 100;
+				context.lineTo(lastX, canvasHeight - 30);
+				context.lineTo(firstX, canvasHeight - 30);
+				context.fill();
+			}
 		}
-		context.stroke();
-		const lastX = data[data.length - 1][0] / horizontalMax * (canvasWidth - 100) + 100;
-		const firstX = data[0][0] / horizontalMax * (canvasWidth - 100) + 100;
-		context.lineTo(lastX, canvasHeight - 30);
-		context.lineTo(firstX, canvasHeight - 30);
-		context.fill();
-	}
-	if (rendering === 2) {
+	} finally {
+		shouldRerender = rendering === 2;
 		rendering = 0;
+	}
+	if (shouldRerender) {
 		render();
 	}
-	rendering = 0;
 };
 
 let resizeObserver: ResizeObserver | null = null;

@@ -68,17 +68,27 @@ onMounted(async () => {
 	nodeBridge.ipcRenderer?.on("downloadStatusChange", (event, params: { url: string, status: 'started' | 'interrupted' | 'completed' | 'cancelled', finalFilePath?: string }) => {
 		const serverId = appStore.downloadMap.get(params.url);
 		const server = appStore.servers.find((server) => server.data.id === serverId);
-		const downloadFile = server.data.downloadFiles.find((downloadFile) => downloadFile.url === params.url);
+		if (!server) {
+			return;
+		}
+		let downloadFile = server.data.downloadFiles.find((item) => item.url === params.url);
 		if (params.status === 'started' && !downloadFile) {
-			server.data.downloadFiles.push({
+			downloadFile = {
 				url: params.url,
 				transferred: 0,
 				size: NaN,
 				status: 'downloading',
-			});
-		} else if (params.status === 'cancelled') {
-			const downloadFile = server.data.downloadFiles.find((downloadFile) => downloadFile.url === params.url);
+			};
+			server.data.downloadFiles.push(downloadFile);
+		} else if (downloadFile && (params.status === 'cancelled' || params.status === 'interrupted')) {
 			downloadFile.status = 'error';
+			appStore.downloadMap.delete(params.url);
+		} else if (downloadFile && params.status === 'completed') {
+			downloadFile.status = 'finished';
+			if (Number.isFinite(downloadFile.size)) {
+				downloadFile.transferred = downloadFile.size;
+			}
+			appStore.downloadMap.delete(params.url);
 		}
 		if (params.finalFilePath && downloadFile) {
 			downloadFile.finalFilePath = params.finalFilePath;
@@ -87,11 +97,14 @@ onMounted(async () => {
 	nodeBridge.ipcRenderer?.on("downloadProgress", (event, params: { url: string, loaded: number, total: number }) => {
 		const serverId = appStore.downloadMap.get(params.url);
 		const server = appStore.servers.find((server) => server.data.id === serverId);
+		if (!server) {
+			return;
+		}
 		const downloadFile = server.data.downloadFiles.find((downloadFile) => downloadFile.url === params.url);
 		if (downloadFile) {
 			downloadFile.transferred = params.loaded;
 			downloadFile.size = params.total;
-		};
+		}
 	});
 
 	// 挂载主进程 console 信息回传
@@ -126,7 +139,9 @@ onMounted(async () => {
 			appStore.checkAndApplyCodecDefaults({ video: true, audio: true });
 		} else {
 			const globalParams = await nodeBridge.localStorage.get('globalParams');
-			appStore.globalParams = globalParams;;
+			if (globalParams) {
+				appStore.globalParams = globalParams;
+			}
 		}
 		const storedFrontendSettings = await nodeBridge.localStorage.get('frontendSettings') || {};
 		if (!storedFrontendSettings.colorThemeMode && storedFrontendSettings.colorTheme) {

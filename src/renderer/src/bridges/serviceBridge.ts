@@ -67,10 +67,21 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 			headers,
 			body: body ? JSON.stringify(body) : undefined,
 		});
-		if (!response.ok) {
-			// throw new Error(`HTTP ${response.status}`);
-		}
 		const text = await response.text();
+		if (!response.ok) {
+			let errorMessage = `HTTP ${response.status}`;
+			try {
+				const parsed = JSON.parse(text);
+				if (parsed?.error) {
+					errorMessage = String(parsed.error);
+				}
+			} catch {
+				if (text) {
+					errorMessage = text;
+				}
+			}
+			throw new Error(errorMessage);
+		}
 		try {
 			return JSON.parse(text);
 		} catch {
@@ -231,8 +242,18 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 
 	public disconnect() {
 		console.log(`serviceBridge: 正在断开服务器 ws://${this.ip}:${this.port}/`);
-		this.ws?.close();
+		if (this.ws) {
+			this.ws.onopen = null;
+			this.ws.onclose = null;
+			this.ws.onerror = null;
+			this.ws.onmessage = null;
+			try {
+				this.ws.close();
+			} catch {}
+		}
 		this.ws = null;
+		this.sessionId = undefined;
+		this.functionLevel = NaN;
 		this.status = ServiceBridgeStatus.Idle;
 	}
 
@@ -240,11 +261,15 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 	 * 接受 service 事件入口（来自 ws.onmessage）
 	 */
 	private handleWsEvents(event: MessageEvent<any>) {
-		const data: FFBoxServiceEventApi = JSON.parse(event.data);
-		if (data.event === 'connected') {
-			console.log(`serviceBridge: 收到 connected 事件`, data.payload);
-		} else {
-			this.emit(data.event, data.payload as any);
+		try {
+			const data: FFBoxServiceEventApi = JSON.parse(event.data);
+			if (data.event === 'connected') {
+				console.log(`serviceBridge: 收到 connected 事件`, data.payload);
+			} else {
+				this.emit(data.event, data.payload as any);
+			}
+		} catch (error) {
+			console.warn('serviceBridge: 忽略无法解析的 WebSocket 消息', error);
 		}
 	}
 

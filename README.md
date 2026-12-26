@@ -29,13 +29,14 @@ Komorebi 是一个面向 Windows 桌面的媒体转换工具，理念是简单�
 **视频压缩**
 
 - 支持动画 / 二次元、录屏 / 游戏、摄影等场景预设。
-- 支持 H.264、H.265 / HEVC、AV1、VP9、MPEG-4 等视频编码。
-- 支持 MP4、MKV、WebM、MOV、M4V、FLV、TS、AVI、GIF 等封装格式。
-- 会根据封装格式自动修正不兼容的编码组合，减少失败概率。
+- 支持 H.264、H.265 / HEVC、AV1、VP9、MPEG-4、GIF、AMV 等视频编码与输出形式。
+- 支持 MP4、MKV、WebM、MOV、M4V、FLV、TS、AVI、GIF、AMV 等封装格式。
+- 支持 NVIDIA NVENC、Intel QSV、AMD AMF 硬件加速编码：启动时自动实机探测本机真实可用的硬件编码器并在界面标注状态，优先使用零拷贝硬解管线，失败时按“零拷贝 GPU → 软解 GPU → 其他可用 GPU → CPU”逐级安全回退，并自动兼容 10-bit 片源转 H.264。
+- 会根据封装格式自动修正不兼容的编码组合，减少失败概率；支持 AVI 下自由选择 H.264 或 MPEG-4，以及清晰的 4 档质量与自适应音轨码率（192k → 64k）。
 - 支持保留源音轨、静音视频、添加外部音轨。
-- 支持输出分辨率、画面比例、帧率和速度档位调节。
+- 支持输出分辨率、画面比例、帧率和速度档位调节；从 AVI / AMV 切回常规容器时自动恢复默认分辨率与帧率。
 - 支持自定义输出目录和输出文件名模板。
-- 转换前显示预计输出大小和压缩率。
+- 转换前通过独立预测模型估算输出大小和压缩率（区分 CPU / 硬件编码、MPEG-4 与 AMV 帧内模型），若预计明显增大体积会自动提示预警。
 - 转换完成后读取真实输出文件大小，显示实际压缩率或实际增大比例。
 
 **音频转换**
@@ -47,10 +48,10 @@ Komorebi 是一个面向 Windows 桌面的媒体转换工具，理念是简单�
 **转封装**
 
 - 默认尽量使用流复制，速度更快，画质不二次损失。
-- 支持 MP4、MKV、MOV、WebM、FLV、TS 等常用容器。
+- 支持 MP4、MKV、MOV、M4V、WebM、FLV、TS、AVI、AMV 等容器。
 - 支持调整分辨率、画面比例和帧率。
-- 支持保留字幕、元数据和添加外部音轨。
-- 当目标容器不兼容源编码时，会自动切换到高保真转码兜底。
+- 按容器能力智能处理字幕、元数据与 `faststart`，并支持添加外部音轨。
+- 当目标容器不兼容源编码时，会自动切换到高保真转码兜底（同样支持硬件编码与多级回退）。
 
 **NCM 转换**
 
@@ -59,15 +60,16 @@ Komorebi 是一个面向 Windows 桌面的媒体转换工具，理念是简单�
 - 支持按源音乐自动输出格式。
 - 可选择转换成功后删除源文件。
 
-### 批量任务和进度
+### 批量任务、进度与安全
 
 - 支持拖入文件、文件夹或文本路径创建任务。
 - 支持任意支持格式拖入，并自动切换到适合的处理模式。
 - 支持单任务和多输入任务。
-- 支持队列开始、暂停、停止、重置和删除。
-- 支持任务列表多选操作。
-- 显示转码进度、速度、码率、输出大小、剩余时间和日志。
-- 进度图表对异常数据做了保护，避免压缩后变大或数据缺失时界面卡住。
+- 支持队列开始、暂停、停止、重置和删除（删除或退出软件时完整清理子进程，不留后台残留）。
+- 支持任务列表多选操作，以及“应用参数到全部任务”（自动跳过不兼容的 NCM 任务）。
+- 显示转码进度、速度、码率、输出大小、剩余时间、日志与 Windows 任务栏进度。
+- 进度图表对异常和空数据做了保护，避免压缩后变大或数据缺失时界面卡住。
+- 本地桌面服务默认仅监听 `127.0.0.1`（如需远程访问可通过 `--host` 参数显式开启），并对上传文件名做路径穿越校验。
 
 ### 界面和语言
 
@@ -119,6 +121,17 @@ pnpm run typecheck
 pnpm run build:everything
 ```
 
+如果本地 PowerShell 未将 `pnpm` 加入 `PATH`，也可以直接运行：
+
+```powershell
+.\node_modules\.bin\tsc.cmd --noEmit
+node scripts/build-frontend.mjs
+node scripts/build-backend.mjs
+.\node_modules\.bin\electron-builder.cmd
+```
+
+自动化回归与实机 FFmpeg 验证脚本位于 `scripts/test-komorebi-*.mjs`（涵盖视频质量、硬件编码与 GPU 零拷贝管线、体积预测模型、AVI/AMV、回退与帧率、以及安全/稳定性单测）。更多交接与开发细节请参考 [AGENTS.md](AGENTS.md) 与 [docs/HANDOFF.md](docs/HANDOFF.md)。
+
 仓库不会提交这些本地构建产物或大型二进制文件：
 
 - `node_modules/`
@@ -151,13 +164,14 @@ It is rebuilt on top of [FFBox](https://github.com/ttqftech/FFBox) 5.x and uses 
 **Video Compression**
 
 - Scene presets for animation / anime, screen recording / games, and photography.
-- Video codec support for H.264, H.265 / HEVC, AV1, VP9, MPEG-4, and more.
-- Container support for MP4, MKV, WebM, MOV, M4V, FLV, TS, AVI, GIF, and more.
-- Automatically corrects incompatible codec and container combinations to reduce failures.
+- Video codec support for H.264, H.265 / HEVC, AV1, VP9, MPEG-4, GIF, and AMV.
+- Container support for MP4, MKV, WebM, MOV, M4V, FLV, TS, AVI, GIF, and AMV.
+- Hardware acceleration for NVIDIA NVENC, Intel QSV, and AMD AMF: probes actually usable local GPU encoders on startup and shows availability in the UI, uses zero-copy hardware decode when possible, falls back progressively (zero-copy GPU → software decode + GPU → next available GPU vendor → CPU), and handles 10-bit sources when encoding to H.264.
+- Automatically corrects incompatible codec and container combinations; supports choosing H.264 or MPEG-4 for AVI with clear 4-tier quality steps and adaptive audio bitrates (192k → 64k).
 - Supports keeping source audio, creating silent videos, or adding external audio tracks.
-- Adjustable output resolution, aspect ratio, frame rate, and speed profile.
+- Adjustable output resolution, aspect ratio, frame rate, and speed profile, with automatic reset when switching back from AVI / AMV to standard containers.
 - Custom output folder and output filename templates.
-- Estimated output size and compression ratio before conversion.
+- Dedicated size estimator before conversion (accounting for CPU vs. GPU encoder efficiency, MPEG-4, and intra-frame AMV) with an upfront warning when large size growth is expected.
 - Actual output size and real compression ratio after conversion, including cases where the file becomes larger.
 
 **Audio Conversion**
@@ -169,10 +183,10 @@ It is rebuilt on top of [FFBox](https://github.com/ttqftech/FFBox) 5.x and uses 
 **Remux**
 
 - Uses stream copy by default whenever possible, making conversion faster and avoiding quality loss.
-- Supports common containers such as MP4, MKV, MOV, WebM, FLV, and TS.
+- Supports MP4, MKV, MOV, M4V, WebM, FLV, TS, AVI, and AMV containers.
 - Supports resolution, aspect ratio, and frame-rate adjustments.
-- Supports subtitles, metadata, and external audio tracks.
-- Falls back to high-fidelity transcoding when the target container cannot hold the source streams.
+- Handles subtitles, metadata, `faststart`, and external audio tracks according to container capabilities.
+- Falls back to high-fidelity transcoding (with hardware acceleration and multi-stage fallback) when the target container cannot hold the source streams.
 
 **NCM Conversion**
 
@@ -181,15 +195,16 @@ It is rebuilt on top of [FFBox](https://github.com/ttqftech/FFBox) 5.x and uses 
 - Outputs according to the source music format when possible.
 - Can delete the source file after successful conversion.
 
-### Batch Tasks and Progress
+### Batch Tasks, Progress, and Safety
 
 - Create tasks by dragging files, folders, or text paths into the app.
 - Accepts supported formats in any mode and automatically switches to a suitable workflow.
 - Supports single-task and multi-input task modes.
-- Supports queue start, pause, stop, reset, and delete.
-- Supports multi-select operations in the task list.
-- Shows conversion progress, speed, bitrate, output size, remaining time, and logs.
-- Protects progress charts from abnormal data, such as larger-than-source output or missing metrics.
+- Supports queue start, pause, stop, reset, and delete (with clean child-process termination on task deletion and app exit).
+- Supports multi-select operations and "Apply parameters to all tasks" (safely skipping incompatible NCM tasks).
+- Shows conversion progress, speed, bitrate, output size, remaining time, logs, and Windows taskbar progress.
+- Protects progress charts from empty or abnormal data so the UI never freezes.
+- Local desktop service binds to `127.0.0.1` by default (override via `--host` if remote access is needed) and blocks upload path traversal.
 
 ### Interface and Language
 
@@ -273,13 +288,14 @@ Komorebi は Windows デスクトップ向けのメディア変換ツールで�
 **動画圧縮**
 
 - アニメ / 二次元、画面録画 / ゲーム、写真 / 実写向けのシーンプリセット。
-- H.264、H.265 / HEVC、AV1、VP9、MPEG-4 などの動画コーデックに対応。
-- MP4、MKV、WebM、MOV、M4V、FLV、TS、AVI、GIF などのコンテナに対応。
-- 非対応のコーデックとコンテナの組み合わせを自動補正し、失敗を減らします。
+- H.264、H.265 / HEVC、AV1、VP9、MPEG-4、GIF、AMV に対応。
+- MP4、MKV、WebM、MOV、M4V、FLV、TS、AVI、GIF、AMV などのコンテナに対応。
+- NVIDIA NVENC / Intel QSV / AMD AMF ハードウェアエンコードに対応：起動時に実機で利用可能な GPU エンコーダーを自動検証して UI に表示し、ゼロコピーデコードと段階的フォールバック（ゼロコピー GPU → ソフトデコード GPU → 他の GPU → CPU）に対応。10-bit 素材の H.264 変換も自動補正します。
+- 非対応のコーデックとコンテナの組み合わせを自動補正し、AVI では H.264 / MPEG-4 の選択と 4 段階品質・適応オーディオビットレート（192k → 64k）に対応。
 - 元音声の保持、無音動画、外部音声トラックの追加に対応。
-- 出力解像度、アスペクト比、フレームレート、変換速度プロファイルを調整可能。
+- 出力解像度、アスペクト比、フレームレート、変換速度プロファイルを調整可能（AVI / AMV から通常コンテナへ戻すと自動で解像度とフレームレートを復元）。
 - 出力先フォルダーと出力ファイル名テンプレートを設定可能。
-- 変換前に予測出力サイズと圧縮率を表示。
+- 変換前に専用推定モデルで出力サイズと圧縮率を予測し、大幅にサイズが増える設定では警告を表示。
 - 変換後に実際の出力サイズを読み取り、実際の圧縮率やサイズ増加率を表示。
 
 **音声変換**
@@ -291,10 +307,10 @@ Komorebi は Windows デスクトップ向けのメディア変換ツールで�
 **コンテナ変換**
 
 - 可能な場合はストリームコピーを優先し、高速で画質劣化のない変換を行います。
-- MP4、MKV、MOV、WebM、FLV、TS などの一般的なコンテナに対応。
+- MP4、MKV、MOV、M4V、WebM、FLV、TS、AVI、AMV コンテナに対応。
 - 解像度、アスペクト比、フレームレートの調整に対応。
-- 字幕、メタデータ、外部音声トラックに対応。
-- 目標コンテナが元のストリームに対応していない場合は、高品質な再エンコードへ自動的に切り替えます。
+- コンテナ仕様に応じて字幕、メタデータ、`faststart`、外部音声トラックを適切に処理。
+- 目標コンテナが元のストリームに対応していない場合は、高品質な再エンコード（GPU 対応・段階的フォールバック付き）へ自動的に切り替えます。
 
 **NCM 変換**
 
@@ -303,15 +319,16 @@ Komorebi は Windows デスクトップ向けのメディア変換ツールで�
 - 可能な場合は元の音楽形式に合わせて出力。
 - 変換成功後に元ファイルを削除する設定に対応。
 
-### 一括タスクと進捗
+### 一括タスク、進捗、安全性
 
 - ファイル、フォルダー、テキストパスをドラッグしてタスクを作成できます。
 - 対応形式であればどのモードでも受け取り、適切な処理モードへ自動的に切り替えます。
 - 単一タスクと複数入力タスクに対応。
-- キューの開始、一時停止、停止、リセット、削除に対応。
-- タスクリストで複数選択操作が可能。
-- 変換進捗、速度、ビットレート、出力サイズ、残り時間、ログを表示。
-- 圧縮後にサイズが大きくなる場合やデータが欠落する場合でも、進捗グラフが固まらないよう保護しています。
+- キューの開始、一時停止、停止、リセット、削除に対応（削除時・終了時に子プロセスを確実にクリーンアップ）。
+- タスクリストの複数選択や「すべてのタスクにパラメーターを適用」（NCM タスクを自動スキップ）に対応。
+- 変換進捗、速度、ビットレート、出力サイズ、残り時間、ログ、Windows タスクバー進捗を表示。
+- 圧縮後にサイズが大きくなる場合やデータ欠落時でも、進捗グラフが固まらないよう保護しています。
+- ローカルサービスは既定で `127.0.0.1` にのみバインドし（必要に応じて `--host` で変更可能）、アップロード時のパストラバーサルを防止します。
 
 ### 画面と多言語
 

@@ -115,21 +115,34 @@ export class NcmDump extends (EventEmitter as new () => TypedEventEmitter<NcmDum
 			finish();
 			return;
 		}
+		this.requireStop = true;
+		this.once('closed', finish);
+		const killSoft = () => {
+			try {
+				currentProcess.kill();
+			} catch (error) {
+				log.warn(`ncmdump soft exit failed: ${error}`);
+				finish();
+			}
+		};
 		if (this.paused) {
+			const pid = currentProcess.pid;
+			this.paused = false;
+			if (process.platform === 'win32' && pid) {
+				osBridge.pauseNresumeProcess(false, pid)
+					.catch((error) => {
+						log.warn(`ncmdump resume before exit failed: ${error}`);
+					})
+					.finally(killSoft);
+				return;
+			}
 			try {
 				this.resume();
 			} catch (error) {
 				log.warn(`ncmdump resume before exit failed: ${error}`);
 			}
 		}
-		this.requireStop = true;
-		this.once('closed', finish);
-		try {
-			currentProcess.kill();
-		} catch (error) {
-			log.warn(`ncmdump soft exit failed: ${error}`);
-			finish();
-		}
+		killSoft();
 	}
 
 	pause(): void {

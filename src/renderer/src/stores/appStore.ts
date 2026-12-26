@@ -1,11 +1,11 @@
-﻿import { h, VNodeRef } from 'vue';
+import { h, VNodeRef } from 'vue';
 import { defineStore } from 'pinia';
 import CryptoJS from 'crypto-js';
 import { FFmpegCodecDetail, FFmpegDemuxerDetail, FFmpegFilterDetail, FFmpegMuxerDetail, NcmTaskParams, Notification, NotificationLevel, OutputParams, WorkingStatus } from '@common/types';
 import { version } from '@common/constants'; 
 import { Server } from '@renderer/types';
 import { defaultParams } from "@common/defaultParams";
-import { buildKomorebiAudioParams, buildKomorebiRemuxParams, buildKomorebiVideoParams, defaultKomorebiAudioPreset, defaultKomorebiRemuxPreset, defaultKomorebiVideoPreset, KomorebiAudioPreset, KomorebiMode, KomorebiRemuxPreset, KomorebiVideoPreset, KomorebiWorkflow, normalizeKomorebiVideoPreset } from '@common/komorebiPresets';
+import { buildKomorebiAudioParams, buildKomorebiRemuxParams, buildKomorebiVideoParams, clearKomorebiCpuFallbackState, defaultKomorebiAudioPreset, defaultKomorebiRemuxPreset, defaultKomorebiVideoPreset, KomorebiAudioPreset, KomorebiMode, KomorebiRemuxPreset, KomorebiVideoPreset, KomorebiWorkflow, normalizeKomorebiVideoPreset } from '@common/komorebiPresets';
 import { getPathBaseName, normalizeFilesystemPathForKomorebi } from '@common/filePath';
 import { ServiceBridge, ServiceBridgeStatus } from '@renderer/bridges/serviceBridge'
 import { LanguageCode, setLanguage } from '@common/i11n/i11n';
@@ -383,14 +383,18 @@ export const useAppStore = defineStore('app', {
 			}
 			return undefined;
 		},
-		applyKomorebiNormalPreset(target: 'global' | 'selected' = 'selected') {
+		applyKomorebiNormalPreset(target: 'global' | 'selected' | 'all' = 'selected') {
 			const store = useAppStore();
+			if (target === 'all' && store.komorebi.workflow === 'ncm') {
+				void store.applyKomorebiNcmPreset('all');
+				return;
+			}
 			const selectedIds = [...store.selectedTask];
 			if (target === 'selected' && !selectedIds.length && store.komorebi.workflow !== 'ncm') {
 				Popup({ message: '请先选中任务，或使用“设为全局参数”。', level: NotificationLevel.warning });
 				return;
 			}
-			if ([...store.selectedTask].some((id) => store.currentServer?.data.tasks[id]?.kind === 'ncm') && store.komorebi.workflow !== 'ncm') {
+			if (target === 'selected' && selectedIds.some((id) => store.currentServer?.data.tasks[id]?.kind === 'ncm') && store.komorebi.workflow !== 'ncm') {
 				Popup({ message: 'NCM 任务不能应用 FFmpeg 预设。', level: NotificationLevel.warning });
 				return;
 			}
@@ -407,20 +411,40 @@ export const useAppStore = defineStore('app', {
 				return;
 			}
 			if (store.currentServer?.data) {
-				const ids = selectedIds;
+				const rawIds = target === 'all'
+					? Object.keys(store.currentServer.data.tasks).map(Number).filter((id) => id >= 0)
+					: selectedIds;
+				const ids = rawIds.filter((id) => {
+					const task = store.currentServer?.data.tasks[id];
+					return Boolean(task && task.kind !== 'ncm');
+				});
+				if (!ids.length) {
+					Popup({ message: target === 'all' ? '没有可应用 FFmpeg 预设的任务（已跳过 NCM 任务）。' : '没有可更新的选中任务。', level: NotificationLevel.warning });
+					return;
+				}
 				const paramsList = ids.map((id) => {
 					const inputs = (store.currentServer.data.tasks[id]?.after.input.files || [])
 						.map((file) => file.filePath)
 						.filter((filePath) => filePath && !filePath.startsWith('[')) as string[];
-					return store.buildKomorebiParamsForInputs(inputs);
+					const taskParams = store.buildKomorebiParamsForInputs(inputs);
+					if (taskParams) {
+						clearKomorebiCpuFallbackState(taskParams);
+					}
+					return taskParams;
 				}).filter(Boolean) as OutputParams[];
 				if (paramsList.length === ids.length) {
 					ids.forEach((id, index) => {
 						store.currentServer.data.tasks[id].after = paramsList[index];
 					});
 					store.currentServer.entity.setParameters(ids, paramsList);
-					store.taskSelectionModified = true;
-					Popup({ message: '已将 Komorebi 预设应用到选中任务。', level: NotificationLevel.ok });
+					if (target === 'all') {
+						store.globalParams = params;
+						store.taskSelectionModified = false;
+						Popup({ message: `已将当前 Komorebi 预设应用到 ${ids.length} 个任务。`, level: NotificationLevel.ok });
+					} else {
+						store.taskSelectionModified = true;
+						Popup({ message: '已将 Komorebi 预设应用到选中任务。', level: NotificationLevel.ok });
+					}
 					return;
 				}
 			}
@@ -456,16 +480,19 @@ export const useAppStore = defineStore('app', {
 			}
 			return [...new Set(expanded)];
 		},
-		async applyKomorebiNcmPreset(target: 'global' | 'selected' = 'selected'): Promise<void> {
+		async applyKomorebiNcmPreset(target: 'global' | 'selected' | 'all' = 'selected'): Promise<void> {
 			const store = useAppStore();
 			if (target === 'global') {
 				await nodeBridge.localStorage.set('komorebi.ncm', store.getCurrentNcmParams());
 				Popup({ message: '已将 NCM 参数设为全局参数，之后拖入的 NCM 会使用这套设置。', level: NotificationLevel.ok });
 				return;
 			}
-			const ids = [...store.selectedTask].filter((id) => store.currentServer?.data.tasks[id]?.kind === 'ncm');
+			const candidateIds = target === 'all'
+				? Object.keys(store.currentServer?.data.tasks || {}).map(Number).filter((id) => id >= 0)
+				: [...store.selectedTask];
+			const ids = candidateIds.filter((id) => store.currentServer?.data.tasks[id]?.kind === 'ncm');
 			if (!ids.length) {
-				Popup({ message: '请先选中 NCM 任务。', level: NotificationLevel.warning });
+				Popup({ message: target === 'all' ? '当前列表中没有 NCM 任务。' : '请先选中 NCM 任务。', level: NotificationLevel.warning });
 				return;
 			}
 			const bridge = store.currentServer?.entity;
@@ -481,7 +508,7 @@ export const useAppStore = defineStore('app', {
 					task.ncm = { ...task.ncm, ...params, inputs: task.ncm.inputs };
 				}
 			});
-			Popup({ message: '已将 NCM 参数应用到选中任务。', level: NotificationLevel.ok });
+			Popup({ message: target === 'all' ? `已将 NCM 参数应用到全部 ${ids.length} 个 NCM 任务。` : '已将 NCM 参数应用到选中任务。', level: NotificationLevel.ok });
 		},
 		async addNcmTasks(): Promise<number | undefined> {
 			const store = useAppStore();
@@ -984,11 +1011,15 @@ export const useAppStore = defineStore('app', {
 			const 这 = useAppStore();
 			const index = 这.servers.findIndex((server) => server.data.id === serverId);
 			if (index > -1) {
-				clearServerRuntimeTimers(这.servers[index].data);
+				const targetServer = 这.servers[index];
+				clearServerRuntimeTimers(targetServer.data);
+				targetServer.entity.removeAllListeners();
+				targetServer.entity.disconnect();
 				这.servers.splice(index, 1);
 			}
 			if (这.currentServerId === serverId) {
-				这.currentServerId = 这.servers[index - 1].data.id;
+				const nextIndex = Math.max(0, Math.min(index - 1, 这.servers.length - 1));
+				这.currentServerId = 这.servers[nextIndex]?.data.id || '';
 			}
 		},
 		/**
@@ -1006,7 +1037,7 @@ export const useAppStore = defineStore('app', {
 
 			const destroy = () => {
 				clearServerRuntimeTimers(server.data);
-				for (const eventName of ['connected', 'disconnected', 'error', 'ffmpegInfo', 'workingStatusUpdate', 'tasklistUpdate', 'taskUpdate', 'cmdUpdate', 'progressUpdate', 'taskNotification'] as any[]) {
+				for (const eventName of ['connected', 'disconnected', 'error', 'ffmpegInfo', 'workingStatusUpdate', 'tasklistUpdate', 'taskUpdate', 'cmdUpdate', 'progressUpdate', 'notificationUpdate'] as any[]) {
 					entity.removeAllListeners(eventName);
 				}
 			}
@@ -1018,8 +1049,7 @@ export const useAppStore = defineStore('app', {
 					console.log(`成功连接到服务 ${server.entity.ip}`);
 					这.pushMsg(`成功连接到服务 ${server.data.name}`, NotificationLevel.ok);
 					server.data.tasks = [];	// taskList 只包含 id，重连后需要清除旧 task 信息以获取最新数据。
-					这.updateServerProperties(server);
-					server.data.ffmpegInfo = { version: '', scanning: true, videoEncodersCount: 0, audioEncodersCount: 0, muxersCount: 0, demuxersCount: 0, filtersCount: 0 };
+					server.data.ffmpegInfo = { version: '', scanning: true, videoEncodersCount: 0, audioEncodersCount: 0, muxersCount: 0, demuxersCount: 0, filtersCount: 0, availableHardwareEncoders: [] };
 					try {
 						await 这.updateServerProperties(server);
 					} catch (error) {
@@ -1144,9 +1174,9 @@ export const useAppStore = defineStore('app', {
 			} as const;
 
 			if (isUserInteraction) {
-				// 瀛樼洏
-				clearTimeout((window as any).saveAllParaTimer);
-				(window as any).saveAllParaTimer = setTimeout(() => {
+				// 存盘
+				clearTimeout((window as any).saveFrontendSettingsTimer);
+				(window as any).saveFrontendSettingsTimer = setTimeout(() => {
 					nodeBridge.localStorage.set('frontendSettings', 这.frontendSettings);
 					console.log('Settings saved');
 				}, 700);

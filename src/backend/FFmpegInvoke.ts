@@ -146,6 +146,115 @@ const parseProgressStatus = (line: string) => {
 	};
 };
 
+export const isKomorebiAmfInitializationMessage = (message: string) => (
+	/DLL amfrt64\.dll failed to open/i.test(message)
+	|| /CreateComponent\(AMFVideoEncoder/i.test(message)
+	|| /AMFQueryVersion failed/i.test(message)
+	|| /Failed to create\s+hardware device context\s*\(AMF\)/i.test(message)
+	|| /AMF failed to initiali[sz]e/i.test(message)
+	|| /\[(?:h264|hevc|av1)_amf\b[^\n]*(?:not supported|failed|error)/i.test(message)
+);
+
+export const isKomorebiNvencInitializationMessage = (message: string) => (
+	/No (?:NVENC )?capable devices found/i.test(message)
+	|| /Cannot load nvcuda\.dll/i.test(message)
+	|| /Failed loading nvcuda/i.test(message)
+	|| /OpenEncodeSessionEx failed/i.test(message)
+	|| /InitializeEncoder failed/i.test(message)
+	|| /Codec not supported/i.test(message)
+	|| /10 bit encode not supported/i.test(message)
+	|| /B frames[^\n]*not supported/i.test(message)
+	|| /NVENC[^\n]*(?:initializ|initialis)[^\n]*(?:fail|error)/i.test(message)
+	|| /(?:initializ|initialis)[^\n]*(?:fail|error)[^\n]*NVENC/i.test(message)
+);
+
+export const isKomorebiQsvInitializationMessage = (message: string) => (
+	/(?:QSV|MFX)[^\n]*(?:initializ|initialis)[^\n]*(?:fail|error)/i.test(message)
+	|| /(?:initializ|initialis)[^\n]*(?:fail|error)[^\n]*(?:QSV|MFX)/i.test(message)
+	|| /Error (?:initializing|creating) an? (?:internal )?MFX session/i.test(message)
+	|| /No usable QSV device/i.test(message)
+	|| /QSV[^\n]*hardware device[^\n]*(?:fail|error)/i.test(message)
+	|| /hardware device[^\n]*(?:fail|error)[^\n]*QSV/i.test(message)
+);
+
+export const isKomorebiNvencBFrameFailureMessage = (message: string) => (
+	/B frames[^\n]*not supported/i.test(message)
+	|| /InitializeEncoder failed: invalid param/i.test(message)
+);
+
+export const isKomorebiHwDecodeFailureMessage = (
+	messages: Array<string | Pick<FFmpegMessage, 'message' | 'translatedMessage'>>,
+	args: string[] = [],
+	stopping = false,
+): boolean => {
+	if (stopping || !args.includes('-hwaccel_output_format')) {
+		return false;
+	}
+	const text = messages.map(getKomorebiMessageText).join('\n');
+	if (!text || komorebiCpuFallbackBlockers.some((pattern) => pattern.test(text))) {
+		return false;
+	}
+	return (
+		/Impossible to convert between the formats/i.test(text)
+		|| /hwaccel initiali[sz]ation returned error/i.test(text)
+		|| /Failed setup for format/i.test(text)
+		|| /Hardware frame/i.test(text)
+		|| /10 bit encode not supported/i.test(text)
+		|| /Failed to transfer data/i.test(text)
+		|| /Function not implemented/i.test(text)
+		|| /Device creation failed/i.test(text)
+		|| /Failed to create\s+(?:a\s+)?(?:CUDA|D3D11|QSV|Direct3D)/i.test(text)
+		|| /Invalid argument/i.test(text)
+	);
+};
+
+const komorebiCpuFallbackBlockers = [
+	/no such file or directory/i,
+	/does not exist/i,
+	/could not open input/i,
+	/error opening input/i,
+	/invalid data found when processing input/i,
+	/permission denied/i,
+	/no space left on device/i,
+	/codec not currently supported in container/i,
+	/could not find tag for codec/i,
+	/muxer .* does not support/i,
+	/error opening output/i,
+	/unable to open output/i,
+	/error while opening encoder for output stream[^\n]*audio/i,
+];
+
+const getKomorebiMessageText = (message: string | Pick<FFmpegMessage, 'message' | 'translatedMessage'>) => (
+	typeof message === 'string' ? message : `${message.message}\n${message.translatedMessage || ''}`
+);
+
+export const shouldKomorebiCpuFallback = (
+	messages: Array<string | Pick<FFmpegMessage, 'message' | 'translatedMessage'>>,
+	args: string[] = [],
+	stopping = false,
+): boolean => {
+	if (stopping) {
+		return false;
+	}
+	const text = messages.map(getKomorebiMessageText).join('\n');
+	if (!text || komorebiCpuFallbackBlockers.some((pattern) => pattern.test(text))) {
+		return false;
+	}
+	const usesAmf = args.some((arg) => /_(?:amf)$/i.test(arg));
+	const usesNvenc = args.some((arg) => /_(?:nvenc)$/i.test(arg));
+	const usesQsv = args.some((arg) => /_(?:qsv)$/i.test(arg));
+	if (usesAmf) {
+		return isKomorebiAmfInitializationMessage(text);
+	}
+	if (usesNvenc) {
+		return isKomorebiNvencInitializationMessage(text);
+	}
+	if (usesQsv) {
+		return isKomorebiQsvInitializationMessage(text);
+	}
+	return false;
+};
+
 export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegInvokerEvent>) {
 	public process: ChildProcess | null = null;
 	private mode: 'direct' | 'version' | 'metadata' | 'getCodecs' | 'getFormats' | 'getFilters' | 'getFrameInfo';
@@ -165,6 +274,7 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 
 	private stdoutBuffer: string = '';
 	private lastShowInfoStatusAt = 0;
+	private sawVideoFinish = false;
 
 	/**
 	 * @param mode 0: 直接执行 ffmpeg　1: 检测 ffmpeg 版本　２：多媒体文件信息读取
@@ -187,9 +297,12 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 			})
 			.catch((reason) => {
 				log.error(`ffmpeg 启动失败：${reason}`);
+				this.runningResult = 'failed';
+				this.messages.push({ stage: 'preparingDemuxer', message: `ffmpeg 启动失败：${reason}`, type: 'error' });
 				if (mode === 1) {
 					this.emit('version', {});
 				}
+				this.emit('closed', 1, 'failed');
 			});
 	}
 	mountSpawnEvents(): void {
@@ -199,24 +312,33 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 		this.process!.stderr!.on('data', (data) => {
 			this.stdoutProcessing(data);
 		});
-		this.process!.on('close', (code, signal) => {
-			setTimeout(() => {
-				this.emit('closed', code, this.runningResult);
-				if (this.mode === 'getCodecs') {
-					this.emit('codecs', this.codecsResult, this.encoderDetail);
-				} else if (this.mode === 'getFormats') {
-					this.emit('formats', this.formatsResult, this.encoderDetail);
-				} else if (this.mode === 'getFilters') {
-					this.emit('filters', this.filtersResult, this.encoderDetail);
-				} else if (this.mode === 'getFrameInfo') {
-					this.emit('frameInfo', { frames: this.framesResult });
-				}
-			}, 10);
+		this.process!.on('close', (code) => {
+			this.flushStdoutBuffer();
+			if (this.sawVideoFinish && !this.requireStop && !this.messages.find((message) => message.type === 'error') && this.runningResult !== 'failed') {
+				this.runningResult = 'success';
+			}
+			this.emit('closed', code ?? 0, this.runningResult);
+			if (this.mode === 'getCodecs') {
+				this.emit('codecs', this.codecsResult, this.encoderDetail);
+			} else if (this.mode === 'getFormats') {
+				this.emit('formats', this.formatsResult, this.encoderDetail);
+			} else if (this.mode === 'getFilters') {
+				this.emit('filters', this.filtersResult, this.encoderDetail);
+			} else if (this.mode === 'getFrameInfo') {
+				this.emit('frameInfo', { frames: this.framesResult });
+			}
 		});
 	}
 	stdoutProcessing(data: string): void {
 		this.stdoutBuffer += data.toString();
 		this.dataProcessing();
+	}
+	private flushStdoutBuffer(): void {
+		this.dataProcessing();
+		if (this.stdoutBuffer.length > 0) {
+			this.stdoutBuffer += '\n';
+			this.dataProcessing();
+		}
 	}
 	/**
 	 * FFmpeg 传回的数据处理总成
@@ -442,10 +564,12 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 			} else if (message.includes('Unrecognized hwaccel')) {
 				// 例：[vist#0:0/hevc @ 00000251f4c68e00] Unrecognized hwaccel: asa.
 				this.messages.push({ stage, sender, message, translatedMessage: i11n.ffmpeg.硬件编码器不存在, type: 'error' });
-			} else if (message.includes('DLL amfrt64.dll failed to open')) {
+			} else if (isKomorebiAmfInitializationMessage(message) || isKomorebiAmfInitializationMessage(thisLine)) {
 				this.messages.push({ stage, sender, message, translatedMessage: i11n.ffmpeg.硬件编码器初始化失败_amd, type: 'error' });
-			} else if (message.includes('CreateComponent(AMFVideoEncoderVCE_AVC) failed')) {
-				this.messages.push({ stage, sender, message, translatedMessage: i11n.ffmpeg.硬件编码器初始化失败_amd, type: 'error' });
+			} else if (isKomorebiNvencInitializationMessage(message) || isKomorebiNvencInitializationMessage(thisLine)) {
+				this.messages.push({ stage, sender, message: thisLine, type: 'error' });
+			} else if (isKomorebiQsvInitializationMessage(message) || isKomorebiQsvInitializationMessage(thisLine)) {
+				this.messages.push({ stage, sender, message: thisLine, type: 'error' });
 			} else if (message.includes('codec not currently supported in container')) {
 				// 例：[mp4 @ 000001d2146edf00] Could not find tag for codec ansi in stream #0, codec not currently supported in container
 				const codecName = selectString(message, 'for codec ', ' in stream', 0).text;
@@ -508,25 +632,24 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 			}
 		}
 
-		const newlinePos = this.stdoutBuffer.indexOf('\n');
-		const carriageReturnPos = this.stdoutBuffer.indexOf('\r');
-		const newLinePos = newlinePos < 0
-			? carriageReturnPos
-			: carriageReturnPos < 0
-				? newlinePos
-				: Math.min(newlinePos, carriageReturnPos);
-		if (newLinePos < 0) {
-			// 一行没接收完
-			return;
-		}
-		const thisLine = this.stdoutBuffer.slice(0, newLinePos);
-		this.stdoutBuffer = this.stdoutBuffer.slice(newLinePos + 1);
-		if (!thisLine) {
-			setTimeout(() => {
-				this.dataProcessing();
-			}, 0);
-			return;
-		}
+		while (true) {
+			suppressDataLine = false;
+			const newlinePos = this.stdoutBuffer.indexOf('\n');
+			const carriageReturnPos = this.stdoutBuffer.indexOf('\r');
+			const newLinePos = newlinePos < 0
+				? carriageReturnPos
+				: carriageReturnPos < 0
+					? newlinePos
+					: Math.min(newlinePos, carriageReturnPos);
+			if (newLinePos < 0) {
+				// 一行没接收完
+				return;
+			}
+			const thisLine = this.stdoutBuffer.slice(0, newLinePos);
+			this.stdoutBuffer = this.stdoutBuffer.slice(newLinePos + 1);
+			if (!thisLine) {
+				continue;
+			}
 
 		/**
 		 * ffmpeg 日志流程：
@@ -577,12 +700,7 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 					this.readingInputsInfoBuffer.push(thisLine);
 					this.sm = 'inputInfoPrinting';	// 暂存当前行，转入 inputInfoPrinting，等待下一个 Input 或 StreamMapping 到达之后将所有暂存用于输入信息识别
 				} else if (thisLine.includes('video:')) {	// finish
-					setTimeout(() => {
-						// 存储空间已满时、产生错误但仍编码到末尾时也会产生 finished，但这算是编码失败
-						if (!this.requireStop && !this.messages.find((message) => message.type === 'error') && this.runningResult !== 'failed') {
-							this.runningResult = 'success';
-						}
-					}, 100);
+					this.sawVideoFinish = true;
 				} else if (thisLine.includes(`'ffmpeg'`)) {	// version（Windows）：'ffmpeg' 不是内部或外部命令，也不是可运行的程序
 					this.emit('version', {});
 				} else if (thisLine.includes('not found')) {	// version（Linux）：/bin/sh: 1: ffmpeg: not found
@@ -709,33 +827,41 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 				if (thisLine.startsWith('     ')) {
 					// 上一个参数
 					const option = this.readingAVOption;
+					if (!option) {
+						break;
+					}
 					const flagsRegx = thisLine.match(/([\w|+|-|\.]+) +([\w|\.]+) ?(.+)?/);
 					const intRegx = thisLine.match(/([\w|+|-|\.]+) +([-+]?\d+) +([\w|\.]+) ?(.+)?/);
+					if (option.type === 'flags' && !flagsRegx) {
+						break;
+					}
+					if (option.type !== 'flags' && !intRegx) {
+						break;
+					}
 					if (!option.options) {
 						option.options = [];
 					}
-					const value = option.type === 'flags' ? flagsRegx[1] : +intRegx?.[2];
-					const name = option.type === 'int' ? intRegx[1] : undefined;
-					const description = option.type === 'flags' ? flagsRegx[3] : intRegx?.[4];
+					const value = option.type === 'flags' ? flagsRegx![1] : +intRegx![2];
+					const name = option.type === 'int' ? intRegx![1] : undefined;
+					const description = option.type === 'flags' ? flagsRegx![3] : intRegx![4];
 					if (option.type === 'flags' && !isNaN(+option.default) && option.default == this.readingAVOption.options.length) {
-						// flags 的 default 有几种表达形式：string（不用处理，default 直接就是这个 value）、string+string+…（不用处理）、int（如 h264_vulkan 的 usage）（表示选项的序号，需要把序号转换为字符串）
 						this.readingAVOption.default = value;
 					}
 					if (option.type === 'int' && isNaN(+option.default) && option.default == intRegx?.[1]) {
-						// int 则是把字符串转换为数字
-						this.readingAVOption.default = +intRegx?.[2];
+						this.readingAVOption.default = +intRegx![2];
 					}
 					this.readingAVOption.options.push({
 						value, name, description
 					});
 				} else if (thisLine.startsWith('  ')) {
-					// 新的参数
-					//   -preset            <int>        E..V....... (from 1 to 7) (default medium)
-						//      veryfast        7            E..V.......
-					//    duration          <int>        ..F.A...... How to determine the end-of-stream. (from 0 to 2) (default longest)
-						//      longest         0            ..F.A...... Duration of longest input.
 					const basicInfoRegx = thisLine.match(/-?([\w-]+) +(\[?<.+> *\]?) *([\w\.]+) ?(.+)?/);
-					// 0：全文　1. 参数名称　2. 参数类型　3. 不知道是啥　4. 描述（含取值范围）
+					if (!basicInfoRegx) {
+						break;
+					}
+					const typeMatch = basicInfoRegx[2].includes('[') ? basicInfoRegx[2].match(/[\w_]+/) : basicInfoRegx[2].match(/[\w+]+/);
+					if (!typeMatch) {
+						break;
+					}
 					const minmaxRegx = thisLine.match(/\(from ([\w+-\.]+) to ([\w+-\.]+)\)/);
 					const defaultRegx = thisLine.match(/\(default "?([\w+-\.]+)\)"?/);
 					const parseValue = (value: string) => {
@@ -747,31 +873,28 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 						} else if (value !== undefined) {
 							return value;
 						}
-					}
+					};
 					const min = minmaxRegx ? parseValue(minmaxRegx[1]) : undefined as any;
 					const max = minmaxRegx ? parseValue(minmaxRegx[2]) : undefined as any;
 					const defaultValue = defaultRegx ? parseValue(defaultRegx[1]) : undefined;
 					const option: EncoderOption = {
 						name: basicInfoRegx[1],
-						type: basicInfoRegx[2].includes('[') ? basicInfoRegx[2].match(/[\w_]+/)[0] + '[]' : basicInfoRegx[2].match(/[\w+]+/)[0] as any,
+						type: (basicInfoRegx[2].includes('[') ? typeMatch[0] + '[]' : typeMatch[0]) as any,
 						description: basicInfoRegx[4],
 						min,
 						max,
 						default: defaultValue,
 					};
-					this.readingAVOption = option;	// flags 或者部分 int 情况下有多行（偶尔 boolean 也会有“auto”这种多行的情况）
+					this.readingAVOption = option;
 					this.encoderDetail.options.push(option);
 				}
 				break;
 			}
 
-		if (!suppressDataLine) {
-			this.emit('data', { content: thisLine });
+			if (!suppressDataLine) {
+				this.emit('data', { content: thisLine });
+			}
 		}
-		setTimeout(() => {
-			// 约等于 while (true)，但加个延迟用于 doEvents
-			this.dataProcessing();
-		}, 0);
 	}
 	kill(callback: () => void): void {
 		let done = false;
@@ -851,29 +974,42 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 			finish();
 			return;
 		}
+		this.requireStop = true;
+		this.once('closed', finish);
+		const sendQuit = () => {
+			try {
+				if (currentProcess.stdin?.writable) {
+					currentProcess.stdin.write('q');
+				} else {
+					currentProcess.kill();
+				}
+			} catch (error) {
+				log.warn(`ffmpeg soft exit failed: ${error}`);
+				try {
+					currentProcess.kill();
+				} catch {
+					finish();
+				}
+			}
+		};
 		if (this.paused) {
+			const pid = currentProcess.pid;
+			this.paused = false;
+			if (process.platform === 'win32' && pid) {
+				osBridge.pauseNresumeProcess(false, pid)
+					.catch((error) => {
+						log.warn(`ffmpeg resume before exit failed: ${error}`);
+					})
+					.finally(sendQuit);
+				return;
+			}
 			try {
 				this.resume();
 			} catch (error) {
 				log.warn(`ffmpeg resume before exit failed: ${error}`);
 			}
 		}
-		this.requireStop = true;
-		this.once('closed', finish);
-		try {
-			if (currentProcess.stdin?.writable) {
-				currentProcess.stdin.write('q');
-			} else {
-				currentProcess.kill();
-			}
-		} catch (error) {
-			log.warn(`ffmpeg soft exit failed: ${error}`);
-			try {
-				currentProcess.kill();
-			} catch {
-				finish();
-			}
-		}
+		sendQuit();
 	}
 	pause(): void {
 		if (!this.process || this.paused) {

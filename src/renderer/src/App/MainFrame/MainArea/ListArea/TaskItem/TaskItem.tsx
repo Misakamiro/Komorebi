@@ -213,7 +213,7 @@ export const TaskItem = defineComponent((props: Props) => {
 	// #region 其他样式
 
 	const showDashboard = computed(() => [TaskStatus.running, TaskStatus.paused, TaskStatus.paused_queued, TaskStatus.stopping, TaskStatus.finishing].includes(props.task.status) || uploadStatus.value !== 'fine');
-	const dashboardType = computed(() => showDashboard ? (uploadStatus.value !== 'fine' ? 'transfer' : 'convert') : 'none');
+	const dashboardType = computed(() => showDashboard.value ? (uploadStatus.value !== 'fine' ? 'transfer' : 'convert') : 'none');
 
 	const taskNameStyle = computed(() => {
 		const width = (() => {
@@ -381,7 +381,7 @@ export const TaskItem = defineComponent((props: Props) => {
 	const openFile = (filePath: string, outputIndex?: number) => {
 		const entity = appStore.currentServer.entity;
 		if (entity.ip === 'localhost') {
-			nodeBridge.openFile(`"${filePath}"`);
+			nodeBridge.openFile(filePath);
 		} else {
 			const task = props.task;
 			const newFileBaseName = getOutputFileBaseName(props.task.after.outputs[outputIndex].mux, task.taskName);
