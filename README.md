@@ -1,10 +1,28 @@
-# Komorebi
+<h1 align="center">Komorebi</h1>
 
 <p align="center">
-  <a href="#zh-cn">简体中文</a> |
-  <a href="#en">English</a> |
+  <strong>简单、高效、自动化的 Windows 桌面媒体转换工具 — 默认零门槛，展开专业全能</strong><br/>
+  <sub>A simple, fast, and automated Windows desktop media converter — effortless by default, deeply customizable when you need it</sub>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Misakamiro/Komorebi/releases/latest">
+    <img src="https://img.shields.io/github/v/release/Misakamiro/Komorebi?label=Release&color=0ea5e9" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-2563eb" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Stack-Electron%20%7C%20Vue%203%20%7C%20FFmpeg-10b981" alt="Tech Stack" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-See%20LICENSE-64748b" alt="License" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="#zh-cn">简体中文</a> ·
+  <a href="#en">English</a> ·
   <a href="#ja">日本語</a>
 </p>
+
+---
 
 <a id="zh-cn"></a>
 
@@ -12,134 +30,105 @@
 
 [English](#en) | [日本語](#ja)
 
-Komorebi 是一个面向 Windows 桌面的媒体转换工具，理念是简单、高效、自动化。
+**Komorebi** 基于 [FFBox](https://github.com/ttqftech/FFBox) 5.x 深度重构，底层驱动 FFmpeg / FFprobe 与 ncmdump，专为 Windows 日常与进阶媒体处理打造：
 
-它基于 [FFBox](https://github.com/ttqftech/FFBox) 5.x 改造，底层调用 FFmpeg / FFprobe 处理音视频，并加入了更适合日常使用的 Komorebi 引导界面。你不需要先理解一长串 FFmpeg 参数，只要选择场景、格式和质量，软件会自动生成更稳妥的转换方案。
+- **新手无脑好用**：拖入文件自动识别工作流，选场景、格式和质量即可转换；软件自动探针检测显卡并拦截非法参数组合。
+- **高阶专业可调**：一键展开「进阶自定义」，精细控制码控（CRF / VBR）、色深、裁切缩放、HDR→SDR、响度归一化、片段裁剪与附加 FFmpeg 参数，并保存为个人方案复用。
+- **开箱自带更新与安全隔离**：内置 GitHub Releases 自动更新（含加密哈希校验）与严格本地安全边界，退出不留后台残留进程。
 
-### 适合做什么
+### 四大核心工作流
 
-- 把视频压小，方便收藏、发送、上传或长期保存。
-- 把常见音频转换成 MP3、FLAC、AAC、OPUS 等格式。
-- 只更换视频封装，比如从 MKV 转成 MP4，尽量不重新编码。
-- 批量处理 NCM 音乐文件。
-- 批量转换大量媒体文件，并查看进度、日志、速度和输出大小。
+| 工作流 | 支持格式 / 能力 | 典型用途 |
+| --- | --- | --- |
+| **视频压缩** | H.264、H.265/HEVC、AV1、VP9、MPEG-4、GIF、AMV；MP4/MKV/WebM/MOV/M4V/FLV/TS/AVI/GIF/AMV | 压小体积、社媒分享、番剧/电影收藏、网课归档、制作 GIF / AMV |
+| **音频转换** | MP3、FLAC、WAV、AAC、M4A、OGG、WMA、OPUS、AC3、MP2；4 大音频快捷场景 | 音乐格式互转、无损提取、播客语音单声道 + 响度均衡 |
+| **无损转封装** | MP4、MKV、MOV、M4V、WebM、FLV、TS、AVI、WMV、3GP、AMV | 优先流复制零画质损失换容器；不兼容时自动高保真转码兜底 |
+| **NCM 批量转换** | 单文件 / 文件夹递归扫描、保留源格式或转指定音频格式、核验成功后可选删源 | 网易云 `.ncm` 音乐一键批量解密与格式转换 |
 
-### 主要功能
+### 核心亮点
 
-**视频压缩**
+#### 1. 9 大科学视频场景 + 4 大音频场景
+不再共用一套粗糙参数，按编码器真实视觉刻度（如 x264/x265 0–51 与 SVT-AV1/VP9 0–63）独立校准 CRF/CQ、GOP 与自适应量化：
 
-- 支持动画 / 二次元、录屏 / 游戏、摄影等场景预设。
-- 支持 H.264、H.265 / HEVC、AV1、VP9、MPEG-4、GIF、AMV 等视频编码与输出形式。
-- 支持 MP4、MKV、WebM、MOV、M4V、FLV、TS、AVI、GIF、AMV 等封装格式。
-- 支持 NVIDIA NVENC、Intel QSV、AMD AMF 硬件加速编码：启动时自动实机探测本机真实可用的硬件编码器并在界面标注状态，优先使用零拷贝硬解管线，失败时按“零拷贝 GPU → 软解 GPU → 其他可用 GPU → CPU”逐级安全回退，并自动兼容 10-bit 片源转 H.264。
-- 会根据封装格式自动修正不兼容的编码组合，减少失败概率；支持 AVI 下自由选择 H.264 或 MPEG-4，以及清晰的 4 档质量与自适应音轨码率（192k → 64k）。
-- 支持保留源音轨、静音视频、添加外部音轨。
-- 支持输出分辨率、画面比例、帧率和速度档位调节；从 AVI / AMV 切回常规容器时自动恢复默认分辨率与帧率。
-- 支持自定义输出目录和输出文件名模板。
-- 转换前通过独立预测模型估算输出大小和压缩率（区分 CPU / 硬件编码、MPEG-4 与 AMV 帧内模型），若预计明显增大体积会自动提示预警。
-- 转换完成后读取真实输出文件大小，显示实际压缩率或实际增大比例。
+| 视频场景 | 适用内容 | 核心科学策略 |
+| --- | --- | --- |
+| **通用均衡** *(默认)* | 日常混合视频 | HEVC MP4 + `faststart`，画质与体积最稳妥平衡 |
+| **动画 / 二次元** | 番剧、手绘、平面线条 | 保护锐利边缘并抑制暗场色带（`aq-mode=3` / `animation`） |
+| **录屏 / 游戏实况** | 高帧率游戏、桌面操作 | 强化文字与 UI 清晰度，长关键帧（`keyint=300` / SVT `scm=2`） |
+| **摄影 / 实拍 Vlog** | 相机与手机实拍 | 时空自适应量化保护自然纹理，减少运动涂抹 |
+| **电影 / 剧集收藏** | 电影压制与高保真保存 | 优先 10-bit HEVC MKV，`-2 CRF` 偏移，保留暗部胶片质感与字幕 |
+| **社媒 / 微信 / 手机分享** | 微信、短视频、网页播放 | 强制 H.264 8-bit `yuv420p` + High@4.1 + `faststart`，杜绝黑屏/发不出 |
+| **网课 / PPT / 会议录屏** | 静态画面、文字演示 | 超长 GOP（600）+ 24 FPS + 单声道 64k 语音，极限瘦身 |
+| **监控 / 行车记录 / 长期归档** | 长时长低体积归档 | 存储空间优先（`+3 CRF` 偏移 + 长 GOP） |
+| **剪辑代理 / 高保真母版** | PR / 达芬奇二次剪辑 | 短 GOP（1s）逐帧拖拽流畅 + `-3 CRF` 高画质 + 256k 音频 |
 
-**音频转换**
+> 音频工作流同步内置 **通用音乐**、**无损收藏（FLAC）**、**语音 / 播客（Opus 64k 单声道 + 响度归一化）** 与 **小体积分享（AAC 96k）** 四大快捷场景。
 
-- 支持 MP3、FLAC、WAV、AAC、M4A、OGG、WMA、OPUS、AC3、MP2。
-- 提供无损 / 高质量、标准、小体积、极小体积等质量档位。
-- 支持批量转换和统一输出命名。
+#### 2. 自定义方案管理（Profiles）
+- 参数面板顶部集成「我的方案」管理栏，可将基础 + 进阶参数保存为命名方案，支持一键切换、更新修改、重命名、删除与恢复默认。
+- 支持 **JSON 导出 / 导入** 跨设备迁移或分享方案，导入时自动清洗并纠错畸形配置。
 
-**转封装**
+#### 3. 渐进式进阶自定义 + 智能自动纠错引擎
+- **默认收起，保持清爽**；展开「进阶自定义」可调整：码控模式（智能 / 自定义 CRF / 目标码率 VBR）、8/10-bit 色深、画面适配（黑边填充 / 居中裁切 / 拉伸）与自定义宽高、HDR→SDR 色调映射、去隔行（`yadif`）、关键帧间隔（GOP）、音频编码器/码率/声道/采样率/EBU R128 响度归一化/音量增益、字幕/元数据/`faststart`、时间片段裁剪，以及附加 FFmpeg 参数。
+- **前后端双端自动纠错**：实时拦截并自动修正 20+ 类常见踩坑组合（如 WebM 选 AAC/H.264、10-bit 搭配不支持的硬件 H.264、音频流复制叠加滤镜、Opus 非法采样率、WMA 超 2 声道/48 kHz、奇数自定义宽高、非法裁剪区间、危险附加参数注入等），给出清晰温和的原因提示，保证用户自由自定义也不会跑挂。
 
-- 默认尽量使用流复制，速度更快，画质不二次损失。
-- 支持 MP4、MKV、MOV、M4V、WebM、FLV、TS、AVI、AMV 等容器。
-- 支持调整分辨率、画面比例和帧率。
-- 按容器能力智能处理字幕、元数据与 `faststart`，并支持添加外部音轨。
-- 当目标容器不兼容源编码时，会自动切换到高保真转码兜底（同样支持硬件编码与多级回退）。
+#### 4. GPU 硬件加速探针、零拷贝管线与多级回退
+- 支持 **NVIDIA NVENC**、**Intel QSV**、**AMD AMF**，启动时对本机显卡执行 1 帧实机探针并在界面标注真实可用状态。
+- 兼容时优先启用 CUDA / QSV / D3D11 零拷贝硬解管线；遇驱动、色深、旋转或分辨率异常时按 **「零拷贝 GPU → 软解 GPU → 下一可用 GPU → CPU」** 自动无感回退。
 
-**NCM 转换**
+#### 5. 独立体积预测与实时监控
+- 转换前通过独立预测模型区分 CPU/GPU 效率、场景、自定义 CRF/VBR、自定义分辨率与裁剪时长，准确估算输出体积与压缩率；预计体积增长 ≥ 1.5× 时自动预警。
+- 实时展示进度、速度、码率、输出大小、剩余时间、日志与 Windows 任务栏进度；转换后显示真实输出大小与实际压缩率。
 
-- 支持选择单个 `.ncm` 文件。
-- 支持选择文件夹并递归扫描。
-- 支持按源音乐自动输出格式。
-- 可选择转换成功后删除源文件。
+#### 6. GitHub Releases 自动更新与安全边界
+- **内置自动更新**：支持启动静默检查（可在设置中开关）与手动检查，标题栏与设置/关于页一键查看更新日志、实时下载并校验 `SHA-256 / SHA-512` 哈希；自动识别安装版（先安全关闭后台服务再拉起安装向导）与便携版（下载便携压缩包后自动定位文件夹）。
+- **安全加固**：Electron 启用 `contextIsolation`、`sandbox`、`webSecurity` 与严格 CSP；本地服务默认绑定 `127.0.0.1` 并采用每次启动随机生成的 `KOMOREBI_IPC_TOKEN`、`Host`/`Origin` 校验及路径穿越/SSRF 防护；删除任务与退出软件彻底清理子进程树。
 
-### 批量任务、进度与安全
+### 下载与安装
 
-- 支持拖入文件、文件夹或文本路径创建任务。
-- 支持任意支持格式拖入，并自动切换到适合的处理模式。
-- 支持单任务和多输入任务。
-- 支持队列开始、暂停、停止、重置和删除（删除或退出软件时完整清理子进程，不留后台残留）。
-- 支持任务列表多选操作，以及“应用参数到全部任务”（自动跳过不兼容的 NCM 任务）。
-- 显示转码进度、速度、码率、输出大小、剩余时间、日志与 Windows 任务栏进度。
-- 进度图表对异常和空数据做了保护，避免压缩后变大或数据缺失时界面卡住。
-- 本地桌面服务默认仅监听 `127.0.0.1`（如需远程访问可通过 `--host` 参数显式开启），并对上传文件名做路径穿越校验。
+请前往 GitHub Releases 获取最新版：
 
-### 界面和语言
+👉 **[https://github.com/Misakamiro/Komorebi/releases/latest](https://github.com/Misakamiro/Komorebi/releases/latest)**
 
-- 内置简体中文、English、日本語三种界面语言。
-- 安装包安装时可选择语言。
-- 设置页可以随时切换语言。
-- 参数切换、预设选择、面板切换都有过渡动画。
-- 支持默认、快速、慢速等动画速率选项。
-- 使用 Komorebi 动漫角色图标和引导图片，让引导、拖拽、退出确认等界面风格统一。
-- 设置中提供“关于”页面，介绍 Komorebi 的理念和引用项目。
+- **`Komorebi_*.exe`**：Windows x64 标准安装版（推荐，支持安装后自动更新）。
+- **`Komorebi_*_win-x64_portable.zip`**：Windows x64 免安装便携版，解压即用。
 
-### 下载
+### 界面与多语言
 
-请到 GitHub Releases 下载最新版本：
+- 内置 **简体中文**、**English**、**日本語** 三语界面与多语言安装器，可在设置中随时切换。
+- 支持浅色 / 深色 / 跟随系统主题，以及默认 / 快速 / 慢速过渡动画速率。
 
-[https://github.com/Misakamiro/Komorebi/releases/latest](https://github.com/Misakamiro/Komorebi/releases/latest)
+### 开源致谢与许可
 
-推荐普通用户下载：
+Komorebi 基于以下优秀开源项目构建：
 
-- `Komorebi_*.exe`：安装版
-- `Komorebi_*_portable.zip`：免安装版
+- [FFBox](https://github.com/ttqftech/FFBox) — 桌面架构与任务队列基础
+- [FFmpeg](https://ffmpeg.org/) — 核心音视频编解码、滤镜与封装引擎
+- [ncmdump](https://github.com/taurusxin/ncmdump) — NCM 音频解密工具
 
-### 引用项目
+许可与声明文件：`LICENSE`、`NOTICE-Komorebi.md`、`licenses/FFBox-LICENSE.txt`、`tools/LICENSE-ffmpeg.txt`、`tools/LICENSE-ncmdump.txt`。
 
-Komorebi 基于这些优秀项目构建：
+### 本地开发与测试
 
-- FFBox: [https://github.com/ttqftech/FFBox](https://github.com/ttqftech/FFBox)
-- FFmpeg: [https://ffmpeg.org/](https://ffmpeg.org/)
-- ncmdump: [https://github.com/taurusxin/ncmdump](https://github.com/taurusxin/ncmdump)
+技术栈：Electron、Vue 3、Pinia、TypeScript、Vite、Koa、WebSocket。
 
-相关许可和来源声明请阅读：
-
-- `LICENSE`
-- `NOTICE-Komorebi.md`
-- `licenses/FFBox-LICENSE.txt`
-- `tools/LICENSE-ffmpeg.txt`
-- `tools/LICENSE-ncmdump.txt`
-
-### 开发说明
-
-本项目主要面向 Windows 桌面端，使用 Electron、Vue 3、Pinia、TypeScript、Vite 和 Koa 构建。
-
-常用命令：
+准备外部工具（仓库不提交大型二进制）：将 `ffmpeg.exe`、`ffprobe.exe`、`ncmdump.exe` 放入 `tools/` 目录。
 
 ```powershell
+# 安装依赖与开发运行
 pnpm install
 pnpm run dev:frontend
-pnpm run typecheck
-pnpm run build:everything
-```
 
-如果本地 PowerShell 未将 `pnpm` 加入 `PATH`，也可以直接运行：
-
-```powershell
+# 类型检查与全量构建（若 pnpm 不在 PATH，可用下方等效命令）
 .\node_modules\.bin\tsc.cmd --noEmit
 node scripts/build-frontend.mjs
 node scripts/build-backend.mjs
 .\node_modules\.bin\electron-builder.cmd
 ```
 
-自动化回归与实机 FFmpeg 验证脚本位于 `scripts/test-komorebi-*.mjs`（涵盖视频质量、硬件编码与 GPU 零拷贝管线、体积预测模型、AVI/AMV、回退与帧率、以及安全/稳定性单测）。更多交接与开发细节请参考 [AGENTS.md](AGENTS.md) 与 [docs/HANDOFF.md](docs/HANDOFF.md)。
+项目内置 **13 套自动化回归与本机 FFmpeg / GPU 实测脚本**（`scripts/test-komorebi-*.mjs`），覆盖场景与方案、自动纠错、自动更新、安全审计、边界条件、GPU 零拷贝、体积预测及 AVI/AMV 编码。更多架构与协作规范见 [AGENTS.md](AGENTS.md) 与 [docs/HANDOFF.md](docs/HANDOFF.md)。
 
-仓库不会提交这些本地构建产物或大型二进制文件：
-
-- `node_modules/`
-- `app/`
-- `release/`
-- `tools/*.exe`
-
-如果需要本地构建，请自行准备 `tools/ffmpeg.exe`、`tools/ffprobe.exe` 和 `tools/ncmdump.exe`。
+---
 
 <a id="en"></a>
 
@@ -147,123 +136,60 @@ node scripts/build-backend.mjs
 
 [简体中文](#zh-cn) | [日本語](#ja)
 
-Komorebi is a media conversion tool for Windows desktops. Its design philosophy is simple, efficient, and automated.
+**Komorebi** is a Windows desktop media converter rebuilt on top of [FFBox](https://github.com/ttqftech/FFBox) 5.x, powered by FFmpeg / FFprobe and ncmdump. It combines an effortless guided workflow with deep customization and automatic safety checks:
 
-It is rebuilt on top of [FFBox](https://github.com/ttqftech/FFBox) 5.x and uses FFmpeg / FFprobe for media processing. Komorebi adds a friendlier guided workflow for everyday use: instead of writing long FFmpeg commands, you choose a scene, format, and quality level, and the app generates a safer conversion plan for you.
+- **Effortless by default**: Drop files or folders, auto-detect the right workflow, pick a scene and quality tier, and convert—Komorebi probes your GPU and fixes incompatible settings automatically.
+- **Deeply customizable when needed**: Expand **Advanced Options** for custom CRF/VBR, 8/10-bit depth, pad/crop/stretch & custom dimensions, HDR-to-SDR tone mapping, deinterlacing, GOP, audio codec/loudnorm, trim ranges, and extra FFmpeg flags—then save your setup as reusable personal profiles.
+- **Built-in auto-updates & hardened security**: Verifies GitHub Release downloads via `SHA-256 / SHA-512`, cleanly stops background services before updating, and enforces strict Electron/API security boundaries.
 
-### What It Is For
+### Four Core Workflows
 
-- Compress videos for storage, sharing, uploading, or long-term archiving.
-- Convert common audio files to MP3, FLAC, AAC, OPUS, and other formats.
-- Change the container, such as MKV to MP4, with stream copy whenever possible.
-- Batch-convert NCM music files.
-- Process large batches of media while watching progress, logs, speed, and output size.
+| Workflow | Formats & Capabilities | Typical Use Cases |
+| --- | --- | --- |
+| **Video Compression** | H.264, H.265/HEVC, AV1, VP9, MPEG-4, GIF, AMV across MP4/MKV/WebM/MOV/M4V/FLV/TS/AVI/GIF/AMV | Shrinking files, social sharing, movie/anime archival, lecture compression, GIF/AMV export |
+| **Audio Conversion** | MP3, FLAC, WAV, AAC, M4A, OGG, WMA, OPUS, AC3, MP2 + 4 quick audio scenes | Music format conversion, lossless FLAC extraction, mono + loudnorm podcasts |
+| **Lossless Remux** | MP4, MKV, MOV, M4V, WebM, FLV, TS, AVI, WMV, 3GP, AMV | Fast stream copy without re-encoding; auto-transcodes with GPU fallback when incompatible |
+| **NCM Batch Convert** | Single `.ncm` or recursive folder scan, auto or target format, verified post-delete | Batch decrypting and converting `.ncm` audio collections |
 
-### Core Features
+### Key Highlights
 
-**Video Compression**
-
-- Scene presets for animation / anime, screen recording / games, and photography.
-- Video codec support for H.264, H.265 / HEVC, AV1, VP9, MPEG-4, GIF, and AMV.
-- Container support for MP4, MKV, WebM, MOV, M4V, FLV, TS, AVI, GIF, and AMV.
-- Hardware acceleration for NVIDIA NVENC, Intel QSV, and AMD AMF: probes actually usable local GPU encoders on startup and shows availability in the UI, uses zero-copy hardware decode when possible, falls back progressively (zero-copy GPU → software decode + GPU → next available GPU vendor → CPU), and handles 10-bit sources when encoding to H.264.
-- Automatically corrects incompatible codec and container combinations; supports choosing H.264 or MPEG-4 for AVI with clear 4-tier quality steps and adaptive audio bitrates (192k → 64k).
-- Supports keeping source audio, creating silent videos, or adding external audio tracks.
-- Adjustable output resolution, aspect ratio, frame rate, and speed profile, with automatic reset when switching back from AVI / AMV to standard containers.
-- Custom output folder and output filename templates.
-- Dedicated size estimator before conversion (accounting for CPU vs. GPU encoder efficiency, MPEG-4, and intra-frame AMV) with an upfront warning when large size growth is expected.
-- Actual output size and real compression ratio after conversion, including cases where the file becomes larger.
-
-**Audio Conversion**
-
-- Supports MP3, FLAC, WAV, AAC, M4A, OGG, WMA, OPUS, AC3, and MP2.
-- Provides lossless / high quality, standard, small size, and tiny size quality profiles.
-- Supports batch conversion and consistent output naming.
-
-**Remux**
-
-- Uses stream copy by default whenever possible, making conversion faster and avoiding quality loss.
-- Supports MP4, MKV, MOV, M4V, WebM, FLV, TS, AVI, and AMV containers.
-- Supports resolution, aspect ratio, and frame-rate adjustments.
-- Handles subtitles, metadata, `faststart`, and external audio tracks according to container capabilities.
-- Falls back to high-fidelity transcoding (with hardware acceleration and multi-stage fallback) when the target container cannot hold the source streams.
-
-**NCM Conversion**
-
-- Supports single `.ncm` files.
-- Supports folder selection and recursive scanning.
-- Outputs according to the source music format when possible.
-- Can delete the source file after successful conversion.
-
-### Batch Tasks, Progress, and Safety
-
-- Create tasks by dragging files, folders, or text paths into the app.
-- Accepts supported formats in any mode and automatically switches to a suitable workflow.
-- Supports single-task and multi-input task modes.
-- Supports queue start, pause, stop, reset, and delete (with clean child-process termination on task deletion and app exit).
-- Supports multi-select operations and "Apply parameters to all tasks" (safely skipping incompatible NCM tasks).
-- Shows conversion progress, speed, bitrate, output size, remaining time, logs, and Windows taskbar progress.
-- Protects progress charts from empty or abnormal data so the UI never freezes.
-- Local desktop service binds to `127.0.0.1` by default (override via `--host` if remote access is needed) and blocks upload path traversal.
-
-### Interface and Language
-
-- Built-in UI languages: Simplified Chinese, English, and Japanese.
-- The installer lets users choose a language.
-- The Settings page lets users switch languages at any time.
-- Parameter changes, preset selection, and panel transitions include smooth animations.
-- Animation speed can be set to default, fast, or slow.
-- Komorebi uses a unified anime character icon and guide images across onboarding, drag-and-drop, exit confirmation, and related screens.
-- The Settings page includes an About section explaining Komorebi's philosophy and referenced projects.
+- **9 Scientific Video Scenes + 4 Audio Scenes**: General Balanced *(default)*, Anime / 2D, Screen / Gameplay, Photography / Vlog, Cinema / Archival Movie, Social / Mobile / Messaging (`H.264 8-bit MP4 + faststart`), Lecture / Slides (long GOP + 24 FPS + mono speech), Dashcam / Archive, and Editing Proxy / Mastering (short 1s GOP). Per-codec calibrated CRF scales (`0–51` for x264/x265 vs. `0–63` for SVT-AV1/VP9).
+- **Custom Profile Management**: Save, update, rename, delete, reset, and export/import profiles as JSON directly from the top Profile Bar (imported JSON is auto-validated and sanitized).
+- **Progressive Customization + Dual-End Auto-Correction Engine**: Keeps the default UI clean while unlocking full control when expanded. A shared validator runs in both the UI and backend to catch and auto-correct 20+ error-prone combinations (container/codec mismatches, unsupported 10-bit HW encodes, audio stream copy + filters, Opus sample rates, WMA/MP3/AC3 limits, odd dimensions, invalid trims, unsafe extra flags) with plain-language explanations.
+- **Real GPU Probing & Multi-Stage Fallback**: Probes NVIDIA NVENC, Intel QSV, and AMD AMF with a real 1-frame test on startup, prefers zero-copy hardware decode (CUDA/QSV/D3D11), and falls back gracefully (`zero-copy GPU → soft-decode GPU → next GPU → CPU`).
+- **Accurate Size Estimator**: Accounts for CPU vs. GPU encoder efficiency, scene, custom CRF/VBR, custom dimensions, and trimmed duration, with a warning when output is predicted to grow ≥ 1.5×.
+- **GitHub Releases Auto-Updater**: Silent startup check (toggleable) + manual check in Settings/About and a subtle TitleBar badge; distinguishes Installed vs. Portable editions, verifies `SHA-256 / SHA-512` checksums, shuts down `KomorebiService.exe` cleanly, and launches the installer (or reveals the portable zip).
+- **Desktop Security Hardening**: Enforces `contextIsolation`, `sandbox`, `webSecurity`, strict CSP, per-launch random `KOMOREBI_IPC_TOKEN`, `127.0.0.1` loopback binding with `Host`/`Origin` checks, path traversal defense, and Webhook SSRF blocking.
 
 ### Download
 
-Download the latest version from GitHub Releases:
+Get the latest release from GitHub Releases:
 
-[https://github.com/Misakamiro/Komorebi/releases/latest](https://github.com/Misakamiro/Komorebi/releases/latest)
+👉 **[https://github.com/Misakamiro/Komorebi/releases/latest](https://github.com/Misakamiro/Komorebi/releases/latest)**
 
-Recommended downloads:
+- **`Komorebi_*.exe`**: Windows x64 installer (recommended; supports in-app updates).
+- **`Komorebi_*_win-x64_portable.zip`**: Windows x64 portable archive.
 
-- `Komorebi_*.exe`: installer version
-- `Komorebi_*_portable.zip`: portable version
+### Credits & Licenses
 
-### Credits
-
-Komorebi is built with these excellent projects:
-
-- FFBox: [https://github.com/ttqftech/FFBox](https://github.com/ttqftech/FFBox)
-- FFmpeg: [https://ffmpeg.org/](https://ffmpeg.org/)
-- ncmdump: [https://github.com/taurusxin/ncmdump](https://github.com/taurusxin/ncmdump)
-
-For license and source notices, read:
-
-- `LICENSE`
-- `NOTICE-Komorebi.md`
-- `licenses/FFBox-LICENSE.txt`
-- `tools/LICENSE-ffmpeg.txt`
-- `tools/LICENSE-ncmdump.txt`
+Built with [FFBox](https://github.com/ttqftech/FFBox), [FFmpeg](https://ffmpeg.org/), and [ncmdump](https://github.com/taurusxin/ncmdump). See `LICENSE`, `NOTICE-Komorebi.md`, `licenses/FFBox-LICENSE.txt`, `tools/LICENSE-ffmpeg.txt`, and `tools/LICENSE-ncmdump.txt`.
 
 ### Development
 
-Komorebi is mainly a Windows desktop app built with Electron, Vue 3, Pinia, TypeScript, Vite, and Koa.
-
-Common commands:
+Built with Electron, Vue 3, Pinia, TypeScript, Vite, and Koa. Place `ffmpeg.exe`, `ffprobe.exe`, and `ncmdump.exe` inside `tools/` before local builds:
 
 ```powershell
 pnpm install
 pnpm run dev:frontend
-pnpm run typecheck
-pnpm run build:everything
+.\node_modules\.bin\tsc.cmd --noEmit
+node scripts/build-frontend.mjs
+node scripts/build-backend.mjs
+.\node_modules\.bin\electron-builder.cmd
 ```
 
-The repository does not commit local build outputs or large binary files:
+13 automated regression and live FFmpeg/GPU test suites live in `scripts/test-komorebi-*.mjs`.
 
-- `node_modules/`
-- `app/`
-- `release/`
-- `tools/*.exe`
-
-For local builds, prepare `tools/ffmpeg.exe`, `tools/ffprobe.exe`, and `tools/ncmdump.exe` yourself.
+---
 
 <a id="ja"></a>
 
@@ -271,120 +197,54 @@ For local builds, prepare `tools/ffmpeg.exe`, `tools/ffprobe.exe`, and `tools/nc
 
 [简体中文](#zh-cn) | [English](#en)
 
-Komorebi は Windows デスクトップ向けのメディア変換ツールです。目指しているものは、シンプルで、高速で、自動化された変換体験です。
+**Komorebi** は [FFBox](https://github.com/ttqftech/FFBox) 5.x をベースに再構築された Windows デスクトップ向けメディア変換ツールです。FFmpeg / FFprobe と ncmdump を内部エンジンに採用し、日常利用の手軽さと高度なカスタマイズ性を両立しています。
 
-[FFBox](https://github.com/ttqftech/FFBox) 5.x をベースに再構成されており、内部では FFmpeg / FFprobe を使って音声と映像を処理します。Komorebi では日常利用に向いたガイド式の画面を追加しているため、長い FFmpeg コマンドを理解しなくても、シーン、形式、品質を選ぶだけで、より安全な変換設定を作成できます。
+- **迷わず使える標準設計**：ファイルやフォルダをドロップするだけで最適なワークフローを自動判別。GPU 実機プローブと自動補正機能により、設定ミスによる失敗を防ぎます。
+- **必要なときだけ詳細カスタム**：折りたたみ式の「詳細カスタム」を開くと、CRF/VBR 制御、8/10-bit 色深度、クロップ/パディング/カスタム解像度、HDR→SDR トーンマッピング、インターレース解除、GOP、音声コーデック・ラウドネス正規化、区間切り出し、追加 FFmpeg 引数まで調整でき、マイプロファイルとして保存できます。
+- **GitHub Releases 自動更新 & セキュリティ強化**：`SHA-256 / SHA-512` 検証付きの自動更新と堅牢なローカル分離設計を備え、終了時にバックグラウンドプロセスを残しません。
 
-### できること
+### 4 つの主要ワークフロー
 
-- 動画を圧縮して、保存、共有、アップロード、長期保管をしやすくする。
-- 一般的な音声ファイルを MP3、FLAC、AAC、OPUS などへ変換する。
-- MKV から MP4 への変換のように、可能な限り再エンコードせずにコンテナだけを変更する。
-- NCM 音楽ファイルをまとめて変換する。
-- 多数のメディアファイルを一括処理し、進捗、ログ、速度、出力サイズを確認する。
+| ワークフロー | 対応形式・機能 | 主な用途 |
+| --- | --- | --- |
+| **動画圧縮** | H.264 / H.265(HEVC) / AV1 / VP9 / MPEG-4 / GIF / AMV、MP4・MKV・WebM・MOV・M4V・FLV・TS・AVI 等 | 容量削減、SNS 共有、アニメ・映画保存、講義録画圧縮、GIF/AMV 作成 |
+| **音声変換** | MP3 / FLAC / WAV / AAC / M4A / OGG / WMA / OPUS / AC3 / MP2 + 4 種のクイックシーン | 音楽変換、ロスレス保存、モノラル + 音量正規化ポッドキャスト作成 |
+| **リマックス** | MP4 / MKV / MOV / M4V / WebM / FLV / TS / AVI / WMV / 3GP / AMV | ストリームコピー優先で無劣化コンテナ変換（非対応時は高画質再エンコードへ自動切替） |
+| **NCM 一括変換** | 単体ファイル・フォルダ再帰スキャン、元形式自動出力 / 形式指定、検証後の元ファイル削除 | `.ncm` 音楽ファイルの一括復号と変換 |
 
-### 主な機能
+### 主な特徴
 
-**動画圧縮**
-
-- アニメ / 二次元、画面録画 / ゲーム、写真 / 実写向けのシーンプリセット。
-- H.264、H.265 / HEVC、AV1、VP9、MPEG-4、GIF、AMV に対応。
-- MP4、MKV、WebM、MOV、M4V、FLV、TS、AVI、GIF、AMV などのコンテナに対応。
-- NVIDIA NVENC / Intel QSV / AMD AMF ハードウェアエンコードに対応：起動時に実機で利用可能な GPU エンコーダーを自動検証して UI に表示し、ゼロコピーデコードと段階的フォールバック（ゼロコピー GPU → ソフトデコード GPU → 他の GPU → CPU）に対応。10-bit 素材の H.264 変換も自動補正します。
-- 非対応のコーデックとコンテナの組み合わせを自動補正し、AVI では H.264 / MPEG-4 の選択と 4 段階品質・適応オーディオビットレート（192k → 64k）に対応。
-- 元音声の保持、無音動画、外部音声トラックの追加に対応。
-- 出力解像度、アスペクト比、フレームレート、変換速度プロファイルを調整可能（AVI / AMV から通常コンテナへ戻すと自動で解像度とフレームレートを復元）。
-- 出力先フォルダーと出力ファイル名テンプレートを設定可能。
-- 変換前に専用推定モデルで出力サイズと圧縮率を予測し、大幅にサイズが増える設定では警告を表示。
-- 変換後に実際の出力サイズを読み取り、実際の圧縮率やサイズ増加率を表示。
-
-**音声変換**
-
-- MP3、FLAC、WAV、AAC、M4A、OGG、WMA、OPUS、AC3、MP2 に対応。
-- ロスレス / 高品質、標準、小容量、極小容量などの品質プリセットを提供。
-- 一括変換と統一された出力名に対応。
-
-**コンテナ変換**
-
-- 可能な場合はストリームコピーを優先し、高速で画質劣化のない変換を行います。
-- MP4、MKV、MOV、M4V、WebM、FLV、TS、AVI、AMV コンテナに対応。
-- 解像度、アスペクト比、フレームレートの調整に対応。
-- コンテナ仕様に応じて字幕、メタデータ、`faststart`、外部音声トラックを適切に処理。
-- 目標コンテナが元のストリームに対応していない場合は、高品質な再エンコード（GPU 対応・段階的フォールバック付き）へ自動的に切り替えます。
-
-**NCM 変換**
-
-- 単体の `.ncm` ファイルを選択可能。
-- フォルダー選択と再帰スキャンに対応。
-- 可能な場合は元の音楽形式に合わせて出力。
-- 変換成功後に元ファイルを削除する設定に対応。
-
-### 一括タスク、進捗、安全性
-
-- ファイル、フォルダー、テキストパスをドラッグしてタスクを作成できます。
-- 対応形式であればどのモードでも受け取り、適切な処理モードへ自動的に切り替えます。
-- 単一タスクと複数入力タスクに対応。
-- キューの開始、一時停止、停止、リセット、削除に対応（削除時・終了時に子プロセスを確実にクリーンアップ）。
-- タスクリストの複数選択や「すべてのタスクにパラメーターを適用」（NCM タスクを自動スキップ）に対応。
-- 変換進捗、速度、ビットレート、出力サイズ、残り時間、ログ、Windows タスクバー進捗を表示。
-- 圧縮後にサイズが大きくなる場合やデータ欠落時でも、進捗グラフが固まらないよう保護しています。
-- ローカルサービスは既定で `127.0.0.1` にのみバインドし（必要に応じて `--host` で変更可能）、アップロード時のパストラバーサルを防止します。
-
-### 画面と多言語
-
-- UI 言語は簡体字中国語、英語、日本語に対応。
-- インストーラーで言語を選択可能。
-- 設定画面からいつでも言語を切り替え可能。
-- パラメーター変更、プリセット選択、パネル切り替えに滑らかなアニメーションを追加。
-- アニメーション速度は標準、高速、低速から選択可能。
-- Komorebi のアニメキャラクターアイコンとガイド画像を使い、案内、ドラッグ操作、終了確認などの画面スタイルを統一。
-- 設定画面には、Komorebi の理念と参照プロジェクトを紹介する About セクションがあります。
+- **9 種類の科学的な動画シーン + 4 種類の音声シーン**：標準バランス *(既定)*、アニメ / 2D、画面録画 / ゲーム実況、実写 / Vlog、映画 / 高画質保存、SNS / スマホ共有（H.264 8-bit MP4 + `faststart`）、講義 / PPT（長 GOP + 24fps + モノラル音声）、ドラレコ / 長期保存、編集プロキシ / マスター（短 GOP 1 秒）を収録。コーデック別の CRF 刻度（x264/x265 と SVT-AV1/VP9）を独立校正。
+- **カスタムプロファイル管理**：画面上部のプロファイルバーから設定の保存・上書き更新・名前変更・削除・初期化・JSON 書き出し/読み込みが可能（読み込み時に自動検証・補正）。
+- **段階的詳細カスタム & 前後端自動補正エンジン**：普段はシンプルな画面を保ち、展開時のみ詳細設定を表示。コンテナとコーデックの不整合、非対応 10-bit ハードウェアエンコード、音声コピーとフィルタの競合、Opus サンプルレート、奇数解像度、不正な切り出し範囲や危険な追加引数など 20 種以上の衝突をリアルタイム＆実行前に自動補正し、理由をわかりやすく表示します。
+- **GPU 実機プローブと段階的フォールバック**：起動時に NVIDIA NVENC / Intel QSV / AMD AMF を 1 フレーム実機検証して UI に表示。ゼロコピー硬解を優先し、障害時は「ゼロコピー GPU → ソフトデコード GPU → 他社 GPU → CPU」へ自動フォールバックします。
+- **出力サイズ予測 & リアルタイム監視**：CPU/GPU 効率・シーン・カスタム CRF/VBR・解像度・切り出し長さを考慮して事前に容量と圧縮率を推定し、1.5 倍以上の増加が見込まれる場合は警告を表示します。
+- **GitHub Releases 自動更新 & セキュリティ**：起動時の静かな更新確認（設定で切替可）と手動確認に対応。インストール版とポータブル版を自動判別し、`SHA-256 / SHA-512` 検証後に安全に更新します。Electron サンドボックス・厳格 CSP・起動ごとのランダム `KOMOREBI_IPC_TOKEN`・`127.0.0.1` バインドおよび SSRF/パストラバーサル防御を実装。
 
 ### ダウンロード
 
-最新版は GitHub Releases からダウンロードできます：
+最新版は GitHub Releases から取得できます：
 
-[https://github.com/Misakamiro/Komorebi/releases/latest](https://github.com/Misakamiro/Komorebi/releases/latest)
+👉 **[https://github.com/Misakamiro/Komorebi/releases/latest](https://github.com/Misakamiro/Komorebi/releases/latest)**
 
-通常は以下を選択してください：
+- **`Komorebi_*.exe`**：Windows x64 インストーラー版（推奨・アプリ内自動更新対応）
+- **`Komorebi_*_win-x64_portable.zip`**：Windows x64 ポータブル版（解凍してすぐ起動）
 
-- `Komorebi_*.exe`: インストーラー版
-- `Komorebi_*_portable.zip`: ポータブル版
+### クレジット・ライセンス
 
-### クレジット
+[FFBox](https://github.com/ttqftech/FFBox)、[FFmpeg](https://ffmpeg.org/)、[ncmdump](https://github.com/taurusxin/ncmdump) を利用しています。詳細は `LICENSE`、`NOTICE-Komorebi.md`、`licenses/FFBox-LICENSE.txt`、`tools/LICENSE-ffmpeg.txt`、`tools/LICENSE-ncmdump.txt` を参照してください。
 
-Komorebi は以下の優れたプロジェクトを利用しています：
+### 開発・ビルド
 
-- FFBox: [https://github.com/ttqftech/FFBox](https://github.com/ttqftech/FFBox)
-- FFmpeg: [https://ffmpeg.org/](https://ffmpeg.org/)
-- ncmdump: [https://github.com/taurusxin/ncmdump](https://github.com/taurusxin/ncmdump)
-
-ライセンスとソースに関する表記は以下を確認してください：
-
-- `LICENSE`
-- `NOTICE-Komorebi.md`
-- `licenses/FFBox-LICENSE.txt`
-- `tools/LICENSE-ffmpeg.txt`
-- `tools/LICENSE-ncmdump.txt`
-
-### 開発
-
-Komorebi は主に Windows デスクトップ向けのアプリで、Electron、Vue 3、Pinia、TypeScript、Vite、Koa を使用しています。
-
-よく使うコマンド：
+Electron / Vue 3 / Pinia / TypeScript / Vite / Koa で構築されています。ローカルビルド時は `tools/` に `ffmpeg.exe`、`ffprobe.exe`、`ncmdump.exe` を配置してください。
 
 ```powershell
 pnpm install
 pnpm run dev:frontend
-pnpm run typecheck
-pnpm run build:everything
+.\node_modules\.bin\tsc.cmd --noEmit
+node scripts/build-frontend.mjs
+node scripts/build-backend.mjs
+.\node_modules\.bin\electron-builder.cmd
 ```
 
-このリポジトリには、ローカルのビルド成果物や大きなバイナリファイルはコミットしません：
-
-- `node_modules/`
-- `app/`
-- `release/`
-- `tools/*.exe`
-
-ローカルでビルドする場合は、`tools/ffmpeg.exe`、`tools/ffprobe.exe`、`tools/ncmdump.exe` を自分で用意してください。
+`scripts/test-komorebi-*.mjs` に 13 セットの自動回帰テスト（実機 FFmpeg / GPU テスト含む）を収録しています。
