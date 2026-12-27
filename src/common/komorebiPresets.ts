@@ -37,8 +37,12 @@ export type KomorebiFrameRate = 'auto' | 5 | 10 | 12 | 15 | 24 | 25 | 30 | 48 | 
 export type KomorebiGifFps = KomorebiFrameRate;
 export type KomorebiEncodeSpeed = 'fast' | 'balanced' | 'low';
 export type KomorebiHardwareEncoder = 'auto' | 'nvidia' | 'intel' | 'amd' | 'cpu';
-export type KomorebiRateControlMode = 'auto' | 'crf' | 'vbr' | 'target-size';
+export type KomorebiRateControlMode = 'auto' | 'crf' | 'cqp' | 'vbr' | 'cbr' | 'target-size';
 export type KomorebiPixelFormatMode = 'auto' | '8bit' | '10bit';
+export type KomorebiProPixelFormat = 'auto' | 'yuv420p' | 'yuv420p10le' | 'yuv422p10le' | 'yuv444p' | 'yuv444p10le' | 'nv12' | 'p010le';
+export type KomorebiScaleAlgorithm = 'auto' | 'lanczos' | 'spline' | 'bicubic' | 'bilinear' | 'area' | 'neighbor';
+export type KomorebiTonemapAlgorithm = 'hable' | 'reinhard' | 'mobius' | 'bt2390';
+export type KomorebiPrivacyStyle = 'blur' | 'mosaic' | 'solid';
 export type KomorebiScaleMode = 'pad' | 'crop' | 'stretch';
 export type KomorebiRotateMode = 'none' | '90' | '180' | '270';
 export type KomorebiFlipMode = 'none' | 'hflip' | 'vflip';
@@ -64,9 +68,57 @@ export interface KomorebiWatermarkConfig {
 	text?: string;
 	imagePath?: string;
 	position?: KomorebiWatermarkPosition;
+	xPercent?: number;
+	yPercent?: number;
+	color?: string;
 	opacity?: number;
 	fontSize?: number;
 	blurRect?: KomorebiCropRect;
+}
+
+export interface KomorebiPrivacyBox {
+	id?: string;
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+	style: KomorebiPrivacyStyle;
+	strength?: number;
+}
+
+export interface KomorebiColorConfig {
+	primaries?: 'auto' | 'bt709' | 'bt2020' | 'smpte170m';
+	transfer?: 'auto' | 'bt709' | 'smpte2084' | 'arib-std-b67' | 'iec61966-2-1';
+	matrix?: 'auto' | 'bt709' | 'bt2020nc' | 'smpte170m';
+	range?: 'auto' | 'tv' | 'pc';
+	tonemapAlgorithm?: KomorebiTonemapAlgorithm;
+	tonemapPeakNits?: number;
+	tonemapDesat?: number;
+	brightness?: number;
+	contrast?: number;
+	saturation?: number;
+	gamma?: number;
+}
+
+export interface KomorebiProCodecTuning {
+	nativePreset?: string;
+	profile?: string;
+	level?: string;
+	tune?: string;
+	cqpValue?: number;
+	maxrateKbps?: number;
+	bufsizeKbps?: number;
+	gopFrames?: number;
+	keyintMin?: number;
+	bframes?: number;
+	refs?: number;
+	x265AqMode?: number;
+	x265AqStrength?: number;
+	x265NoSao?: boolean;
+	svtFilmGrain?: number;
+	nvencLookahead?: number;
+	nvencMultipass?: 'auto' | 'disabled' | 'qres' | 'fullres';
+	privateEncoderParams?: string;
 }
 
 export interface KomorebiVideoPreset {
@@ -92,6 +144,8 @@ export interface KomorebiVideoPreset {
 	targetVideoBitrateKbps?: number;
 	targetSizeMB?: number;
 	pixelFormat?: KomorebiPixelFormatMode;
+	proPixelFormat?: KomorebiProPixelFormat;
+	scaleAlgorithm?: KomorebiScaleAlgorithm;
 	rotate?: KomorebiRotateMode;
 	flip?: KomorebiFlipMode;
 	playbackSpeed?: number;
@@ -99,19 +153,30 @@ export interface KomorebiVideoPreset {
 	deinterlace?: boolean;
 	debandMode?: KomorebiFilterStrength;
 	denoiseMode?: KomorebiFilterStrength;
+	denoiseEngine?: 'hqdn3d' | 'nlmeans';
 	sharpenMode?: KomorebiFilterStrength;
+	sharpenStrength?: number;
+	customVideoFilter?: string;
 	watermark?: KomorebiWatermarkConfig;
+	privacyBoxes?: KomorebiPrivacyBox[];
+	color?: KomorebiColorConfig;
+	proCodec?: KomorebiProCodecTuning;
 	keyintMode?: KomorebiKeyintMode;
 	audioStreamIndex?: 'auto' | 'all' | number;
 	audioCodec?: KomorebiVideoAudioCodec;
 	audioBitrateKbps?: number;
-	audioChannels?: 'source' | 1 | 2 | 6;
-	audioSampleRate?: 'source' | 22050 | 44100 | 48000;
+	audioChannels?: 'source' | 1 | 2 | 3 | 6 | 8;
+	audioSampleRate?: 'source' | 22050 | 44100 | 48000 | 96000;
 	audioLoudnorm?: boolean;
+	loudnormTargetI?: number;
+	loudnormTruePeak?: number;
 	audioOffsetMs?: number;
 	audioDenoise?: boolean;
 	audioTrimSilence?: boolean;
 	audioFadeSec?: number;
+	audioFadeOutSec?: number;
+	keepChapters?: boolean;
+	maxMuxingQueueSize?: number;
 	subtitleMode?: KomorebiSubtitleMode;
 	burnSubtitleMode?: KomorebiBurnSubtitleMode;
 	embeddedSubtitleIndex?: number;
@@ -864,7 +929,10 @@ export const getKomorebiOutputDimensions = (
 	return { width: even(targetHeight * targetRatio), height: even(targetHeight) };
 };
 
-const getKomorebiScaleFlags = (speed?: KomorebiEncodeSpeed) => {
+const getKomorebiScaleFlags = (speed?: KomorebiEncodeSpeed, scaleAlgorithm?: KomorebiScaleAlgorithm) => {
+	if (scaleAlgorithm && scaleAlgorithm !== 'auto') {
+		return scaleAlgorithm;
+	}
 	if (speed === 'fast') {
 		return 'fast_bilinear';
 	}
@@ -875,12 +943,12 @@ const getKomorebiScaleFlags = (speed?: KomorebiEncodeSpeed) => {
 };
 
 export const getKomorebiVideoTransformFilter = (
-	preset: Pick<KomorebiVideoPreset, 'aspectRatio' | 'resolution' | 'encodeSpeed' | 'scaleMode' | 'customWidth' | 'customHeight'>,
+	preset: Pick<KomorebiVideoPreset, 'aspectRatio' | 'resolution' | 'encodeSpeed' | 'scaleMode' | 'scaleAlgorithm' | 'customWidth' | 'customHeight'>,
 ) => {
 	const aspectRatio = preset.aspectRatio || 'source';
 	const resolution = preset.resolution || 'source';
 	const scaleMode = preset.scaleMode || 'pad';
-	const scaleFlags = getKomorebiScaleFlags(preset.encodeSpeed);
+	const scaleFlags = getKomorebiScaleFlags(preset.encodeSpeed, preset.scaleAlgorithm);
 
 	if (resolution === 'custom') {
 		const { width, height } = getKomorebiOutputDimensions(1920, 1080, { ...preset, quality: 2 } as KomorebiVideoPreset, 'video');
@@ -933,7 +1001,24 @@ const isKomorebiEquivalentFrameRate = (left?: number, right?: number) => {
 	return Math.abs(left! - right!) <= tolerance;
 };
 
-const HDR_TO_SDR_FILTER = 'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p';
+const getKomorebiHdrToSdrFilter = (color?: KomorebiColorConfig): string => {
+	const algo = color?.tonemapAlgorithm || 'hable';
+	const npl = Math.max(80, Math.min(250, Math.round(Number(color?.tonemapPeakNits) || 100)));
+	const desat = Math.max(0, Math.min(1, Number.isFinite(color?.tonemapDesat) ? Number(color!.tonemapDesat) : 0));
+	return `zscale=t=linear:npl=${npl},format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=${algo}:desat=${desat},zscale=t=bt709:m=bt709:r=tv,format=yuv420p`;
+};
+
+const getKomorebiColorEqFilter = (color?: KomorebiColorConfig): string => {
+	if (!color) return '';
+	const b = Number.isFinite(color.brightness) ? Math.max(-0.5, Math.min(0.5, Number(color.brightness))) : 0;
+	const c = Number.isFinite(color.contrast) ? Math.max(0.5, Math.min(2, Number(color.contrast))) : 1;
+	const s = Number.isFinite(color.saturation) ? Math.max(0, Math.min(2.5, Number(color.saturation))) : 1;
+	const g = Number.isFinite(color.gamma) ? Math.max(0.5, Math.min(2.5, Number(color.gamma))) : 1;
+	if (Math.abs(b) < 0.005 && Math.abs(c - 1) < 0.005 && Math.abs(s - 1) < 0.005 && Math.abs(g - 1) < 0.005) {
+		return '';
+	}
+	return `eq=brightness=${b.toFixed(2)}:contrast=${c.toFixed(2)}:saturation=${s.toFixed(2)}:gamma=${g.toFixed(2)}`;
+};
 
 const getKomorebiRotateFlipFilter = (rotate?: KomorebiRotateMode, flip?: KomorebiFlipMode): string => {
 	const parts: string[] = [];
@@ -976,7 +1061,7 @@ const getKomorebiCropRectFilter = (cropRect?: KomorebiCropRect): string => {
 };
 
 const getKomorebiEnhanceFilters = (
-	preset: Pick<KomorebiVideoPreset, 'debandMode' | 'denoiseMode' | 'sharpenMode'>,
+	preset: Pick<KomorebiVideoPreset, 'debandMode' | 'denoiseMode' | 'denoiseEngine' | 'sharpenMode' | 'sharpenStrength' | 'customVideoFilter'>,
 ): string => {
 	const parts: string[] = [];
 	if (preset.debandMode === 'light') {
@@ -985,20 +1070,31 @@ const getKomorebiEnhanceFilters = (
 		parts.push('deband=1thr=0.05:2thr=0.05:3thr=0.05:blur=1');
 	}
 	if (preset.denoiseMode === 'light') {
-		parts.push('hqdn3d=1.5:1.5:6:6');
+		parts.push(preset.denoiseEngine === 'nlmeans' ? 'nlmeans=s=2.0:p=5:r=9' : 'hqdn3d=1.5:1.5:6:6');
 	} else if (preset.denoiseMode === 'strong') {
-		parts.push('hqdn3d=4:3:6:4.5');
+		parts.push(preset.denoiseEngine === 'nlmeans' ? 'nlmeans=s=4.5:p=7:r=11' : 'hqdn3d=4:3:6:4.5');
 	}
-	if (preset.sharpenMode === 'light') {
+	if (typeof preset.sharpenStrength === 'number' && Number.isFinite(preset.sharpenStrength) && preset.sharpenStrength > 0.01) {
+		parts.push(`cas=strength=${Math.max(0.05, Math.min(1, preset.sharpenStrength)).toFixed(2)}`);
+	} else if (preset.sharpenMode === 'light') {
 		parts.push('cas=strength=0.25');
 	} else if (preset.sharpenMode === 'strong') {
 		parts.push('cas=strength=0.55');
 	}
+	if (preset.customVideoFilter?.trim()) {
+		const cleaned = preset.customVideoFilter.trim().replace(/[\r\n\0;|`]/g, '');
+		if (cleaned) parts.push(cleaned);
+	}
 	return parts.join(',');
 };
 
-const getDrawtextPositionExpr = (position?: KomorebiWatermarkPosition): string => {
-	switch (position) {
+const getDrawtextPositionExpr = (wm?: KomorebiWatermarkConfig): string => {
+	if (typeof wm?.xPercent === 'number' && Number.isFinite(wm.xPercent) && typeof wm?.yPercent === 'number' && Number.isFinite(wm.yPercent)) {
+		const xp = Math.max(0, Math.min(100, wm.xPercent)) / 100;
+		const yp = Math.max(0, Math.min(100, wm.yPercent)) / 100;
+		return `x=max(0\\,min(w-tw\\,w*${xp.toFixed(4)}-tw/2)):y=max(0\\,min(h-th\\,h*${yp.toFixed(4)}-th/2))`;
+	}
+	switch (wm?.position) {
 		case 'top-left': return 'x=24:y=24';
 		case 'top-right': return 'x=w-tw-24:y=24';
 		case 'bottom-left': return 'x=24:y=h-th-24';
@@ -1009,8 +1105,13 @@ const getDrawtextPositionExpr = (position?: KomorebiWatermarkPosition): string =
 	}
 };
 
-const getOverlayPositionExpr = (position?: KomorebiWatermarkPosition): string => {
-	switch (position) {
+const getOverlayPositionExpr = (wm?: KomorebiWatermarkConfig): string => {
+	if (typeof wm?.xPercent === 'number' && Number.isFinite(wm.xPercent) && typeof wm?.yPercent === 'number' && Number.isFinite(wm.yPercent)) {
+		const xp = Math.max(0, Math.min(100, wm.xPercent)) / 100;
+		const yp = Math.max(0, Math.min(100, wm.yPercent)) / 100;
+		return `max(0\\,min(main_w-overlay_w\\,main_w*${xp.toFixed(4)}-overlay_w/2)):max(0\\,min(main_h-overlay_h\\,main_h*${yp.toFixed(4)}-overlay_h/2))`;
+	}
+	switch (wm?.position) {
 		case 'top-left': return '24:24';
 		case 'top-right': return 'main_w-overlay_w-24:24';
 		case 'bottom-left': return '24:main_h-overlay_h-24';
@@ -1036,13 +1137,24 @@ const getKomorebiTextWatermarkFilter = (wm?: KomorebiWatermarkConfig): string =>
 	const text = escapeDrawtextValue(wm.text.trim().slice(0, 120));
 	const size = Math.max(12, Math.min(96, Math.round(Number(wm.fontSize) || 28)));
 	const alpha = Math.max(0.1, Math.min(1, Number(wm.opacity) || 0.72)).toFixed(2);
-	const pos = getDrawtextPositionExpr(wm.position);
+	const rawColor = (wm.color || 'white').trim();
+	const safeColor = /^(?:#?[0-9a-fA-F]{6}|white|black|yellow|red|cyan|lime)$/i.test(rawColor) ? rawColor : 'white';
+	const pos = getDrawtextPositionExpr(wm);
 	const fontFile = escapeFfmpegSubtitlePath('C:/Windows/Fonts/msyh.ttc');
-	return `drawtext=fontfile=${fontFile}:text=${text}:fontsize=${size}:fontcolor=white@${alpha}:shadowcolor=black@0.5:shadowx=2:shadowy=2:${pos}`;
+	return `drawtext=fontfile=${fontFile}:text=${text}:fontsize=${size}:fontcolor=${safeColor}@${alpha}:shadowcolor=black@0.5:shadowx=2:shadowy=2:${pos}`;
+};
+
+const getKomorebiSolidPrivacyFilters = (boxes?: KomorebiPrivacyBox[]): string => {
+	if (!Array.isArray(boxes) || !boxes.length) return '';
+	return boxes
+		.filter((b) => b.style === 'solid' && b.width >= 16 && b.height >= 16)
+		.slice(0, 8)
+		.map((b) => `drawbox=x=${Math.max(0, Math.floor(b.x))}:y=${Math.max(0, Math.floor(b.y))}:w=${Math.floor(b.width / 2) * 2}:h=${Math.floor(b.height / 2) * 2}:color=black@1.0:t=fill`)
+		.join(',');
 };
 
 export const getKomorebiVideoFilter = (
-	preset: Pick<KomorebiVideoPreset, 'container' | 'quality' | 'aspectRatio' | 'resolution' | 'customWidth' | 'customHeight' | 'scaleMode' | 'cropRect' | 'frameRate' | 'gifFps' | 'encodeSpeed' | 'deinterlace' | 'hdrToSdr' | 'debandMode' | 'denoiseMode' | 'sharpenMode' | 'watermark' | 'rotate' | 'flip' | 'playbackSpeed' | 'burnSubtitleMode' | 'embeddedSubtitleIndex' | 'externalSubtitlePath'>,
+	preset: Pick<KomorebiVideoPreset, 'container' | 'quality' | 'aspectRatio' | 'resolution' | 'customWidth' | 'customHeight' | 'scaleMode' | 'scaleAlgorithm' | 'cropRect' | 'frameRate' | 'gifFps' | 'encodeSpeed' | 'deinterlace' | 'hdrToSdr' | 'color' | 'debandMode' | 'denoiseMode' | 'denoiseEngine' | 'sharpenMode' | 'sharpenStrength' | 'customVideoFilter' | 'watermark' | 'privacyBoxes' | 'rotate' | 'flip' | 'playbackSpeed' | 'burnSubtitleMode' | 'embeddedSubtitleIndex' | 'externalSubtitlePath'>,
 	sourceFps?: number,
 	mode: 'video' | 'remux' = 'video',
 	primaryInputPath?: string,
@@ -1061,7 +1173,9 @@ export const getKomorebiVideoFilter = (
 	const speedFilter = speed !== 1 ? `setpts=PTS/${Math.round(speed * 1000) / 1000}` : '';
 	const cropFilter = preset.container === 'amv' ? '' : getKomorebiCropRectFilter(preset.cropRect);
 	const rotateFlip = preset.container === 'amv' ? '' : getKomorebiRotateFlipFilter(preset.rotate, preset.flip);
+	const eqFilter = preset.container === 'amv' ? '' : getKomorebiColorEqFilter(preset.color);
 	const enhance = preset.container === 'amv' ? '' : getKomorebiEnhanceFilters(preset);
+	const solidPrivacy = preset.container === 'amv' ? '' : getKomorebiSolidPrivacyFilters(preset.privacyBoxes);
 	const burnSub = preset.container === 'amv' ? '' : getKomorebiBurnSubtitleFilter(preset, primaryInputPath);
 	const textWm = preset.container === 'amv' ? '' : getKomorebiTextWatermarkFilter(preset.watermark);
 	return joinKomorebiVideoFilters(
@@ -1071,8 +1185,10 @@ export const getKomorebiVideoFilter = (
 		speedFilter,
 		fps ? `fps=${fps}` : '',
 		getKomorebiVideoTransformFilter(preset),
-		preset.hdrToSdr && preset.container !== 'amv' ? HDR_TO_SDR_FILTER : '',
+		preset.hdrToSdr && preset.container !== 'amv' ? getKomorebiHdrToSdrFilter(preset.color) : '',
+		eqFilter,
 		enhance,
+		solidPrivacy,
 		burnSub,
 		textWm,
 	);
@@ -1792,83 +1908,115 @@ const appendVideoEncoderArgs = (
 	const highQuality = preset.quality === 1 || preset.quality === 2;
 	const encoder = options?.encoderOverride || resolveKomorebiVideoEncoder(codec, encoderNames, forceCpu, preset.hardwareEncoder || 'auto');
 	const crf = `${resolveEffectiveCrf(preset, encoder)}`;
+	const pc = preset.proCodec;
+	const useCqp = preset.rateControlMode === 'cqp';
+	const cqpVal = `${Math.max(0, Math.min(51, Math.round(Number(pc?.cqpValue) || Number(crf) || 22)))}`;
+	const useCbr = preset.rateControlMode === 'cbr';
 	const hasOverrideVbr = typeof options?.vbrKbpsOverride === 'number' && Number.isFinite(options.vbrKbpsOverride) && options.vbrKbpsOverride > 0;
-	const useVbr = hasOverrideVbr || (
+	const useVbr = useCbr || hasOverrideVbr || (
 		preset.rateControlMode === 'vbr'
 		&& typeof preset.targetVideoBitrateKbps === 'number'
 		&& Number.isFinite(preset.targetVideoBitrateKbps)
 		&& preset.targetVideoBitrateKbps > 0
 	);
-	const vbrKbps = hasOverrideVbr ? Math.round(options!.vbrKbpsOverride!) : (useVbr ? Math.round(preset.targetVideoBitrateKbps!) : 0);
-	const maxrateKbps = useVbr ? Math.round(vbrKbps * 1.5) : 0;
-	const bufsizeKbps = useVbr ? Math.round(vbrKbps * 2) : 0;
-	const keyint = resolveEffectiveKeyint(preset);
+	const vbrKbps = hasOverrideVbr
+		? Math.round(options!.vbrKbpsOverride!)
+		: (useVbr ? Math.round(Number(preset.targetVideoBitrateKbps) || 4000) : 0);
+	const maxrateKbps = useVbr
+		? (useCbr ? vbrKbps : (pc?.maxrateKbps && pc.maxrateKbps >= vbrKbps ? Math.round(pc.maxrateKbps) : Math.round(vbrKbps * 1.5)))
+		: (pc?.maxrateKbps && pc.maxrateKbps > 0 ? Math.round(pc.maxrateKbps) : 0);
+	const bufsizeKbps = pc?.bufsizeKbps && pc.bufsizeKbps > 0
+		? Math.round(pc.bufsizeKbps)
+		: (useVbr ? Math.round(vbrKbps * 2) : (maxrateKbps > 0 ? Math.round(maxrateKbps * 2) : 0));
+	const keyint = pc?.gopFrames && pc.gopFrames > 0 ? Math.round(pc.gopFrames) : resolveEffectiveKeyint(preset);
 	const speed = preset.encodeSpeed || 'balanced';
-	const nvencPreset = speed === 'fast' ? 'p1' : speed === 'low' ? (highQuality ? 'p4' : 'p3') : (highQuality ? scene.hwPresetHigh : scene.hwPresetLow);
-	const qsvPreset = speed === 'fast' ? 'veryfast' : speed === 'low' ? 'fast' : 'medium';
-	const svtPreset = speed === 'fast' ? '5' : speed === 'low' ? '8' : '6';
-	const vp9CpuUsed = speed === 'fast' ? '5' : speed === 'low' ? '4' : '2';
-	const cpuPreset = speed === 'fast' ? 'veryfast' : speed === 'low' ? 'fast' : 'medium';
+	const nvencPreset = pc?.nativePreset || (speed === 'fast' ? 'p1' : speed === 'low' ? (highQuality ? 'p4' : 'p3') : (highQuality ? scene.hwPresetHigh : scene.hwPresetLow));
+	const qsvPreset = pc?.nativePreset || (speed === 'fast' ? 'veryfast' : speed === 'low' ? 'fast' : 'medium');
+	const svtPreset = pc?.nativePreset || (speed === 'fast' ? '5' : speed === 'low' ? '8' : '6');
+	const vp9CpuUsed = pc?.nativePreset || (speed === 'fast' ? '5' : speed === 'low' ? '4' : '2');
+	const cpuPreset = pc?.nativePreset || (speed === 'fast' ? 'veryfast' : speed === 'low' ? 'fast' : 'medium');
 	const amfQuality = speed === 'fast' || speed === 'low' ? 'speed' : 'balanced';
+	const explicitPixFmt = preset.proPixelFormat && preset.proPixelFormat !== 'auto' ? preset.proPixelFormat : undefined;
 
 	if (encoder.endsWith('_nvenc')) {
-		if (useVbr) {
+		if (useCqp) {
+			args.push('-c:v', encoder, '-preset', nvencPreset, '-rc', 'constqp', '-qp', cqpVal);
+		} else if (useCbr) {
+			args.push('-c:v', encoder, '-preset', nvencPreset, '-rc', 'cbr', '-b:v', `${vbrKbps}k`, '-maxrate', `${vbrKbps}k`, '-bufsize', `${bufsizeKbps}k`);
+		} else if (useVbr) {
 			args.push('-c:v', encoder, '-preset', nvencPreset, '-rc', 'vbr', '-b:v', `${vbrKbps}k`, '-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`);
 		} else {
 			args.push('-c:v', encoder, '-preset', nvencPreset, '-rc', 'vbr', '-cq', crf, '-b:v', '0');
+			if (maxrateKbps > 0) args.push('-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`);
 		}
 		if (!options?.zeroCopyFormat) {
-			if (encoder === 'h264_nvenc' || preset.pixelFormat === '8bit') {
+			if (explicitPixFmt) {
+				args.push('-pix_fmt', explicitPixFmt);
+			} else if (encoder === 'h264_nvenc' || preset.pixelFormat === '8bit') {
 				args.push('-pix_fmt', 'yuv420p');
 			} else if (preset.pixelFormat === '10bit' && (encoder === 'hevc_nvenc' || encoder === 'av1_nvenc')) {
 				args.push('-pix_fmt', 'p010le');
-				if (encoder === 'hevc_nvenc') {
+				if (encoder === 'hevc_nvenc' && !pc?.profile) {
 					args.push('-profile:v', 'main10');
 				}
 			}
 		}
-		if (useVbr && preset.twoPass) {
+		if (pc?.profile && pc.profile !== 'auto') args.push('-profile:v', pc.profile);
+		if (pc?.level && pc.level !== 'auto') args.push('-level:v', pc.level);
+		if (pc?.nvencMultipass && pc.nvencMultipass !== 'auto') {
+			args.push('-multipass', pc.nvencMultipass);
+		} else if (useVbr && preset.twoPass) {
 			args.push('-multipass', 'fullres');
 		} else if (speed === 'fast') {
 			args.push('-multipass', 'disabled');
 		}
+		if (pc?.nvencLookahead && pc.nvencLookahead > 0) {
+			args.push('-rc-lookahead', String(Math.min(32, Math.round(pc.nvencLookahead))));
+		}
 		if (keyint) {
 			args.push('-g', String(keyint));
 		}
+		const bfOverride = typeof pc?.bframes === 'number' && Number.isFinite(pc.bframes) ? Math.max(0, Math.min(16, Math.round(pc.bframes))) : undefined;
 		if (preset.scene === 'anime') {
 			args.push('-spatial-aq', '1', '-tune', 'hq');
 			if (!options?.disableNvencBFrames) {
-				args.push('-bf', '3');
+				args.push('-bf', String(bfOverride ?? 3));
 			}
 		} else if (preset.scene === 'screen' || preset.scene === 'lecture') {
 			args.push('-spatial-aq', '1', '-tune', 'hq');
 			if (!options?.disableNvencBFrames) {
-				args.push('-bf', '4');
+				args.push('-bf', String(bfOverride ?? 4));
 			}
 		} else if (preset.scene === 'mastering') {
 			args.push('-spatial-aq', '1', '-tune', 'hq');
 			if (!options?.disableNvencBFrames) {
-				args.push('-bf', '2');
+				args.push('-bf', String(bfOverride ?? 2));
 			}
 		} else {
 			args.push('-spatial-aq', '1', '-temporal-aq', '1', '-tune', 'hq');
 			if (!options?.disableNvencBFrames) {
-				args.push('-bf', '3');
+				args.push('-bf', String(bfOverride ?? 3));
 			}
 		}
 	} else if (encoder.endsWith('_qsv')) {
-		if (useVbr) {
+		if (useCqp) {
+			args.push('-c:v', encoder, '-preset', qsvPreset, '-q', cqpVal, '-async_depth', speed === 'low' ? '4' : '8');
+		} else if (useVbr) {
 			args.push('-c:v', encoder, '-preset', qsvPreset, '-b:v', `${vbrKbps}k`, '-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`, '-async_depth', speed === 'low' ? '4' : '8');
 		} else {
 			args.push('-c:v', encoder, '-preset', qsvPreset, '-global_quality', crf, '-async_depth', speed === 'low' ? '4' : '8');
 		}
 		if (!options?.zeroCopyFormat) {
-			if (encoder === 'h264_qsv' || preset.pixelFormat === '8bit') {
+			if (explicitPixFmt) {
+				args.push('-pix_fmt', explicitPixFmt);
+			} else if (encoder === 'h264_qsv' || preset.pixelFormat === '8bit') {
 				args.push('-pix_fmt', 'nv12');
 			} else if (preset.pixelFormat === '10bit' && (encoder === 'hevc_qsv' || encoder === 'av1_qsv')) {
 				args.push('-pix_fmt', 'p010le');
 			}
 		}
+		if (pc?.profile && pc.profile !== 'auto') args.push('-profile:v', pc.profile);
+		if (pc?.level && pc.level !== 'auto') args.push('-level:v', pc.level);
 		if (keyint) {
 			args.push('-g', String(keyint));
 		}
@@ -1876,11 +2024,13 @@ const appendVideoEncoderArgs = (
 			args.push('-look_ahead', '1');
 		}
 	} else if (encoder.endsWith('_amf')) {
-		if (useVbr) {
+		if (useCqp) {
+			args.push('-c:v', encoder, '-usage', 'transcoding', '-rc', 'cqp', '-qp_i', cqpVal, '-qp_p', cqpVal, '-quality', amfQuality);
+		} else if (useVbr) {
 			args.push(
 				'-c:v', encoder,
 				'-usage', 'transcoding',
-				'-rc', 'vbr_peak',
+				'-rc', useCbr ? 'cbr' : 'vbr_peak',
 				'-b:v', `${vbrKbps}k`,
 				'-maxrate', `${maxrateKbps}k`,
 				'-quality', amfQuality,
@@ -1896,8 +2046,8 @@ const appendVideoEncoderArgs = (
 				'-async_depth', speed === 'low' ? '8' : '16',
 			);
 		}
-		if (!options?.zeroCopyFormat && (encoder === 'h264_amf' || preset.pixelFormat === '8bit')) {
-			args.push('-pix_fmt', 'nv12');
+		if (!options?.zeroCopyFormat && (explicitPixFmt || encoder === 'h264_amf' || preset.pixelFormat === '8bit')) {
+			args.push('-pix_fmt', explicitPixFmt || 'nv12');
 		}
 		if (keyint) {
 			args.push('-g', String(keyint));
@@ -1910,9 +2060,11 @@ const appendVideoEncoderArgs = (
 				args.push('-pass', String(options.twoPassStage.pass), '-passlogfile', options.twoPassStage.logFilePrefix);
 			}
 		} else {
-			args.push('-crf', crf);
+			args.push('-crf', useCqp ? cqpVal : crf);
 		}
-		if (preset.pixelFormat === '8bit') {
+		if (explicitPixFmt) {
+			args.push('-pix_fmt', explicitPixFmt);
+		} else if (preset.pixelFormat === '8bit') {
 			args.push('-pix_fmt', 'yuv420p');
 		} else if (preset.pixelFormat === '10bit') {
 			args.push('-pix_fmt', 'yuv420p10le');
@@ -1920,7 +2072,14 @@ const appendVideoEncoderArgs = (
 		if (keyint) {
 			args.push('-g', String(keyint));
 		}
-		args.push('-svtav1-params', highQuality ? scene.svtHigh : scene.svtLow);
+		let svtParams = highQuality ? scene.svtHigh : scene.svtLow;
+		if (typeof pc?.svtFilmGrain === 'number' && Number.isFinite(pc.svtFilmGrain) && pc.svtFilmGrain >= 0) {
+			svtParams = `${svtParams}:film-grain=${Math.min(50, Math.round(pc.svtFilmGrain))}`;
+		}
+		if (pc?.privateEncoderParams) {
+			svtParams = `${svtParams}:${pc.privateEncoderParams}`;
+		}
+		args.push('-svtav1-params', svtParams);
 	} else if (codec === 'vp9') {
 		args.push('-c:v', 'libvpx-vp9');
 		if (useVbr) {
@@ -1929,9 +2088,11 @@ const appendVideoEncoderArgs = (
 				args.push('-pass', String(options.twoPassStage.pass), '-passlogfile', options.twoPassStage.logFilePrefix);
 			}
 		} else {
-			args.push('-b:v', '0', '-crf', crf);
+			args.push('-b:v', '0', '-crf', useCqp ? cqpVal : crf);
 		}
-		if (preset.pixelFormat === '8bit') {
+		if (explicitPixFmt) {
+			args.push('-pix_fmt', explicitPixFmt);
+		} else if (preset.pixelFormat === '8bit') {
 			args.push('-pix_fmt', 'yuv420p');
 		} else if (preset.pixelFormat === '10bit') {
 			args.push('-pix_fmt', 'yuv420p10le');
@@ -1955,43 +2116,96 @@ const appendVideoEncoderArgs = (
 	} else if (codec === 'amv') {
 		args.push('-c:v', 'amv', '-pix_fmt', 'yuvj420p', '-strict', '-1', '-q:v', getKomorebiAmvQualityProfile(preset.quality).qscale);
 	} else if (codec === 'hevc') {
-		const hevcPixFmt = preset.pixelFormat === '8bit' ? 'yuv420p' : 'yuv420p10le';
+		const hevcPixFmt = explicitPixFmt || (preset.pixelFormat === '8bit' ? 'yuv420p' : 'yuv420p10le');
 		args.push('-c:v', 'libx265', '-pix_fmt', hevcPixFmt, '-preset', cpuPreset);
-		if (useVbr) {
+		if (useCqp) {
+			// Handled inside -x265-params below so all x265 options stay merged in one flag
+		} else if (useCbr) {
+			args.push('-b:v', `${vbrKbps}k`, '-minrate', `${vbrKbps}k`, '-maxrate', `${vbrKbps}k`, '-bufsize', `${bufsizeKbps}k`);
+		} else if (useVbr) {
 			args.push('-b:v', `${vbrKbps}k`, '-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`);
 		} else {
 			args.push('-crf', crf);
+			if (maxrateKbps > 0) args.push('-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`);
 		}
-		if (preset.scene === 'anime') {
+		if (pc?.profile && pc.profile !== 'auto') args.push('-profile:v', pc.profile);
+		if (pc?.level && pc.level !== 'auto') args.push('-level:v', pc.level);
+		if (pc?.tune && pc.tune !== 'auto') {
+			args.push('-tune', pc.tune);
+		} else if (preset.scene === 'anime') {
 			args.push('-tune', 'animation');
 		}
 		const baseX265 = highQuality ? scene.x265High : scene.x265Low;
-		let x265Params = keyint && !/\bkeyint=/.test(baseX265) ? `${baseX265}:keyint=${keyint}` : baseX265;
+		const x265Parts = [baseX265];
+		if (useCqp) x265Parts.push(`qp=${cqpVal}`);
+		if (keyint && !/\bkeyint=/.test(baseX265)) x265Parts.push(`keyint=${keyint}`);
+		if (pc?.keyintMin && pc.keyintMin > 0) x265Parts.push(`min-keyint=${Math.round(pc.keyintMin)}`);
+		if (typeof pc?.bframes === 'number' && Number.isFinite(pc.bframes)) x265Parts.push(`bframes=${Math.max(0, Math.min(16, Math.round(pc.bframes)))}`);
+		if (typeof pc?.refs === 'number' && Number.isFinite(pc.refs) && pc.refs > 0) x265Parts.push(`ref=${Math.min(16, Math.round(pc.refs))}`);
+		if (typeof pc?.x265AqMode === 'number' && Number.isFinite(pc.x265AqMode)) x265Parts.push(`aq-mode=${Math.max(0, Math.min(4, Math.round(pc.x265AqMode)))}`);
+		if (typeof pc?.x265AqStrength === 'number' && Number.isFinite(pc.x265AqStrength)) x265Parts.push(`aq-strength=${Math.max(0.2, Math.min(3, pc.x265AqStrength)).toFixed(2)}`);
+		if (pc?.x265NoSao) x265Parts.push('no-sao=1');
 		if (useVbr && options?.twoPassStage) {
 			const statsPath = options.twoPassStage.logFilePrefix.replace(/\\/g, '/').replace(/:/g, '\\:');
-			x265Params = `${x265Params}:pass=${options.twoPassStage.pass}:stats=${statsPath}.x265.log`;
+			x265Parts.push(`pass=${options.twoPassStage.pass}`, `stats=${statsPath}.x265.log`);
 		}
-		args.push('-x265-params', x265Params);
+		if (pc?.privateEncoderParams) x265Parts.push(pc.privateEncoderParams);
+		let x265Joined = x265Parts.join(':');
+		// Guard: x265 requires rc-lookahead > bframes (ultrafast defaults rc-lookahead=5, superfast=10, veryfast=15)
+		const bframeMatches = [...x265Joined.matchAll(/\bbframes=(\d+)/g)];
+		const effectiveX265Bframes = bframeMatches.length ? Number(bframeMatches[bframeMatches.length - 1][1]) : 0;
+		const presetLookaheadFloor = cpuPreset === 'ultrafast' ? 5 : cpuPreset === 'superfast' ? 10 : cpuPreset === 'veryfast' ? 15 : 20;
+		if (effectiveX265Bframes >= presetLookaheadFloor && !/\brc-lookahead=/.test(x265Joined)) {
+			x265Joined = `${x265Joined}:rc-lookahead=${Math.min(250, effectiveX265Bframes + 5)}`;
+		}
+		args.push('-x265-params', x265Joined);
 	} else {
 		args.push('-c:v', 'libx264', '-preset', cpuPreset);
-		if (useVbr) {
+		if (useCqp) {
+			args.push('-qp', cqpVal);
+		} else if (useCbr) {
+			args.push('-b:v', `${vbrKbps}k`, '-minrate', `${vbrKbps}k`, '-maxrate', `${vbrKbps}k`, '-bufsize', `${bufsizeKbps}k`);
+			if (options?.twoPassStage) {
+				args.push('-pass', String(options.twoPassStage.pass), '-passlogfile', options.twoPassStage.logFilePrefix);
+			}
+		} else if (useVbr) {
 			args.push('-b:v', `${vbrKbps}k`, '-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`);
 			if (options?.twoPassStage) {
 				args.push('-pass', String(options.twoPassStage.pass), '-passlogfile', options.twoPassStage.logFilePrefix);
 			}
 		} else {
 			args.push('-crf', crf);
+			if (maxrateKbps > 0) args.push('-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`);
 		}
-		if (scene.x264Tune) {
+		if (pc?.tune && pc.tune !== 'auto') {
+			args.push('-tune', pc.tune);
+		} else if (scene.x264Tune) {
 			args.push('-tune', scene.x264Tune);
 		}
-		if (preset.scene === 'social') {
-			args.push('-profile:v', 'high', '-level:v', '4.1');
+		if (pc?.profile && pc.profile !== 'auto') {
+			args.push('-profile:v', pc.profile);
+		} else if (preset.scene === 'social') {
+			args.push('-profile:v', 'high');
 		}
-		if (keyint) {
-			args.push('-g', String(keyint));
+		if (pc?.level && pc.level !== 'auto') {
+			args.push('-level:v', pc.level);
+		} else if (preset.scene === 'social') {
+			args.push('-level:v', '4.1');
 		}
-		args.push('-pix_fmt', 'yuv420p');
+		if (keyint) args.push('-g', String(keyint));
+		if (pc?.keyintMin && pc.keyintMin > 0) args.push('-keyint_min', String(Math.round(pc.keyintMin)));
+		if (typeof pc?.bframes === 'number' && Number.isFinite(pc.bframes)) args.push('-bf', String(Math.max(0, Math.min(16, Math.round(pc.bframes)))));
+		if (typeof pc?.refs === 'number' && Number.isFinite(pc.refs) && pc.refs > 0) args.push('-refs', String(Math.min(16, Math.round(pc.refs))));
+		if (pc?.privateEncoderParams) args.push('-x264-params', pc.privateEncoderParams);
+		args.push('-pix_fmt', explicitPixFmt || 'yuv420p');
+	}
+
+	// Optional explicit color signalling tags
+	if (preset.color && preset.codec !== 'amv' && preset.codec !== 'gif') {
+		if (preset.color.primaries && preset.color.primaries !== 'auto') args.push('-color_primaries', preset.color.primaries);
+		if (preset.color.transfer && preset.color.transfer !== 'auto') args.push('-color_trc', preset.color.transfer);
+		if (preset.color.matrix && preset.color.matrix !== 'auto') args.push('-colorspace', preset.color.matrix);
+		if (preset.color.range && preset.color.range !== 'auto') args.push('-color_range', preset.color.range);
 	}
 };
 
@@ -2436,8 +2650,20 @@ export function buildKomorebiFFmpegArgs(
 			: baseVideoFilter;
 		const wm = actualPreset.watermark;
 		const hasImageWatermark = !isAmv && actualPreset.container !== 'gif' && wm?.mode === 'image' && !!wm.imagePath?.trim();
-		const hasBlurWatermark = !isAmv && actualPreset.container !== 'gif' && wm?.mode === 'blur' && !!wm.blurRect && wm.blurRect.width >= 16 && wm.blurRect.height >= 16;
-		const zeroCopyFormat = actualPreset.container === 'gif' || isAmv || hasImageWatermark || hasBlurWatermark || actualPreset.pixelFormat === '8bit' || actualPreset.pixelFormat === '10bit'
+		const activeRegionPrivacyBoxes: KomorebiPrivacyBox[] = [];
+		if (!isAmv && actualPreset.container !== 'gif') {
+			if (Array.isArray(actualPreset.privacyBoxes) && actualPreset.privacyBoxes.length) {
+				for (const box of actualPreset.privacyBoxes) {
+					if ((box.style === 'blur' || box.style === 'mosaic') && box.width >= 16 && box.height >= 16) {
+						activeRegionPrivacyBoxes.push(box);
+					}
+				}
+			} else if (wm?.mode === 'blur' && wm.blurRect && wm.blurRect.width >= 16 && wm.blurRect.height >= 16) {
+				activeRegionPrivacyBoxes.push({ ...wm.blurRect, style: 'blur', strength: 5 });
+			}
+		}
+		const hasRegionPrivacy = activeRegionPrivacyBoxes.length > 0;
+		const zeroCopyFormat = actualPreset.container === 'gif' || isAmv || hasImageWatermark || hasRegionPrivacy || (actualPreset.proPixelFormat && actualPreset.proPixelFormat !== 'auto') || actualPreset.pixelFormat === '8bit' || actualPreset.pixelFormat === '10bit'
 			? undefined
 			: canUseZeroCopyHwDecode(resolvedEncoder, videoFilter, forceCpu, disableHwDecode, mediaHints);
 
@@ -2509,21 +2735,45 @@ export function buildKomorebiFFmpegArgs(
 
 		const isPass1 = buildOptions?.twoPassStage?.pass === 1;
 		let usedFilterComplexVideo = false;
-		if (hasImageWatermark && watermarkInputIndex >= 0) {
-			const wmAlpha = Math.max(0.1, Math.min(1, Number(wm?.opacity) || 0.85)).toFixed(2);
-			const pos = getOverlayPositionExpr(wm?.position);
-			const baseChain = videoFilter ? `[0:V]${videoFilter}[vbase]` : '[0:V]null[vbase]';
-			const fc = `${baseChain};[${watermarkInputIndex}:v]format=rgba,colorchannelmixer=aa=${wmAlpha}[wmlogo];[vbase][wmlogo]overlay=${pos}[vout]`;
-			args.push('-filter_complex', fc);
-			usedFilterComplexVideo = true;
-		} else if (hasBlurWatermark && wm?.blurRect) {
-			const bw = Math.floor(wm.blurRect.width / 2) * 2;
-			const bh = Math.floor(wm.blurRect.height / 2) * 2;
-			const bx = Math.max(0, Math.floor(wm.blurRect.x));
-			const by = Math.max(0, Math.floor(wm.blurRect.y));
-			const baseChain = videoFilter ? `[0:V]${videoFilter},split[vbase][vblursrc]` : '[0:V]split[vbase][vblursrc]';
-			const fc = `${baseChain};[vblursrc]crop=${bw}:${bh}:${bx}:${by},boxblur=12:2[vblurred];[vbase][vblurred]overlay=${bx}:${by}[vout]`;
-			args.push('-filter_complex', fc);
+		if (hasImageWatermark || hasRegionPrivacy) {
+			const stages: string[] = [];
+			let currentLabel = 'vstage0';
+			stages.push(videoFilter ? `[0:V]${videoFilter}[${currentLabel}]` : `[0:V]null[${currentLabel}]`);
+
+			for (let idx = 0; idx < activeRegionPrivacyBoxes.length; idx++) {
+				const box = activeRegionPrivacyBoxes[idx];
+				const bw = Math.max(16, Math.floor(box.width / 2) * 2);
+				const bh = Math.max(16, Math.floor(box.height / 2) * 2);
+				const bx = Math.max(0, Math.floor(box.x));
+				const by = Math.max(0, Math.floor(box.y));
+				const strength = Math.max(1, Math.min(10, Math.round(Number(box.strength) || 5)));
+				const nextLabel = `vstage${idx + 1}`;
+				if (box.style === 'mosaic') {
+					const divisor = Math.max(4, Math.min(32, strength * 3));
+					stages.push(`[${currentLabel}]split[vb${idx}][vs${idx}]`);
+					stages.push(`[vs${idx}]crop=${bw}:${bh}:${bx}:${by},scale=max(2\\,trunc(iw/${divisor})):max(2\\,trunc(ih/${divisor})):flags=neighbor,scale=${bw}:${bh}:flags=neighbor[vm${idx}]`);
+					stages.push(`[vb${idx}][vm${idx}]overlay=${bx}:${by}[${nextLabel}]`);
+				} else {
+					const maxSafeRadius = Math.max(1, Math.floor(Math.min(bw, bh) / 4));
+					const radius = Math.max(1, Math.min(strength * 3, maxSafeRadius));
+					stages.push(`[${currentLabel}]split[vb${idx}][vs${idx}]`);
+					stages.push(`[vs${idx}]crop=${bw}:${bh}:${bx}:${by},boxblur=${radius}:2[vm${idx}]`);
+					stages.push(`[vb${idx}][vm${idx}]overlay=${bx}:${by}[${nextLabel}]`);
+				}
+				currentLabel = nextLabel;
+			}
+
+			if (hasImageWatermark && watermarkInputIndex >= 0) {
+				const wmAlpha = Math.max(0.1, Math.min(1, Number(wm?.opacity) || 0.85)).toFixed(2);
+				const pos = getOverlayPositionExpr(wm);
+				stages.push(`[${watermarkInputIndex}:v]format=rgba,colorchannelmixer=aa=${wmAlpha}[wmlogo]`);
+				stages.push(`[${currentLabel}][wmlogo]overlay=${pos}[vout]`);
+			} else {
+				const last = stages[stages.length - 1];
+				stages[stages.length - 1] = last.replace(`[${currentLabel}]`, '[vout]');
+			}
+
+			args.push('-filter_complex', stages.join(';'));
 			usedFilterComplexVideo = true;
 		}
 
@@ -2601,10 +2851,24 @@ export function buildKomorebiFFmpegArgs(
 						audioFilters.push(atempoChain);
 					}
 					if (actualPreset.audioLoudnorm) {
-						audioFilters.push('loudnorm=I=-16:TP=-1.5:LRA=11');
+						const targetI = typeof actualPreset.loudnormTargetI === 'number' && Number.isFinite(actualPreset.loudnormTargetI)
+							? Math.max(-36, Math.min(-5, actualPreset.loudnormTargetI))
+							: -16;
+						const truePeak = typeof actualPreset.loudnormTruePeak === 'number' && Number.isFinite(actualPreset.loudnormTruePeak)
+							? Math.max(-9, Math.min(0, actualPreset.loudnormTruePeak))
+							: -1.5;
+						audioFilters.push(`loudnorm=I=${targetI}:TP=${truePeak}:LRA=11`);
 					}
 					if (typeof actualPreset.audioFadeSec === 'number' && Number.isFinite(actualPreset.audioFadeSec) && actualPreset.audioFadeSec > 0) {
 						audioFilters.push(`afade=t=in:st=0:d=${Math.min(15, actualPreset.audioFadeSec)}`);
+					}
+					if (typeof actualPreset.audioFadeOutSec === 'number' && Number.isFinite(actualPreset.audioFadeOutSec) && actualPreset.audioFadeOutSec > 0 && Number.isFinite(mediaHints?.durationSec) && mediaHints!.durationSec! > 1) {
+						const fadeOutDur = Math.min(15, actualPreset.audioFadeOutSec);
+						const trimmedBase = trimRange.durationSec || (trimRange.startSec ? Math.max(1, mediaHints!.durationSec! - trimRange.startSec) : mediaHints!.durationSec!);
+						const speedFactor = actualPreset.playbackSpeed && actualPreset.playbackSpeed > 0 ? actualPreset.playbackSpeed : 1;
+						const outDur = Math.max(0.5, trimmedBase / speedFactor);
+						const fadeOutStart = Math.max(0, outDur - fadeOutDur);
+						audioFilters.push(`afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOutDur.toFixed(2)}`);
 					}
 					if (audioFilters.length) {
 						args.push('-af', audioFilters.join(','));
@@ -2635,6 +2899,12 @@ export function buildKomorebiFFmpegArgs(
 				args.push('-c:s', 'mov_text');
 			}
 			args.push('-map_metadata', actualPreset.keepMetadata === false ? '-1' : '0');
+			if (actualPreset.keepChapters === false) {
+				args.push('-map_chapters', '-1');
+			}
+			if (typeof actualPreset.maxMuxingQueueSize === 'number' && Number.isFinite(actualPreset.maxMuxingQueueSize) && actualPreset.maxMuxingQueueSize >= 128) {
+				args.push('-max_muxing_queue_size', String(Math.min(16384, Math.round(actualPreset.maxMuxingQueueSize))));
+			}
 			if (['mp4', 'm4v', 'mov'].includes(actualPreset.container) && actualPreset.faststart !== false) {
 				args.push('-movflags', '+faststart');
 			}

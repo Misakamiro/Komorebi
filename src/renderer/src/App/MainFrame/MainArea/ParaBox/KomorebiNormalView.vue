@@ -67,7 +67,10 @@ import KomorebiDoctorBanner from './KomorebiDoctorBanner.vue';
 import KomorebiParamCoach from './KomorebiParamCoach.vue';
 import KomorebiCommandXRay from './KomorebiCommandXRay.vue';
 import KomorebiSimpleWizard from './KomorebiSimpleWizard.vue';
+import type { VisualEditorTab } from './KomorebiVisualEditor.vue';
 const KomorebiPreviewLab = defineAsyncComponent(() => import('./KomorebiPreviewLab.vue'));
+const KomorebiVisualEditor = defineAsyncComponent(() => import('./KomorebiVisualEditor.vue'));
+const KomorebiProWorkbench = defineAsyncComponent(() => import('./KomorebiProWorkbench.vue'));
 
 const appStore = useAppStore();
 
@@ -874,10 +877,23 @@ const resetVideoAdvanced = () => {
 		audioChannels: defaultKomorebiVideoPreset.audioChannels,
 		audioSampleRate: defaultKomorebiVideoPreset.audioSampleRate,
 		audioLoudnorm: false,
+		loudnormTargetI: undefined,
+		loudnormTruePeak: undefined,
 		audioOffsetMs: undefined,
 		audioDenoise: false,
 		audioTrimSilence: false,
 		audioFadeSec: undefined,
+		audioFadeOutSec: undefined,
+		privacyBoxes: undefined,
+		proPixelFormat: 'auto',
+		scaleAlgorithm: 'auto',
+		denoiseEngine: 'hqdn3d',
+		sharpenStrength: undefined,
+		customVideoFilter: '',
+		color: undefined,
+		proCodec: undefined,
+		keepChapters: true,
+		maxMuxingQueueSize: undefined,
 		subtitleMode: defaultKomorebiVideoPreset.subtitleMode,
 		burnSubtitleMode: 'none',
 		embeddedSubtitleIndex: 0,
@@ -1175,8 +1191,28 @@ const clearCropRect = () => {
 
 const glossaryPack = computed(() => getKomorebiGlossaryPack(appStore.frontendSettings.language));
 const isSimpleMode = computed(() => appStore.frontendSettings.experienceMode === 'simple');
+const isProMode = computed(() => appStore.frontendSettings.experienceMode === 'pro');
 const showSceneWhy = ref(false);
 const showPreviewLab = ref(false);
+const showVisualEditor = ref(false);
+const visualEditorTab = ref<VisualEditorTab>('mask');
+
+const openVisualEditorAt = (tab: VisualEditorTab) => {
+	visualEditorTab.value = tab;
+	showVisualEditor.value = true;
+};
+
+const proTuningActiveCount = computed(() => {
+	const v = appStore.komorebi.video;
+	let n = 0;
+	if (v.proPixelFormat && v.proPixelFormat !== 'auto') n++;
+	if (v.scaleAlgorithm && v.scaleAlgorithm !== 'auto') n++;
+	if (v.customVideoFilter?.trim()) n++;
+	if (v.privacyBoxes?.length) n += v.privacyBoxes.length;
+	if (v.proCodec && Object.values(v.proCodec).some((x) => x !== undefined && x !== '' && x !== 'auto' && x !== false)) n++;
+	if (v.color && Object.values(v.color).some((x) => x !== undefined && x !== 'auto' && x !== 0 && x !== 1)) n++;
+	return n;
+});
 const showCliImportBox = ref(false);
 const cliImportInput = ref('');
 const powerToolBusy = ref(false);
@@ -1355,36 +1391,84 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 				</li>
 			</ul>
 		</div>
-		<KomorebiSimpleWizard v-if="isSimpleMode" @open-studio="handleOpenFromWizard" />
+		<KomorebiSimpleWizard
+			v-if="isSimpleMode"
+			:estimate-video-size="appStore.komorebi.workflow === 'video-compress' ? estimateVideoSize : ''"
+			:has-known-video-input="hasKnownInput && !!firstTaskInputPath"
+			:selected-task-count="selectedTaskCount"
+			:selected-ncm-task-count="selectedNcmTaskCount"
+			@open-studio="() => { appStore.frontendSettings.experienceMode = 'studio'; }"
+			@open-pro="() => { appStore.frontendSettings.experienceMode = 'pro'; }"
+			@open-visual-editor="openVisualEditorAt"
+			@open-preview-lab="showPreviewLab = true"
+			@validate="runAutoCorrectionForCurrentWorkflow"
+		/>
+		<section v-else-if="isProMode && appStore.komorebi.workflow === 'video-compress'" class="panel">
+			<Transition name="estimatePulse" mode="out-in">
+				<div class="estimate summary" :class="{ warning: estimateVideoDisplay.isLargeGrowth }" :key="`${estimateVideoSize}-${interactionPulseKey}`">{{ estimateVideoSize }}</div>
+			</Transition>
+			<div v-if="estimateVideoDisplay.isLargeGrowth" class="estimate-warning">{{ tr.notes.sizeGrowWarning }}</div>
+			<KomorebiProWorkbench
+				:task-id="selectedTaskId"
+				:file-path="firstTaskInputPath"
+				:input-info="currentInputInfo"
+				:available-encoders="availableHardwareEncoders"
+				:preview-args="previewCommandArgs"
+				:preview-command-text="previewCommandText"
+				:selected-local-video-paths="selectedLocalVideoPaths"
+				:video-codec-options="videoCodecSelectOptions"
+				:video-container-options="videoContainerOptions"
+				:hardware-options="hardwareEncoderOptions"
+				:resolution-options="videoResolutionOptions"
+				@open-visual-editor="openVisualEditorAt"
+				@open-preview-lab="showPreviewLab = true"
+				@validate="runAutoCorrectionForCurrentWorkflow"
+				@copy-cmd="copyPreviewCommand"
+				@concat="runConcatSelected"
+				@extract-subs="runExtractSubtitles"
+				@contact-sheet="runContactSheet"
+				@choose-external-sub="chooseExternalSubtitle"
+				@choose-output-dir="chooseOutputDirWithPulse('video')"
+			/>
+		</section>
 		<section v-else-if="appStore.komorebi.workflow === 'video-compress'" class="panel">
 			<Transition name="estimatePulse" mode="out-in">
 				<div class="estimate summary" :class="{ warning: estimateVideoDisplay.isLargeGrowth }" :key="`${estimateVideoSize}-${interactionPulseKey}`">{{ estimateVideoSize }}</div>
 			</Transition>
 			<div v-if="estimateVideoDisplay.isLargeGrowth" class="estimate-warning">{{ tr.notes.sizeGrowWarning }}</div>
+			<div class="studio-visual-strip">
+				<span class="sv-label">{{ studioText.simpleNcm.visualBarTitle }}</span>
+				<div class="sv-btns">
+					<button type="button" class="sv-btn" @click="openVisualEditorAt('mask')">
+						{{ studioText.simpleNcm.visualMaskBtn }}
+						<em v-if="appStore.komorebi.video.privacyBoxes?.length">({{ appStore.komorebi.video.privacyBoxes.length }})</em>
+					</button>
+					<button type="button" class="sv-btn" @click="openVisualEditorAt('crop')">
+						{{ studioText.simpleNcm.visualCropBtn }}
+						<em v-if="appStore.komorebi.video.cropRect">●</em>
+					</button>
+					<button type="button" class="sv-btn" @click="openVisualEditorAt('watermark')">
+						{{ studioText.simpleNcm.visualWmBtn }}
+						<em v-if="appStore.komorebi.video.watermark && appStore.komorebi.video.watermark.mode !== 'none'">●</em>
+					</button>
+					<button type="button" class="sv-btn" @click="openVisualEditorAt('trim')">
+						{{ studioText.simpleNcm.visualTrimBtn }}
+						<em v-if="appStore.komorebi.video.trimStart || appStore.komorebi.video.trimEnd">●</em>
+					</button>
+					<button v-if="hasKnownInput && firstTaskInputPath" type="button" class="sv-btn accent" @click="showPreviewLab = true">
+						{{ studioText.previewLab.openBtn }}
+					</button>
+					<span v-if="proTuningActiveCount > 0" class="sv-pro-badge">{{ studioText.proWorkbench.proBadge(proTuningActiveCount) }}</span>
+				</div>
+			</div>
 			<div class="scene-hint-row">
 				<div class="scene-hint">{{ currentVideoSceneHint }}</div>
 				<div class="scene-hint-actions">
-					<button
-						v-if="hasKnownInput && firstTaskInputPath"
-						type="button"
-						class="scene-why-toggle"
-						@click="showPreviewLab = true"
-					>
-						{{ studioText.previewLab.openBtn }}
-					</button>
 					<button type="button" class="scene-why-toggle" @click="showSceneWhy = !showSceneWhy">
 						{{ glossaryPack.coach.sceneWhyBtn }}
 					</button>
 				</div>
 			</div>
-			<KomorebiPreviewLab
-				v-if="showPreviewLab"
-				:task-id="selectedTaskId"
-				:file-path="firstTaskInputPath"
-				:duration-sec="mediaHints.durationSec"
-				@close="showPreviewLab = false"
-				@adjust-crf="handlePreviewAdjustCrf"
-			/>
 			<div v-if="showSceneWhy && activeSceneRationale" class="scene-why-card">
 				<div class="sw-title">{{ glossaryPack.coach.sceneWhyTitle }} — {{ activeSceneRationale.summary }}</div>
 				<ul>
@@ -1733,7 +1817,7 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 				</label>
 				<label v-if="watermarkModeModel === 'blur'">
 					<span>{{ studioText.proFilters.wmBlurArea }}</span>
-					<input v-model="blurRectInput" placeholder="200:80:40:40" />
+					<button type="button" class="advanced-reset" @click="openVisualEditorAt('mask')">{{ studioText.visualEditor.openBtn }}</button>
 				</label>
 				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' }">
 					<span>{{ studioText.proFilters.audioOffsetMs }}</span>
@@ -2076,6 +2160,26 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 			<button class="secondary" @click="() => { pulseInteraction(); appStore.applyKomorebiNcmPreset('global'); }">{{ tr.actions.setGlobal }}</button>
 			<button class="primary" :disabled="!selectedNcmTaskCount" @click="() => { pulseInteraction(); appStore.applyKomorebiNcmPreset('selected'); }">{{ tr.actions.applySelected }}</button>
 		</div>
+
+		<KomorebiPreviewLab
+			v-if="showPreviewLab"
+			:task-id="selectedTaskId"
+			:file-path="firstTaskInputPath"
+			:duration-sec="mediaHints.durationSec"
+			@close="showPreviewLab = false"
+			@adjust-crf="handlePreviewAdjustCrf"
+		/>
+		<KomorebiVisualEditor
+			v-if="showVisualEditor"
+			:initial-tab="visualEditorTab"
+			:task-id="selectedTaskId"
+			:file-path="firstTaskInputPath"
+			:duration-sec="mediaHints.durationSec"
+			:source-width="mediaHints.videoWidth"
+			:source-height="mediaHints.videoHeight"
+			@close="showVisualEditor = false"
+			@applied="() => { runAutoCorrectionForCurrentWorkflow(); replayInteractionPulse(); }"
+		/>
 	</div>
 </template>
 
@@ -2542,6 +2646,55 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 		color: var(--44);
 		font-size: 11px;
 		line-height: 1.45;
+	}
+	.studio-visual-strip {
+		margin: 6px 0 8px;
+		padding: 8px 11px;
+		border-radius: 10px;
+		background: hwb(var(--primaryColor) / 0.06);
+		border: 1px solid hwb(var(--primaryColor) / 0.2);
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		text-align: left;
+		.sv-label {
+			font-size: 11.5px;
+			font-weight: 600;
+			color: var(--44);
+		}
+		.sv-btns {
+			display: flex;
+			align-items: center;
+			flex-wrap: wrap;
+			gap: 6px;
+		}
+		.sv-btn {
+			height: 28px;
+			padding: 0 10px;
+			border-radius: 7px;
+			border: 1px solid hwb(var(--bg85) / 0.85);
+			background: hwb(var(--bg100));
+			color: var(--22);
+			font-size: 12px;
+			font-weight: 600;
+			cursor: pointer;
+			em { font-style: normal; color: hwb(var(--primaryColor)); margin-left: 2px; }
+			&:hover { border-color: hwb(var(--primaryColor)); color: hwb(var(--primaryColor)); }
+			&.accent {
+				background: hwb(var(--primaryColor) / 0.12);
+				border-color: hwb(var(--primaryColor) / 0.45);
+				color: hwb(var(--primaryColor));
+			}
+		}
+		.sv-pro-badge {
+			margin-left: auto;
+			font-size: 11px;
+			padding: 2px 8px;
+			border-radius: 999px;
+			background: hwb(280deg 88% 0%);
+			color: hwb(280deg 15% 35%);
+			font-weight: 600;
+		}
 	}
 	.cli-import-box {
 		display: flex;

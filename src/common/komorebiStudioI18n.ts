@@ -104,6 +104,119 @@ export interface KomorebiStudioI18n {
 		saved: string;
 		empty: string;
 	};
+	visualEditor: {
+		openBtn: string;
+		title: string;
+		subtitle: string;
+		tabMask: string;
+		tabCrop: string;
+		tabWatermark: string;
+		tabTrim: string;
+		tabColor: string;
+		maskHint: string;
+		styleBlur: string;
+		styleMosaic: string;
+		styleSolid: string;
+		strength: string;
+		clearMasks: string;
+		maskCount: (n: number) => string;
+		cropHint: string;
+		ratioFree: string;
+		autoBlackBar: string;
+		resetCrop: string;
+		wmHint: string;
+		wmModeNone: string;
+		wmModeText: string;
+		wmModeImage: string;
+		wmSize: string;
+		wmOpacity: string;
+		wmColor: string;
+		trimHint: string;
+		trimStartLabel: string;
+		trimEndLabel: string;
+		trimReset: string;
+		rotateLeft: string;
+		rotateRight: string;
+		flipH: string;
+		flipV: string;
+		brightness: string;
+		contrast: string;
+		saturation: string;
+		gamma: string;
+		colorReset: string;
+		colorCinema: string;
+		colorVivid: string;
+		noVideoDemo: string;
+		applyBtn: string;
+		cancelBtn: string;
+	};
+	proWorkbench: {
+		recipesLabel: string;
+		recipeAnime: string;
+		recipeMaster: string;
+		recipeStream: string;
+		recipeAv1: string;
+		recipeApplied: (name: string) => string;
+		tabCodec: string;
+		tabColor: string;
+		tabPipeline: string;
+		tabAudioMux: string;
+		tabXray: string;
+		rcCqp: string;
+		rcCbr: string;
+		nativePreset: string;
+		profile: string;
+		level: string;
+		tune: string;
+		maxrate: string;
+		bufsize: string;
+		gopFrames: string;
+		keyintMin: string;
+		bframes: string;
+		refs: string;
+		privateParams: string;
+		proPixFmt: string;
+		colorStdSdr: string;
+		colorStdHdr10: string;
+		colorStdHlg: string;
+		primaries: string;
+		transfer: string;
+		matrix: string;
+		colorRange: string;
+		tonemapAlgo: string;
+		tonemapNits: string;
+		tonemapDesat: string;
+		liveColorPreview: string;
+		scaleAlgo: string;
+		denoiseEngine: string;
+		sharpenStrength: string;
+		customVf: string;
+		pipelineTitle: string;
+		openCanvasBtn: string;
+		streamsTitle: string;
+		noStreams: string;
+		lufsBroadcast: string;
+		lufsPodcast: string;
+		lufsStream: string;
+		fadeOutSec: string;
+		keepChapters: string;
+		muxQueueSize: string;
+		proBadge: (n: number) => string;
+	};
+	simpleNcm: {
+		ncmDirect: string;
+		ncmMp3: string;
+		ncmFlac: string;
+		ncmAac: string;
+		gotoNcmHint: string;
+		visualBarTitle: string;
+		visualMaskBtn: string;
+		visualCropBtn: string;
+		visualWmBtn: string;
+		visualTrimBtn: string;
+		openStudioBtn: string;
+		openProBtn: string;
+	};
 }
 
 const zhCN: KomorebiStudioI18n = {
@@ -282,6 +395,119 @@ const zhCN: KomorebiStudioI18n = {
 		sameDirError: '安全拦截：输出目录不能与监控源目录相同或互为子目录（防死循环）',
 		saved: '监控文件夹规则已保存并生效',
 		empty: '尚未配置监控文件夹规则',
+	},
+	visualEditor: {
+		openBtn: '🎬 可视化剪辑画布（框选打码 / 裁切 / 水印 / 时间轴）',
+		title: '可视化画面编辑器（所见即所得）',
+		subtitle: '像剪映/微信截图一样直接在视频画面上框选打码、拖拉裁切、摆水印、拖时间轴定帧',
+		tabMask: '🕵️ 框选打码',
+		tabCrop: '✂️ 自由裁切',
+		tabWatermark: '🏷️ 拖拽水印',
+		tabTrim: '🎞️ 时间轴裁剪',
+		tabColor: '🎨 旋转与调色',
+		maskHint: '直接在下方视频画面上按住鼠标左键拉框，可添加多个模糊 / 马赛克 / 纯色遮挡区域，拖动框体可微调位置与大小',
+		styleBlur: '高斯模糊',
+		styleMosaic: '像素马赛克',
+		styleSolid: '纯色遮挡条',
+		strength: '遮挡强度',
+		clearMasks: '清空打码',
+		maskCount: (n) => `已打码 ${n} 处`,
+		cropHint: '拖动画面上的裁切框边缘或选择比例锁定；点击自动检测黑边即可精准贴合有效画面',
+		ratioFree: '自由比例',
+		autoBlackBar: '⚡ 自动吸附黑边',
+		resetCrop: '恢复满屏',
+		wmHint: '输入水印文字或选 PNG Logo 后，直接在画面上按住拖动到任意位置',
+		wmModeNone: '关闭水印',
+		wmModeText: '文字水印',
+		wmModeImage: '图片 Logo',
+		wmSize: '字号',
+		wmOpacity: '不透明度',
+		wmColor: '文字颜色',
+		trimHint: '拖动下方左右时间轴手柄即可定帧掐头去尾，松手自动抓取对应画面帧',
+		trimStartLabel: '起点',
+		trimEndLabel: '终点',
+		trimReset: '重置全片',
+		rotateLeft: '↺ 左转 90°',
+		rotateRight: '↻ 右转 90°',
+		flipH: '⇆ 水平镜像',
+		flipV: '⇅ 垂直翻转',
+		brightness: '亮度',
+		contrast: '对比度',
+		saturation: '饱和度',
+		gamma: 'Gamma',
+		colorReset: '还原默认色彩',
+		colorCinema: '🎞️ 电影感',
+		colorVivid: '✨ 通透鲜艳',
+		noVideoDemo: '当前未选中视频，正在演示 16:9 画布（选中本地视频即可直接加载真实画面帧）',
+		applyBtn: '✓ 应用到当前预设',
+		cancelBtn: '取消',
+	},
+	proWorkbench: {
+		recipesLabel: '⚡ 一键专业配方：',
+		recipeAnime: '🎞️ 动画压制组 (10-bit HEVC)',
+		recipeMaster: '🎬 剪辑母版 (GOP 30 · High@5.1)',
+		recipeStream: '📺 流媒体规范 (CBR+VBV · -14 LUFS)',
+		recipeAv1: '🗜️ AV1 极限归档 (2-Pass)',
+		recipeApplied: (name) => `已载入专业配方「${name}」，可继续微调任意滑块`,
+		tabCodec: '🎬 编码与码控',
+		tabColor: '🎨 色彩与 HDR',
+		tabPipeline: '🧩 滤镜管线',
+		tabAudioMux: '🔊 流映射与母带',
+		tabXray: '💻 命令 X 光',
+		rcCqp: '恒定量化 (CQP)',
+		rcCbr: '恒定码率 (CBR)',
+		nativePreset: '编码器原生档位',
+		profile: '编码规格 Profile',
+		level: '兼容级别 Level',
+		tune: '心理视觉 Tune',
+		maxrate: 'VBV 峰值上限 (kbps)',
+		bufsize: 'VBV 缓冲区 (kbps)',
+		gopFrames: '精确 GOP 帧数 (-g)',
+		keyintMin: '最小关键帧间隔',
+		bframes: 'B 帧数量 (-bf)',
+		refs: '参考帧数 (-refs)',
+		privateParams: '编码器私有参数透传',
+		proPixFmt: '精确像素格式',
+		colorStdSdr: '标准 SDR (BT.709)',
+		colorStdHdr10: '保留 HDR10 (PQ)',
+		colorStdHlg: 'HLG 广播 HDR',
+		primaries: '色域原色 (primaries)',
+		transfer: '传递曲线 (trc)',
+		matrix: '色彩矩阵 (matrix)',
+		colorRange: '亮度范围 (range)',
+		tonemapAlgo: 'HDR→SDR 映射算法',
+		tonemapNits: '目标峰值亮度 (nits)',
+		tonemapDesat: '高光去饱和 (desat)',
+		liveColorPreview: '实时调色预览',
+		scaleAlgo: '专业缩放算法',
+		denoiseEngine: '降噪引擎',
+		sharpenStrength: 'CAS 锐化强度',
+		customVf: '附加自定义 -vf 滤镜',
+		pipelineTitle: '当前生效的滤镜执行管线（点击节点调整）',
+		openCanvasBtn: '🎬 打开可视化画布（框选打码/裁切/水印）',
+		streamsTitle: '源文件真实轨道流信息',
+		noStreams: '选中本地文件后此处将展示完整视频 / 音轨 / 字幕流列表',
+		lufsBroadcast: '📺 广播 -23 LUFS',
+		lufsPodcast: '🎙️ 播客 -16 LUFS',
+		lufsStream: '🎵 流媒体 -14 LUFS',
+		fadeOutSec: '结尾淡出 (秒)',
+		keepChapters: '保留章节标记',
+		muxQueueSize: '复用队列上限',
+		proBadge: (n) => `含 ${n} 项专业底层参数`,
+	},
+	simpleNcm: {
+		ncmDirect: '🔓 原音质直出（按源格式）',
+		ncmMp3: '🎵 转为通用 MP3',
+		ncmFlac: '💎 转为无损 FLAC',
+		ncmAac: '📦 轻量省空间 AAC',
+		gotoNcmHint: '🎶 要转换网易云 .ncm 加密音乐？直接拖入软件或点此切至 NCM 解密',
+		visualBarTitle: '可视化快捷工具（直接拖框，零参数门槛）：',
+		visualMaskBtn: '🕵️ 框选打码',
+		visualCropBtn: '✂️ 拖拽裁切',
+		visualWmBtn: '🏷️ 拖放水印',
+		visualTrimBtn: '🎞️ 剪片段',
+		openStudioBtn: '想调更多选项？切至进阶工坊 →',
+		openProBtn: '切至专业工作台 →',
 	},
 };
 
@@ -462,6 +688,119 @@ const enUS: KomorebiStudioI18n = {
 		saved: 'Watch folder rules saved',
 		empty: 'No watch folders configured yet',
 	},
+	visualEditor: {
+		openBtn: '🎬 Visual Canvas Editor (Draw Blur / Crop / Watermark / Trim)',
+		title: 'Visual Canvas Editor (WYSIWYG)',
+		subtitle: 'Draw blur/mosaic boxes, drag crop borders, place watermarks & scrub trim handles directly on the video frame',
+		tabMask: '🕵️ Blur / Mosaic',
+		tabCrop: '✂️ Visual Crop',
+		tabWatermark: '🏷️ Watermark',
+		tabTrim: '🎞️ Timeline Trim',
+		tabColor: '🎨 Rotate & Color',
+		maskHint: 'Click and drag directly on the video frame to add up to 8 Blur, Mosaic, or Solid privacy masks',
+		styleBlur: 'Gaussian Blur',
+		styleMosaic: 'Pixel Mosaic',
+		styleSolid: 'Solid Bar',
+		strength: 'Strength',
+		clearMasks: 'Clear Masks',
+		maskCount: (n) => `${n} mask(s)`,
+		cropHint: 'Drag edges/corners or pick an aspect lock; click Auto Black Bars to snap tightly to active video',
+		ratioFree: 'Free',
+		autoBlackBar: '⚡ Auto-Snap Black Bars',
+		resetCrop: 'Full Frame',
+		wmHint: 'Enter text or choose a PNG logo, then drag it anywhere directly on the frame',
+		wmModeNone: 'Off',
+		wmModeText: 'Text Watermark',
+		wmModeImage: 'Image Logo',
+		wmSize: 'Size',
+		wmOpacity: 'Opacity',
+		wmColor: 'Color',
+		trimHint: 'Drag start/end timeline handles to scrub real video frames visually',
+		trimStartLabel: 'Start',
+		trimEndLabel: 'End',
+		trimReset: 'Full Video',
+		rotateLeft: '↺ Left 90°',
+		rotateRight: '↻ Right 90°',
+		flipH: '⇆ Flip H',
+		flipV: '⇅ Flip V',
+		brightness: 'Brightness',
+		contrast: 'Contrast',
+		saturation: 'Saturation',
+		gamma: 'Gamma',
+		colorReset: 'Reset Color',
+		colorCinema: '🎞️ Cinematic',
+		colorVivid: '✨ Vivid',
+		noVideoDemo: 'No video selected — previewing 16:9 canvas (select a local video to load real frames)',
+		applyBtn: '✓ Apply to Preset',
+		cancelBtn: 'Cancel',
+	},
+	proWorkbench: {
+		recipesLabel: '⚡ 1-Click Pro Recipes:',
+		recipeAnime: '🎞️ Anime Fansub (10-bit HEVC)',
+		recipeMaster: '🎬 Edit Master (GOP 30 · High@5.1)',
+		recipeStream: '📺 Streaming Spec (CBR+VBV · -14 LUFS)',
+		recipeAv1: '🗜️ AV1 Archive (2-Pass)',
+		recipeApplied: (name) => `Loaded Pro Recipe "${name}" — tweak any slider freely`,
+		tabCodec: '🎬 Codec & RC',
+		tabColor: '🎨 Color & HDR',
+		tabPipeline: '🧩 Filter Pipeline',
+		tabAudioMux: '🔊 Streams & Audio',
+		tabXray: '💻 Command X-Ray',
+		rcCqp: 'Constant QP (CQP)',
+		rcCbr: 'Constant Bitrate (CBR)',
+		nativePreset: 'Native Encoder Preset',
+		profile: 'Profile',
+		level: 'Level',
+		tune: 'Psychovisual Tune',
+		maxrate: 'VBV Maxrate (kbps)',
+		bufsize: 'VBV Bufsize (kbps)',
+		gopFrames: 'Exact GOP (-g)',
+		keyintMin: 'Min Keyint',
+		bframes: 'B-Frames (-bf)',
+		refs: 'Ref Frames (-refs)',
+		privateParams: 'Private Encoder Params',
+		proPixFmt: 'Exact Pixel Format',
+		colorStdSdr: 'Standard SDR (BT.709)',
+		colorStdHdr10: 'Keep HDR10 (PQ)',
+		colorStdHlg: 'HLG Broadcast',
+		primaries: 'Color Primaries',
+		transfer: 'Transfer (TRC)',
+		matrix: 'Color Matrix',
+		colorRange: 'Color Range',
+		tonemapAlgo: 'HDR→SDR Algorithm',
+		tonemapNits: 'Peak Luminance (nits)',
+		tonemapDesat: 'Highlight Desat',
+		liveColorPreview: 'Live Color Preview',
+		scaleAlgo: 'Scaling Algorithm',
+		denoiseEngine: 'Denoise Engine',
+		sharpenStrength: 'CAS Sharpen Strength',
+		customVf: 'Extra Custom -vf Filter',
+		pipelineTitle: 'Active Filter Execution Pipeline (click node to adjust)',
+		openCanvasBtn: '🎬 Open Visual Canvas (Draw Blur/Crop/Watermark)',
+		streamsTitle: 'Detected Source Media Streams',
+		noStreams: 'Select a local media task to inspect all video, audio & subtitle streams',
+		lufsBroadcast: '📺 Broadcast -23 LUFS',
+		lufsPodcast: '🎙️ Podcast -16 LUFS',
+		lufsStream: '🎵 Streaming -14 LUFS',
+		fadeOutSec: 'Fade-Out (s)',
+		keepChapters: 'Keep Chapters',
+		muxQueueSize: 'Muxing Queue Size',
+		proBadge: (n) => `${n} Pro tuning option(s) active`,
+	},
+	simpleNcm: {
+		ncmDirect: '🔓 Direct Unlock (Source Format)',
+		ncmMp3: '🎵 Convert to MP3',
+		ncmFlac: '💎 Lossless FLAC',
+		ncmAac: '📦 Compact AAC',
+		gotoNcmHint: '🎶 Converting NetEase .ncm files? Drop them directly or switch to NCM Decrypt',
+		visualBarTitle: 'Visual Quick Tools (drag directly — zero numbers):',
+		visualMaskBtn: '🕵️ Draw Blur',
+		visualCropBtn: '✂️ Drag Crop',
+		visualWmBtn: '🏷️ Place Logo',
+		visualTrimBtn: '🎞️ Trim Clip',
+		openStudioBtn: 'Need more options? Open Studio →',
+		openProBtn: 'Open Pro Workbench →',
+	},
 };
 
 const jaJP: KomorebiStudioI18n = {
@@ -640,6 +979,119 @@ const jaJP: KomorebiStudioI18n = {
 		sameDirError: '安全ブロック：出力フォルダは監視フォルダと同一または親子関係にできません',
 		saved: '監視ルールを保存しました',
 		empty: '監視フォルダはまだ設定されていません',
+	},
+	visualEditor: {
+		openBtn: '🎬 ビジュアル編集キャンバス（ぼかし / クロップ / 透かし / カット）',
+		title: 'ビジュアル画面エディタ（WYSIWYG）',
+		subtitle: '実際の動画フレーム上で直接ドラッグしてモザイク・クロップ・透かし配置・タイムラインカットが行えます',
+		tabMask: '🕵️ ぼかし/モザイク',
+		tabCrop: '✂️ 自由クロップ',
+		tabWatermark: '🏷️ 透かし配置',
+		tabTrim: '🎞️ タイムライン',
+		tabColor: '🎨 回転と色調',
+		maskHint: '動画画面を直接ドラッグして最大 8 箇所のぼかし・モザイク・塗りつぶしマスクを作成できます',
+		styleBlur: 'ガウスぼかし',
+		styleMosaic: 'モザイク',
+		styleSolid: '黒塗りバー',
+		strength: '強度',
+		clearMasks: 'マスク全削除',
+		maskCount: (n) => `マスク ${n} 箇所`,
+		cropHint: '枠の端をドラッグするか比率ロックを選択。自動黒帯検出で有効領域へスナップします',
+		ratioFree: '自由比率',
+		autoBlackBar: '⚡ 黒帯を自動スナップ',
+		resetCrop: '全画面へ戻す',
+		wmHint: 'テキストや PNG ロゴを指定し、画面上で好きな場所へドラッグしてください',
+		wmModeNone: 'オフ',
+		wmModeText: 'テキスト透かし',
+		wmModeImage: '画像ロゴ',
+		wmSize: 'サイズ',
+		wmOpacity: '不透明度',
+		wmColor: '文字色',
+		trimHint: '左右のタイムラインハンドルを動かして実フレームを確認しながらカット範囲を決定',
+		trimStartLabel: '開始',
+		trimEndLabel: '終了',
+		trimReset: '全編へ戻す',
+		rotateLeft: '↺ 左90°',
+		rotateRight: '↻ 右90°',
+		flipH: '⇆ 左右反転',
+		flipV: '⇅ 上下反転',
+		brightness: '明るさ',
+		contrast: 'コントラスト',
+		saturation: '彩度',
+		gamma: 'ガンマ',
+		colorReset: '色調リセット',
+		colorCinema: '🎞️ シネマ風',
+		colorVivid: '✨ 鮮やか',
+		noVideoDemo: '動画未選択のため 16:9 デモキャンバスを表示中（ローカル動画選択で実フレーム表示）',
+		applyBtn: '✓ 設定へ反映',
+		cancelBtn: 'キャンセル',
+	},
+	proWorkbench: {
+		recipesLabel: '⚡ ワンクリックプロレシピ：',
+		recipeAnime: '🎞️ アニメ高圧縮 (10-bit HEVC)',
+		recipeMaster: '🎬 編集用マスター (GOP 30)',
+		recipeStream: '📺 配信規約 (CBR+VBV · -14 LUFS)',
+		recipeAv1: '🗜️ AV1 長期保存 (2-Pass)',
+		recipeApplied: (name) => `プロレシピ「${name}」を読み込みました`,
+		tabCodec: '🎬 コーデック/RC',
+		tabColor: '🎨 色彩と HDR',
+		tabPipeline: '🧩 フィルタ管線',
+		tabAudioMux: '🔊 ストリーム/音声',
+		tabXray: '💻 コマンド X 線',
+		rcCqp: '固定量子化 (CQP)',
+		rcCbr: '固定ビットレート (CBR)',
+		nativePreset: 'ネイティブプリセット',
+		profile: 'プロファイル',
+		level: 'レベル',
+		tune: 'チューニング (Tune)',
+		maxrate: 'VBV 最大レート (kbps)',
+		bufsize: 'VBV バッファ (kbps)',
+		gopFrames: 'GOP フレーム数 (-g)',
+		keyintMin: '最小キーフレーム',
+		bframes: 'B フレーム数 (-bf)',
+		refs: '参照フレーム (-refs)',
+		privateParams: 'エンコーダ固有パラメータ',
+		proPixFmt: 'ピクセル形式',
+		colorStdSdr: '標準 SDR (BT.709)',
+		colorStdHdr10: 'HDR10 保持 (PQ)',
+		colorStdHlg: 'HLG 放送 HDR',
+		primaries: '原色域 (primaries)',
+		transfer: '伝達特性 (trc)',
+		matrix: '色空間行列 (matrix)',
+		colorRange: 'レンジ (range)',
+		tonemapAlgo: 'HDR→SDR アルゴリズム',
+		tonemapNits: 'ピーク輝度 (nits)',
+		tonemapDesat: '彩度抑圧 (desat)',
+		liveColorPreview: 'リアルタイム色調プレビュー',
+		scaleAlgo: '拡大縮小アルゴリズム',
+		denoiseEngine: 'ノイズ除去エンジン',
+		sharpenStrength: 'CAS シャープ強度',
+		customVf: '追加カスタム -vf',
+		pipelineTitle: '有効なフィルタ実行パイプライン',
+		openCanvasBtn: '🎬 ビジュアルキャンバスを開く（ぼかし/クロップ/透かし）',
+		streamsTitle: '検出されたソースストリーム一覧',
+		noStreams: 'ローカルファイルを選択すると映像・音声・字幕トラックが表示されます',
+		lufsBroadcast: '📺 放送 -23 LUFS',
+		lufsPodcast: '🎙️ ポッドキャスト -16 LUFS',
+		lufsStream: '🎵 配信 -14 LUFS',
+		fadeOutSec: 'フェードアウト (秒)',
+		keepChapters: 'チャプターを保持',
+		muxQueueSize: 'Mux キュー上限',
+		proBadge: (n) => `プロ詳細設定 ${n} 項目が有効`,
+	},
+	simpleNcm: {
+		ncmDirect: '🔓 元音質のまま変換（自動）',
+		ncmMp3: '🎵 汎用 MP3 へ変換',
+		ncmFlac: '💎 無劣化 FLAC へ変換',
+		ncmAac: '📦 軽量 AAC へ変換',
+		gotoNcmHint: '🎶 NetEase .ncm を変換したい場合は直接ドロップするか NCM 変換へ切替',
+		visualBarTitle: 'ビジュアル編集ツール（数値入力不要・直接ドラッグ）：',
+		visualMaskBtn: '🕵️ ぼかし/モザイク',
+		visualCropBtn: '✂️ ドラッグクロップ',
+		visualWmBtn: '🏷️ 透かし配置',
+		visualTrimBtn: '🎞️ 範囲カット',
+		openStudioBtn: '詳細設定へ（スタジオ）→',
+		openProBtn: 'プロワークベンチへ →',
 	},
 };
 

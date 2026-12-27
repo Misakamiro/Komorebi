@@ -96,12 +96,12 @@ interface GlossaryLocalePack {
 
 const zhCN: GlossaryLocalePack = {
 	modes: {
-		simple: '🌱 极简向导',
+		simple: '🌱 极简',
 		studio: '🎛️ 进阶工坊',
-		pro: '🔬 专家模式',
-		simpleTip: '按目标一键配置，零术语无脑上手',
-		studioTip: '标准参数 + 科普提示 + 可选进阶抽屉',
-		proTip: '默认展开全部专业滤镜、2-Pass 与交互式命令解剖器',
+		pro: '🔬 专业工作台',
+		simpleTip: '快捷目标芯片 + 可视化拖拽工具，零参数门槛',
+		studioTip: '完整直观面板 + 可视化画面编辑器 + 参数科普',
+		proTip: '5 页签专业编码工作台（专业配方、实时调色预览、底层精调与命令 X 光）',
 	},
 	coach: {
 		quality: '画质细腻',
@@ -348,6 +348,11 @@ const zhCN: GlossaryLocalePack = {
 		TARGET_SIZE_TOO_TIGHT: '按当前时长与目标 MB 计算，留给视频的码率已触及下限，下调音频码率可把宝贵空间优先留给画面。',
 		TWO_PASS_UNSUPPORTED: '两遍编码仅适用于指定平均码率（VBR）或目标文件大小模式，CRF 质量模式单遍即可最优分配比特。',
 		MULTI_AUDIO_CONTAINER_CAP: '目标容器规范仅支持单条主音轨，已自动回退为保留主音轨以防封装失败。',
+		BASELINE_NO_BFRAMES: 'H.264 Baseline 规格不支持 B 帧，若同时设置 B 帧会导致 libx264 直接报错退出，已自动归零。',
+		PRO_PIXFMT_CPU_FALLBACK: '4:2:2 / 4:4:4 无损色度采样超出常规消费级显卡硬件编码支持范围，已自动切换至 CPU 软件编码保真输出。',
+		HDR_TO_SDR_COLOR_TAGS: '开启 HDR→SDR 色调映射后画面已是标准 SDR 色彩，自动同步输出标签为 BT.709 避免播放器错误按 HDR 解码。',
+		CBR_DEFAULT_BITRATE: '恒定码率（CBR）必须指定目标码率，已自动填充默认码率 4000k。',
+		VBV_MAXRATE_ALIGNED: 'VBV 峰值码率上限不得低于目标平均码率，已自动对齐避免编码器 VBV 校验报错。',
 	},
 };
 
@@ -355,10 +360,10 @@ const enUS: GlossaryLocalePack = {
 	modes: {
 		simple: '🌱 Simple',
 		studio: '🎛️ Studio',
-		pro: '🔬 Pro',
-		simpleTip: 'Goal-based 1-click wizard with zero jargon',
-		studioTip: 'Balanced controls + inline param coaches + optional advanced drawer',
-		proTip: 'Expands all pro filters, 2-Pass & interactive Command X-Ray',
+		pro: '🔬 Pro Workbench',
+		simpleTip: 'Quick goal chips + visual canvas tools with zero jargon',
+		studioTip: 'Clean controls + Visual Canvas Editor + inline param coaches',
+		proTip: '5-tab Pro Encoding Workbench (recipes, live color preview, codec internals & Command X-Ray)',
 	},
 	coach: {
 		quality: 'Quality',
@@ -578,6 +583,11 @@ const enUS: GlossaryLocalePack = {
 		TARGET_SIZE_TOO_TIGHT: 'Lowering audio bitrate frees crucial video bitrate budget for your target MB cap.',
 		TWO_PASS_UNSUPPORTED: '2-Pass applies only to VBR / Target Size; CRF already distributes bits optimally in one pass.',
 		MULTI_AUDIO_CONTAINER_CAP: 'This container supports only one primary audio stream; keeping primary audio prevents mux failure.',
+		BASELINE_NO_BFRAMES: 'H.264 Baseline profile forbids B-frames; B-frames were reset to 0 to prevent encoder failure.',
+		PRO_PIXFMT_CPU_FALLBACK: '4:2:2 / 4:4:4 chroma sampling exceeds consumer GPU encoder capabilities; switched to CPU software encoding.',
+		HDR_TO_SDR_COLOR_TAGS: 'HDR→SDR tone-mapping produces SDR video; color tags synced to BT.709 to prevent double tone-mapping.',
+		CBR_DEFAULT_BITRATE: 'CBR requires a target bitrate; populated safe 4000k default.',
+		VBV_MAXRATE_ALIGNED: 'VBV maxrate cannot be lower than target average bitrate; aligned automatically.',
 	},
 };
 
@@ -585,10 +595,10 @@ const jaJP: GlossaryLocalePack = {
 	modes: {
 		simple: '🌱 かんたん',
 		studio: '🎛️ スタジオ',
-		pro: '🔬 プロ',
-		simpleTip: '目的カードから 1 クリック設定（専門用語なし）',
-		studioTip: '標準設定 + 解説カード + 折りたたみ詳細パネル',
-		proTip: '2-Pass・画質フィルタ・コマンド X 線解析を全展開',
+		pro: '🔬 プロ作業台',
+		simpleTip: '目的チップ＋ビジュアル編集で専門知識不要',
+		studioTip: '分かりやすい標準操作＋ビジュアル編集キャンバス＋解説',
+		proTip: '5タブのプロエンコード作業台（プロレシピ・色調プレビュー・詳細制御）',
 	},
 	coach: {
 		quality: '画質',
@@ -700,6 +710,11 @@ const jaJP: GlossaryLocalePack = {
 		TARGET_SIZE_TOO_TIGHT: '目標 MB に対して映像ビットレートが下限に近いため、音声ビットレートを抑えて映像画質を優先確保しました。',
 		TWO_PASS_UNSUPPORTED: '2-Pass は VBR / 目標サイズ指定専用です。CRF モードは 1 パスで最適な品質配分を行います。',
 		MULTI_AUDIO_CONTAINER_CAP: '選択コンテナは単一音声トラックのみ対応するため、主音声保持へ自動調整しました。',
+		BASELINE_NO_BFRAMES: 'H.264 Baseline プロファイルは B フレーム非対応のため 0 に自動修正しました。',
+		PRO_PIXFMT_CPU_FALLBACK: '4:2:2 / 4:4:4 サンプリングは一般 GPU エンコーダ非対応のため CPU エンコードへ切り替えました。',
+		HDR_TO_SDR_COLOR_TAGS: 'HDR→SDR 変換後の色空間タグを標準 BT.709 へ自動同期しました。',
+		CBR_DEFAULT_BITRATE: 'CBR にはビットレート指定が必須のため 4000k を自動補完しました。',
+		VBV_MAXRATE_ALIGNED: 'VBV 最大レートは平均ビットレート以上が必要なため自動調整しました。',
 	},
 };
 

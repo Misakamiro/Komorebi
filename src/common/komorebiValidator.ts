@@ -95,7 +95,7 @@ const VIDEO_ASPECT_RATIOS: readonly KomorebiVideoAspectRatio[] = ['source', '16:
 const VIDEO_RESOLUTIONS: readonly KomorebiVideoResolution[] = ['source', '72p', '96p', '120p', '240p', '480p', '720p', '1080p', '1440p', '2160p', 'custom'];
 const ENCODE_SPEEDS: readonly KomorebiEncodeSpeed[] = ['fast', 'balanced', 'low'];
 const HARDWARE_ENCODERS: readonly KomorebiHardwareEncoder[] = ['auto', 'nvidia', 'intel', 'amd', 'cpu'];
-const RATE_CONTROL_MODES: readonly KomorebiRateControlMode[] = ['auto', 'crf', 'vbr', 'target-size'];
+const RATE_CONTROL_MODES: readonly KomorebiRateControlMode[] = ['auto', 'crf', 'cqp', 'vbr', 'cbr', 'target-size'];
 const ROTATE_MODES: readonly KomorebiRotateMode[] = ['none', '90', '180', '270'];
 const FLIP_MODES: readonly KomorebiFlipMode[] = ['none', 'hflip', 'vflip'];
 const BURN_SUBTITLE_MODES: readonly KomorebiBurnSubtitleMode[] = ['none', 'embedded', 'external'];
@@ -779,7 +779,7 @@ export function validateAndFixKomorebiVideoPreset(
 	}
 
 	if (out.twoPass) {
-		const supportsTwoPassRate = out.rateControlMode === 'vbr' || out.rateControlMode === 'target-size';
+		const supportsTwoPassRate = out.rateControlMode === 'vbr' || out.rateControlMode === 'cbr' || out.rateControlMode === 'target-size';
 		const supportsTwoPassCodec = !['gif', 'amv', 'mpeg4'].includes(out.codec) && !['gif', 'amv'].includes(out.container);
 		if (!supportsTwoPassRate || !supportsTwoPassCodec) {
 			out.twoPass = false;
@@ -793,6 +793,124 @@ export function validateAndFixKomorebiVideoPreset(
 				params: { value: '2-Pass OFF' },
 			});
 		}
+	}
+
+	// Pro Codec & Color auto-corrections
+	if (out.rateControlMode === 'cbr') {
+		const rawBr = Number(out.targetVideoBitrateKbps);
+		if (!Number.isFinite(rawBr) || rawBr < 100) {
+			out.targetVideoBitrateKbps = 4000;
+			pushCorrection(corrections, {
+				code: 'CBR_DEFAULT_BITRATE',
+				field: 'targetVideoBitrateKbps',
+				severity: 'auto-fixed',
+				from: String(rawBr || ''),
+				to: '4000k',
+				messageKey: 'videoBitrateClamped',
+				params: { value: 4000 },
+			});
+		}
+	}
+
+	if (out.proCodec) {
+		const pc = { ...out.proCodec };
+		if (pc.profile === 'baseline' && typeof pc.bframes === 'number' && pc.bframes > 0) {
+			pc.bframes = 0;
+			pushCorrection(corrections, {
+				code: 'BASELINE_NO_BFRAMES',
+				field: 'bframes',
+				severity: 'auto-fixed',
+				from: String(out.proCodec.bframes),
+				to: '0',
+				messageKey: 'crfClamped',
+				params: { value: 0 },
+			});
+		}
+		if (typeof pc.maxrateKbps === 'number' && Number.isFinite(pc.maxrateKbps) && typeof out.targetVideoBitrateKbps === 'number' && pc.maxrateKbps > 0 && pc.maxrateKbps < out.targetVideoBitrateKbps) {
+			pc.maxrateKbps = out.targetVideoBitrateKbps;
+			pushCorrection(corrections, {
+				code: 'VBV_MAXRATE_ALIGNED',
+				field: 'maxrateKbps',
+				severity: 'auto-fixed',
+				from: String(out.proCodec.maxrateKbps),
+				to: `${out.targetVideoBitrateKbps}k`,
+				messageKey: 'videoBitrateClamped',
+				params: { value: out.targetVideoBitrateKbps },
+			});
+		}
+		if (typeof pc.privateEncoderParams === 'string' && pc.privateEncoderParams.trim()) {
+			const safe = pc.privateEncoderParams.trim().replace(/[^a-zA-Z0-9_.,:=/-]/g, '');
+			if (safe !== pc.privateEncoderParams.trim()) {
+				pc.privateEncoderParams = safe;
+				pushCorrection(corrections, {
+					code: 'PRIVATE_PARAMS_SANITIZED',
+					field: 'privateEncoderParams',
+					severity: 'auto-fixed',
+					from: out.proCodec.privateEncoderParams,
+					to: safe,
+					messageKey: 'extraArgsSanitized',
+					params: { blocked: 'private' },
+				});
+			}
+		}
+		out.proCodec = pc;
+	}
+
+	// Pro pixel format vs HW encoder guard (4:2:2 / 4:4:4 are not supported by standard H.264/HEVC consumer HW encoders)
+	if (out.proPixelFormat && ['yuv422p10le', 'yuv444p', 'yuv444p10le'].includes(out.proPixelFormat) && (isHwEncoder || (out.hardwareEncoder && out.hardwareEncoder !== 'cpu'))) {
+		out.hardwareEncoder = 'cpu';
+		pushCorrection(corrections, {
+			code: 'PRO_PIXFMT_CPU_FALLBACK',
+			field: 'hardwareEncoder',
+			severity: 'auto-fixed',
+			from: preset.hardwareEncoder || 'auto',
+			to: 'cpu',
+			messageKey: 'pixelFormat10BitFallback',
+			params: { encoder: out.proPixelFormat },
+		});
+	}
+
+	// HDR -> SDR color tag consistency guard
+	if (out.hdrToSdr && out.color && (out.color.primaries === 'bt2020' || out.color.transfer === 'smpte2084' || out.color.transfer === 'arib-std-b67' || out.color.matrix === 'bt2020nc')) {
+		out.color = {
+			...out.color,
+			primaries: 'bt709',
+			transfer: 'bt709',
+			matrix: 'bt709',
+			range: 'tv',
+		};
+		pushCorrection(corrections, {
+			code: 'HDR_TO_SDR_COLOR_TAGS',
+			field: 'color',
+			severity: 'auto-fixed',
+			from: 'BT.2020/HDR',
+			to: 'BT.709 SDR',
+			messageKey: 'pixelFormat10BitFallback',
+			params: { encoder: 'BT.709' },
+		});
+	}
+
+	// Privacy boxes clamping (max 8 boxes, even dimensions >= 16, within source bounds)
+	if (Array.isArray(out.privacyBoxes) && out.privacyBoxes.length) {
+		const ctxW = context?.sourceWidth || context?.mediaHints?.videoWidth || 7680;
+		const ctxH = context?.sourceHeight || context?.mediaHints?.videoHeight || 4320;
+		out.privacyBoxes = out.privacyBoxes
+			.slice(0, 8)
+			.map((box) => {
+				const x = Math.max(0, Math.min(ctxW - 16, Math.floor(Number(box.x) || 0)));
+				const y = Math.max(0, Math.min(ctxH - 16, Math.floor(Number(box.y) || 0)));
+				const maxW = Math.max(16, ctxW - x);
+				const maxH = Math.max(16, ctxH - y);
+				return {
+					...box,
+					x,
+					y,
+					width: roundEven(clamp(Number(box.width) || 64, 16, maxW)),
+					height: roundEven(clamp(Number(box.height) || 64, 16, maxH)),
+					style: (['blur', 'mosaic', 'solid'].includes(box.style) ? box.style : 'blur') as 'blur' | 'mosaic' | 'solid',
+					strength: clamp(Math.round(Number(box.strength) || 5), 1, 10),
+				};
+			});
 	}
 
 	if (out.watermark && (out.container === 'amv' || out.container === 'gif')) {

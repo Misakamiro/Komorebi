@@ -23,10 +23,7 @@ const mouseIn = ref(false);
 const delayedVerticalOffset = ref(0);
 const popupAnimateName = ref('popupanimate');	// 用户主动关闭时换一个动画
 
-const newLinedMessage = computed(() => h(
-	Fragment,
-	props.message.split('\n').reduce((prev, curr) => prev.concat(curr, h('br')), [])
-));
+const displayMessage = computed(() => String(props.message || '').trim() || 'OK');
 
 const bgClass = computed(() => {
 	switch (props.level) {
@@ -133,7 +130,7 @@ onBeforeUnmount(() => {
 		class="popup"
 		@mouseenter="mouseIn = true"
 		@mouseleave="mouseIn = false"
-		:style="{ transform: `translateY(${-delayedVerticalOffset}px)` }"
+		:style="{ transform: `translate(-50%, ${-delayedVerticalOffset}px)` }"
 	>
 		<Transition :name="popupAnimateName" @after-leave="props.onClose()">
 			<div v-if="show" :class="bgClass" @mouseup="handleMouseUp">
@@ -150,9 +147,7 @@ onBeforeUnmount(() => {
 					</svg>
 					<IconX class="popup-progress-x" :style="{ color: strokeColor }" @click="() => close(true)" />
 				</div>
-				<div class="popup-message">
-					<component :is="newLinedMessage" />
-				</div>
+				<div class="popup-message">{{ displayMessage }}</div>
 			</div>
 		</Transition>
 	</div>
@@ -162,18 +157,18 @@ onBeforeUnmount(() => {
 <style lang="less" scoped>
 	.popup {
 		display: block;
-		position: absolute;
-		bottom: 10%;
-		left: 0;
-		right: 0;
+		position: fixed;
+		bottom: 52px;
+		left: 50%;
 		width: fit-content;
-		max-width: 60%;
+		max-width: min(640px, 86vw);
 		background: none;
 		border: none;
-		margin: auto;
+		margin: 0;
 		padding: 0;
 		transition: transform var(--motion-panel) var(--ease-elegant);
-		z-index: 10;
+		z-index: 1200;
+		pointer-events: auto;
 		.popupanimate-enter-from {
 			opacity: 0;
 			transform: scale(0.0) translateY(120px);
@@ -203,13 +198,14 @@ onBeforeUnmount(() => {
 		.popup-box {
 			width: fit-content;
 			display: flex;
-			align-items: stretch;
-			padding: 8px;
+			align-items: center;
+			gap: 8px;
+			padding: 8px 14px 8px 10px;
 			background: hwb(var(--bg98));
 			border: hsl(0, 0%, 67%) 1px solid;
 			border-radius: 12px;
 			overflow: hidden;
-			box-shadow: 0px 4px 8px hwb(0 0% 100% / 0.3);
+			box-shadow: 0px 8px 24px hwb(0 0% 100% / 0.24);
 			&:hover {
 				.popup-progress .popup-progress-circle {
 					opacity: 0;
@@ -221,10 +217,11 @@ onBeforeUnmount(() => {
 				}
 			}
 			.popup-message {
-				margin: 4px;
-				font-size: 16px;
-				line-height: 1.3em;
-				text-align: center;
+				margin: 2px 0;
+				font-size: 13.5px;
+				line-height: 1.45;
+				text-align: left;
+				white-space: pre-line;
 				word-break: break-word;
 			}
 			.popup-progress {
