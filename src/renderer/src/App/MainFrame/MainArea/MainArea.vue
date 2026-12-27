@@ -1,17 +1,18 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, defineAsyncComponent, ref } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { ServiceBridgeStatus } from '@renderer/bridges/serviceBridge';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import ListArea from './ListArea/ListArea.vue';
 import ParaBox from './ParaBox/ParaBox.vue';
-import TransferCenter from './TransferCenter/TransferCenter.vue';
-import TaskInfo from './TaskInfo/TaskInfo.vue';
 import DragFilesOverlay from './DragFilesOverlay/DragFilesOverlay.vue';
 import Button, { ButtonType } from '@renderer/components/Button/Button';
 import ImageDisconnected from './disconnect.svg?component';
 import ImageLoading from '@renderer/assets/loading.svg?component';
 import ImageStartupGuide from '@renderer/assets/komorebi-guides/ffmpeg-guide.png';
+
+const TransferCenter = defineAsyncComponent(() => import('./TransferCenter/TransferCenter.vue'));
+const TaskInfo = defineAsyncComponent(() => import('./TaskInfo/TaskInfo.vue'));
 
 const appStore = useAppStore();
 

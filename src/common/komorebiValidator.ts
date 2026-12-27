@@ -2,7 +2,9 @@ import type {
 	KomorebiAudioFormat,
 	KomorebiAudioPreset,
 	KomorebiAudioScene,
+	KomorebiBurnSubtitleMode,
 	KomorebiEncodeSpeed,
+	KomorebiFlipMode,
 	KomorebiFrameRate,
 	KomorebiHardwareEncoder,
 	KomorebiKeyintMode,
@@ -12,6 +14,7 @@ import type {
 	KomorebiRateControlMode,
 	KomorebiRemuxContainer,
 	KomorebiRemuxPreset,
+	KomorebiRotateMode,
 	KomorebiScaleMode,
 	KomorebiSubtitleMode,
 	KomorebiVideoAspectRatio,
@@ -46,6 +49,8 @@ export interface KomorebiValidationContext {
 	availableEncoders?: string[];
 	resolvedEncoder?: string;
 	sourceDurationSec?: number;
+	sourceWidth?: number;
+	sourceHeight?: number;
 }
 
 export interface KomorebiExtraArgsSanitizeResult {
@@ -90,7 +95,11 @@ const VIDEO_ASPECT_RATIOS: readonly KomorebiVideoAspectRatio[] = ['source', '16:
 const VIDEO_RESOLUTIONS: readonly KomorebiVideoResolution[] = ['source', '72p', '96p', '120p', '240p', '480p', '720p', '1080p', '1440p', '2160p', 'custom'];
 const ENCODE_SPEEDS: readonly KomorebiEncodeSpeed[] = ['fast', 'balanced', 'low'];
 const HARDWARE_ENCODERS: readonly KomorebiHardwareEncoder[] = ['auto', 'nvidia', 'intel', 'amd', 'cpu'];
-const RATE_CONTROL_MODES: readonly KomorebiRateControlMode[] = ['auto', 'crf', 'vbr'];
+const RATE_CONTROL_MODES: readonly KomorebiRateControlMode[] = ['auto', 'crf', 'vbr', 'target-size'];
+const ROTATE_MODES: readonly KomorebiRotateMode[] = ['none', '90', '180', '270'];
+const FLIP_MODES: readonly KomorebiFlipMode[] = ['none', 'hflip', 'vflip'];
+const BURN_SUBTITLE_MODES: readonly KomorebiBurnSubtitleMode[] = ['none', 'embedded', 'external'];
+export const SUPPORTED_EXTERNAL_SUBTITLE_EXTS = new Set(['.srt', '.ass', '.ssa', '.vtt', '.sub']);
 const PIXEL_FORMAT_MODES: readonly KomorebiPixelFormatMode[] = ['auto', '8bit', '10bit'];
 const SCALE_MODES: readonly KomorebiScaleMode[] = ['pad', 'crop', 'stretch'];
 const KEYINT_MODES: readonly KomorebiKeyintMode[] = ['auto', 'short', 'standard', 'long'];
@@ -365,6 +374,57 @@ export function getCrfBoundsForCodec(codec: KomorebiVideoCodec, isHardware: bool
 	return { min: 0, max: 51 };
 }
 
+export function escapeFfmpegSubtitlePath(rawPath: string): string {
+	// FFmpeg filtergraph parses options in two unescaping passes:
+	// Pass 1 (graphparser): delimiters [ ] , ; and quote ' / escape \
+	// Pass 2 (av_opt_set_from_string): delimiter : and quote ' / escape \
+	const normalized = String(rawPath || '')
+		.trim()
+		.replace(/^["']|["']$/g, '')
+		.replace(/\\/g, '/');
+	const pass2Escaped = normalized.replace(/([:'])/g, '\\$1');
+	return pass2Escaped.replace(/([\\'[\],;])/g, '\\$1');
+}
+
+export function buildAtempoFilterChain(rawSpeed?: number): string {
+	const speed = Number(rawSpeed);
+	if (!Number.isFinite(speed) || speed <= 0 || Math.abs(speed - 1) < 0.01) {
+		return '';
+	}
+	let remaining = clamp(speed, 0.25, 4);
+	const filters: string[] = [];
+	while (remaining > 2.0) {
+		filters.push('atempo=2.0');
+		remaining /= 2.0;
+	}
+	while (remaining < 0.5) {
+		filters.push('atempo=0.5');
+		remaining /= 0.5;
+	}
+	const rounded = Math.round(remaining * 1000) / 1000;
+	if (Math.abs(rounded - 1) >= 0.001) {
+		filters.push(`atempo=${rounded}`);
+	}
+	return filters.join(',');
+}
+
+export function computeTargetSizeVideoBitrateKbps(
+	targetSizeMB: number,
+	effectiveDurationSec: number,
+	audioKbps: number,
+): { videoKbps: number; clampedToFloor: boolean } {
+	if (!Number.isFinite(targetSizeMB) || targetSizeMB <= 0 || !Number.isFinite(effectiveDurationSec) || effectiveDurationSec <= 0) {
+		return { videoKbps: 2000, clampedToFloor: false };
+	}
+	// Reserve 5% for container overhead & VBR peaks
+	const totalKbps = (targetSizeMB * 8192 * 0.95) / effectiveDurationSec;
+	const rawVideoKbps = Math.floor(totalKbps - Math.max(0, audioKbps));
+	if (rawVideoKbps < 150) {
+		return { videoKbps: 150, clampedToFloor: true };
+	}
+	return { videoKbps: Math.min(150000, rawVideoKbps), clampedToFloor: false };
+}
+
 export function validateAndFixKomorebiVideoPreset(
 	preset: KomorebiVideoPreset,
 	context?: KomorebiValidationContext,
@@ -414,6 +474,43 @@ export function validateAndFixKomorebiVideoPreset(
 	}
 	if (!VIDEO_AUDIO_CODECS.includes(out.audioCodec || 'auto')) {
 		out.audioCodec = 'auto';
+	}
+	if (!ROTATE_MODES.includes(out.rotate || 'none')) {
+		out.rotate = 'none';
+	}
+	if (!FLIP_MODES.includes(out.flip || 'none')) {
+		out.flip = 'none';
+	}
+	if (!BURN_SUBTITLE_MODES.includes(out.burnSubtitleMode || 'none')) {
+		out.burnSubtitleMode = 'none';
+	}
+	if (out.playbackSpeed !== undefined) {
+		const rawSpeed = Number(out.playbackSpeed);
+		if (!Number.isFinite(rawSpeed) || rawSpeed <= 0) {
+			out.playbackSpeed = 1;
+		} else {
+			const clampedSpeed = Math.round(clamp(rawSpeed, 0.25, 4) * 100) / 100;
+			if (Math.abs(clampedSpeed - rawSpeed) >= 0.005) {
+				pushCorrection(corrections, {
+					code: 'PLAYBACK_SPEED_CLAMPED',
+					field: 'playbackSpeed',
+					severity: 'auto-fixed',
+					from: `${rawSpeed}x`,
+					to: `${clampedSpeed}x`,
+					messageKey: 'playbackSpeedClamped',
+					params: { value: clampedSpeed },
+				});
+			}
+			out.playbackSpeed = clampedSpeed;
+		}
+	}
+	if (out.audioStreamIndex !== undefined && out.audioStreamIndex !== 'auto') {
+		const idx = Math.floor(Number(out.audioStreamIndex));
+		out.audioStreamIndex = Number.isFinite(idx) && idx >= 0 ? idx : 'auto';
+	}
+	if (out.embeddedSubtitleIndex !== undefined) {
+		const idx = Math.floor(Number(out.embeddedSubtitleIndex));
+		out.embeddedSubtitleIndex = Number.isFinite(idx) && idx >= 0 ? idx : 0;
 	}
 
 	// 2. Container <-> video codec matrix
@@ -592,9 +689,137 @@ export function validateAndFixKomorebiVideoPreset(
 				out.targetVideoBitrateKbps = clamped;
 			}
 		}
+	} else if (out.rateControlMode === 'target-size' && out.container !== 'gif' && out.container !== 'amv') {
+		const rawMB = Number(out.targetSizeMB);
+		if (!Number.isFinite(rawMB) || rawMB <= 0) {
+			out.targetSizeMB = 25;
+		} else {
+			const clamped = Math.round(clamp(rawMB, 1, 100000) * 10) / 10;
+			if (Math.abs(clamped - rawMB) >= 0.05) {
+				pushCorrection(corrections, {
+					code: 'TARGET_SIZE_CLAMPED',
+					field: 'targetSizeMB',
+					severity: 'auto-fixed',
+					from: `${rawMB} MB`,
+					to: `${clamped} MB`,
+					messageKey: 'targetSizeClamped',
+					params: { value: clamped },
+				});
+				out.targetSizeMB = clamped;
+			}
+		}
+		const sourceDur = context?.sourceDurationSec || context?.mediaHints?.durationSec;
+		if (Number.isFinite(sourceDur) && sourceDur! > 0) {
+			const trim = parseAndValidateTrimRange(out.trimStart, out.trimEnd, sourceDur);
+			const baseDur = trim.durationSec || (trim.startSec ? Math.max(0.5, sourceDur! - trim.startSec) : sourceDur!);
+			const speed = out.playbackSpeed && out.playbackSpeed > 0 ? out.playbackSpeed : 1;
+			const effDur = Math.max(0.5, baseDur / speed);
+			const estAudio = out.audioSource === 'none' ? 0 : (out.audioBitrateKbps || 128);
+			const calc = computeTargetSizeVideoBitrateKbps(out.targetSizeMB!, effDur, estAudio);
+			if (calc.clampedToFloor) {
+				if (out.audioSource !== 'none' && (!out.audioBitrateKbps || out.audioBitrateKbps > 64)) {
+					out.audioBitrateKbps = 64;
+				}
+				pushCorrection(corrections, {
+					code: 'TARGET_SIZE_TOO_TIGHT',
+					field: 'targetSizeMB',
+					severity: 'warning',
+					from: `${out.targetSizeMB} MB`,
+					to: `${calc.videoKbps}k`,
+					messageKey: 'targetSizeLowBitrate',
+					params: { sizeMB: out.targetSizeMB!, videoKbps: calc.videoKbps },
+				});
+			}
+		}
 	}
 
-	// 5. Custom width/height validation (must be even & within safe bounds)
+	// 4b. Burn-in subtitle validation
+	if (out.burnSubtitleMode && out.burnSubtitleMode !== 'none') {
+		if (out.container === 'amv') {
+			out.burnSubtitleMode = 'none';
+			pushCorrection(corrections, {
+				code: 'HARDSUB_UNSUPPORTED_CONTAINER',
+				field: 'burnSubtitleMode',
+				severity: 'auto-fixed',
+				from: preset.burnSubtitleMode,
+				to: 'none',
+				messageKey: 'hardsubUnsupported',
+				params: { container: 'AMV' },
+			});
+		} else if (out.burnSubtitleMode === 'external' && out.externalSubtitlePath?.trim()) {
+			const cleanedSub = out.externalSubtitlePath.trim().replace(/^["']|["']$/g, '');
+			const dotIdx = cleanedSub.lastIndexOf('.');
+			const ext = dotIdx >= 0 ? cleanedSub.slice(dotIdx).toLowerCase() : '';
+			if (!SUPPORTED_EXTERNAL_SUBTITLE_EXTS.has(ext)) {
+				out.externalSubtitlePath = '';
+				pushCorrection(corrections, {
+					code: 'EXTERNAL_SUBTITLE_INVALID_EXT',
+					field: 'externalSubtitlePath',
+					severity: 'auto-fixed',
+					from: ext || cleanedSub,
+					to: '',
+					messageKey: 'externalSubtitleInvalidExt',
+					params: { ext: ext || '?' },
+				});
+			}
+		}
+		if (out.burnSubtitleMode === 'embedded' || (out.burnSubtitleMode === 'external' && out.externalSubtitlePath?.trim())) {
+			if (out.subtitleMode !== 'none') {
+				out.subtitleMode = 'none';
+				pushCorrection(corrections, {
+					code: 'HARDSUB_DISABLES_SOFTSUB',
+					field: 'subtitleMode',
+					severity: 'auto-fixed',
+					from: preset.subtitleMode || 'auto',
+					to: 'none',
+					messageKey: 'hardsubDisablesSoftsub',
+				});
+			}
+		}
+	}
+
+	if (out.twoPass) {
+		const supportsTwoPassRate = out.rateControlMode === 'vbr' || out.rateControlMode === 'target-size';
+		const supportsTwoPassCodec = !['gif', 'amv', 'mpeg4'].includes(out.codec) && !['gif', 'amv'].includes(out.container);
+		if (!supportsTwoPassRate || !supportsTwoPassCodec) {
+			out.twoPass = false;
+			pushCorrection(corrections, {
+				code: 'TWO_PASS_UNSUPPORTED',
+				field: 'twoPass',
+				severity: 'auto-fixed',
+				from: 'on',
+				to: 'off',
+				messageKey: 'targetSizeClamped',
+				params: { value: '2-Pass OFF' },
+			});
+		}
+	}
+
+	if (out.watermark && (out.container === 'amv' || out.container === 'gif')) {
+		if (out.watermark.mode !== 'none') {
+			out.watermark = { mode: 'none' };
+		}
+	}
+
+	// 5. Custom width/height & cropRect validation (must be even & within safe bounds)
+	if (out.cropRect) {
+		const rawW = Number(out.cropRect.width);
+		const rawH = Number(out.cropRect.height);
+		const rawX = Math.max(0, Math.floor(Number(out.cropRect.x) || 0));
+		const rawY = Math.max(0, Math.floor(Number(out.cropRect.y) || 0));
+		if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW < 16 || rawH < 16) {
+			out.cropRect = undefined;
+		} else {
+			const ctxW = context?.sourceWidth || context?.mediaHints?.videoWidth;
+			const ctxH = context?.sourceHeight || context?.mediaHints?.videoHeight;
+			const maxW = ctxW && ctxW >= 16 ? Math.max(16, ctxW - rawX) : 7680;
+			const maxH = ctxH && ctxH >= 16 ? Math.max(16, ctxH - rawY) : 4320;
+			const safeW = roundEven(clamp(rawW, 16, maxW));
+			const safeH = roundEven(clamp(rawH, 16, maxH));
+			out.cropRect = { width: safeW, height: safeH, x: rawX, y: rawY };
+		}
+	}
+
 	if (out.resolution === 'custom') {
 		const rawW = Number(out.customWidth);
 		const rawH = Number(out.customHeight);
@@ -646,8 +871,16 @@ export function validateAndFixKomorebiVideoPreset(
 			});
 		}
 
-		// Audio copy cannot be combined with loudnorm / custom channels / custom sample rate
+		// Audio copy cannot be combined with loudnorm / playback speed / sync offset / audio denoise / silence trim / fade / custom channels / custom sample rate
+		const hasSpeedChange = typeof out.playbackSpeed === 'number' && Math.abs(out.playbackSpeed - 1) >= 0.01;
+		const hasAudioOffset = typeof out.audioOffsetMs === 'number' && Number.isFinite(out.audioOffsetMs) && Math.abs(out.audioOffsetMs) >= 1;
+		const hasAudioFade = typeof out.audioFadeSec === 'number' && Number.isFinite(out.audioFadeSec) && out.audioFadeSec > 0;
 		const hasAudioFiltersOrParams = !!out.audioLoudnorm
+			|| !!out.audioDenoise
+			|| !!out.audioTrimSilence
+			|| hasAudioOffset
+			|| hasAudioFade
+			|| hasSpeedChange
 			|| (out.audioChannels && out.audioChannels !== 'source')
 			|| (out.audioSampleRate && out.audioSampleRate !== 'source');
 		if (out.audioCodec === 'copy' && hasAudioFiltersOrParams) {
@@ -662,6 +895,26 @@ export function validateAndFixKomorebiVideoPreset(
 				messageKey: 'audioCopyWithFilters',
 				params: { to: fallbackAudio.toUpperCase() },
 			});
+		}
+
+		if (out.audioStreamIndex === 'all' && ['flv', 'amv', '3gp'].includes(out.container)) {
+			out.audioStreamIndex = 'auto';
+			pushCorrection(corrections, {
+				code: 'MULTI_AUDIO_CONTAINER_CAP',
+				field: 'audioStreamIndex',
+				severity: 'auto-fixed',
+				from: 'all',
+				to: 'auto',
+				messageKey: 'audioChannelsClamped',
+				params: { codec: out.container.toUpperCase(), channels: 1 },
+			});
+		}
+
+		if (typeof out.audioOffsetMs === 'number' && Number.isFinite(out.audioOffsetMs)) {
+			out.audioOffsetMs = clamp(Math.round(out.audioOffsetMs), -5000, 5000);
+		}
+		if (typeof out.audioFadeSec === 'number' && Number.isFinite(out.audioFadeSec)) {
+			out.audioFadeSec = clamp(Math.round(out.audioFadeSec * 10) / 10, 0, 15);
 		}
 
 		const effectiveAudioCodec: string = out.audioCodec && out.audioCodec !== 'auto'

@@ -3,6 +3,7 @@ import { computed } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import KomorebiNormalView from './KomorebiNormalView.vue';
 import { KomorebiWorkflow } from '@common/komorebiPresets';
+import { getKomorebiGlossaryPack, type KomorebiExperienceMode } from '@common/komorebiGlossary';
 import { getFileExtension, getKomorebiInputKind, isKomorebiDroppablePath } from '@common/mediaExtensions';
 import i11n from '@common/i11n/i11n';
 import Popup from '@renderer/components/Popup/Popup';
@@ -66,6 +67,13 @@ const handleWorkflowClick = (workflow: KomorebiWorkflow) => {
 	}
 	appStore.komorebi.workflow = workflow;
 };
+
+const glossaryPack = computed(() => getKomorebiGlossaryPack(appStore.frontendSettings.language));
+const experienceModes = computed<{ value: KomorebiExperienceMode; label: string; tip: string }[]>(() => [
+	{ value: 'simple', label: glossaryPack.value.modes.simple, tip: glossaryPack.value.modes.simpleTip },
+	{ value: 'studio', label: glossaryPack.value.modes.studio, tip: glossaryPack.value.modes.studioTip },
+	{ value: 'pro', label: glossaryPack.value.modes.pro, tip: glossaryPack.value.modes.proTip },
+]);
 </script>
 
 <template>
@@ -78,6 +86,16 @@ const handleWorkflowClick = (workflow: KomorebiWorkflow) => {
 					:class="{ active: appStore.komorebi.workflow === item.value }"
 					@click="handleWorkflowClick(item.value)"
 				>{{ item.label }}</button>
+			</div>
+			<div class="experienceSwitch">
+				<button
+					v-for="m in experienceModes"
+					:key="m.value"
+					type="button"
+					:title="m.tip"
+					:class="{ active: appStore.frontendSettings.experienceMode === m.value }"
+					@click="appStore.frontendSettings.experienceMode = m.value"
+				>{{ m.label }}</button>
 			</div>
 		</div>
 		<KomorebiNormalView />
@@ -94,14 +112,45 @@ const handleWorkflowClick = (workflow: KomorebiWorkflow) => {
 		overflow: hidden;
 		position: relative;
 		.komorebiTopbar {
-			height: 36px;
+			min-height: 36px;
 			flex: 0 0 auto;
 			display: flex;
 			align-items: center;
-			justify-content: center;
-			padding: 0 12px;
+			justify-content: space-between;
+			gap: 10px;
+			flex-wrap: wrap;
+			padding: 4px 12px;
 			background: hwb(var(--bg97) / 0.92);
 			border-bottom: 1px solid hwb(var(--bg90) / 0.42);
+			.experienceSwitch {
+				display: flex;
+				align-items: center;
+				border: 1px solid hwb(var(--bg90) / 0.5);
+				border-radius: 999px;
+				padding: 2px;
+				background: hwb(var(--bg100) / 0.55);
+				gap: 2px;
+				button {
+					height: 24px;
+					padding: 0 9px;
+					border: none;
+					border-radius: 999px;
+					background: transparent;
+					color: var(--55);
+					font-size: 11.5px;
+					cursor: pointer;
+					transition: background 0.16s ease, color 0.16s ease;
+					&.active {
+						background: hwb(var(--primaryColor));
+						color: #fff;
+						font-weight: 600;
+					}
+					&:hover:not(.active) {
+						background: hwb(var(--primaryColor) / 0.1);
+						color: hwb(var(--primaryColor));
+					}
+				}
+			}
 			.workflowSwitch {
 				display: flex;
 				align-items: center;

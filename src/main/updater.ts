@@ -60,7 +60,29 @@ export function compareSemver(left: string, right: string): number {
 	return a.prerelease > b.prerelease ? 1 : -1;
 }
 
-export function isAllowedUpdateUrl(rawUrl: string, allowLoopbackForTest = false): boolean {
+export function normalizeMirrorPrefix(rawPrefix?: string, allowLoopbackForTest = false): string {
+	const cleaned = String(rawPrefix || '').trim();
+	if (!cleaned) {
+		return '';
+	}
+	try {
+		const parsed = new URL(cleaned);
+		const host = parsed.hostname.toLowerCase();
+		const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+		if (isLoopback) {
+			if (!allowLoopbackForTest || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+				return '';
+			}
+		} else if (parsed.protocol !== 'https:') {
+			return '';
+		}
+		return cleaned.endsWith('/') ? cleaned : `${cleaned}/`;
+	} catch {
+		return '';
+	}
+}
+
+export function isAllowedUpdateUrl(rawUrl: string, allowLoopbackForTest = false, extraAllowedHosts?: Set<string>): boolean {
 	try {
 		const parsed = new URL(rawUrl);
 		const host = parsed.hostname.toLowerCase();
@@ -70,7 +92,10 @@ export function isAllowedUpdateUrl(rawUrl: string, allowLoopbackForTest = false)
 		if (parsed.protocol !== 'https:') {
 			return false;
 		}
-		return ALLOWED_UPDATE_HOSTS.has(host);
+		if (ALLOWED_UPDATE_HOSTS.has(host)) {
+			return true;
+		}
+		return !!extraAllowedHosts?.has(host);
 	} catch {
 		return false;
 	}
@@ -149,11 +174,11 @@ function sanitizeUpdateFileName(name: string): string {
 
 function requestWithSafeRedirects(
 	rawUrl: string,
-	options: { headers?: Record<string, string>; timeoutMs?: number; allowLoopbackForTest?: boolean; signal?: AbortSignal },
+	options: { headers?: Record<string, string>; timeoutMs?: number; allowLoopbackForTest?: boolean; extraAllowedHosts?: Set<string>; signal?: AbortSignal },
 	redirectsLeft = MAX_REDIRECTS,
 ): Promise<http.IncomingMessage> {
 	return new Promise((resolve, reject) => {
-		if (!isAllowedUpdateUrl(rawUrl, options.allowLoopbackForTest)) {
+		if (!isAllowedUpdateUrl(rawUrl, options.allowLoopbackForTest, options.extraAllowedHosts)) {
 			reject(new Error(`Blocked untrusted update URL: ${rawUrl}`));
 			return;
 		}
@@ -367,7 +392,7 @@ export class KomorebiUpdater {
 		}
 	}
 
-	async downloadUpdate(): Promise<UpdaterState> {
+	async downloadUpdate(rawMirrorPrefix?: string): Promise<UpdaterState> {
 		if (this.state.status === 'downloading') {
 			return this.getState();
 		}
@@ -408,9 +433,22 @@ export class KomorebiUpdater {
 				}
 			}
 
-			const res = await requestWithSafeRedirects(this.selectedAssetUrl, {
+			const mirrorPrefix = normalizeMirrorPrefix(rawMirrorPrefix, this.allowLoopbackForTest);
+			let targetDownloadUrl = this.selectedAssetUrl;
+			let extraAllowedHosts: Set<string> | undefined;
+			if (mirrorPrefix) {
+				if (!expectedCheck) {
+					throw new Error('Mirror download requires a verified official SHA-256/SHA-512 checksum');
+				}
+				const mirrorHost = new URL(mirrorPrefix).hostname.toLowerCase();
+				extraAllowedHosts = new Set([mirrorHost]);
+				targetDownloadUrl = `${mirrorPrefix}${this.selectedAssetUrl}`;
+			}
+
+			const res = await requestWithSafeRedirects(targetDownloadUrl, {
 				timeoutMs: DOWNLOAD_TIMEOUT_MS,
 				allowLoopbackForTest: this.allowLoopbackForTest,
+				extraAllowedHosts,
 				signal,
 			});
 			const headerTotal = Number(res.headers['content-length'] || 0);

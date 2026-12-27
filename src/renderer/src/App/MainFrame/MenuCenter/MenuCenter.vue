@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { TaskStatus, WorkingStatus } from '@common/types';
 import { version } from '@common/constants';
 import { useAppStore } from '@renderer/stores/appStore';
@@ -8,12 +8,13 @@ import nodeBridge from '@renderer/bridges/nodeBridge';
 import { handleCloseConfirm } from '@renderer/logic/eventsHandler';
 import { showEnvironmentInfo } from '@renderer/components/misc/EnvironmentInfo';
 import { showAddTaskPrompt, showOpenFilePrompt } from '@renderer/components/misc/AddTasks';
-import LocalSettings from './LocalSettings/LocalSettings.vue';
-import AboutPanel from './AboutPanel.vue';
 import Popup from '@renderer/components/Popup/Popup';
 import IconSidebarSettings from './settings.svg?component';
 import IconSidebarTerm from './term.svg?component';
 import i11n from '@common/i11n/i11n';
+
+const LocalSettings = defineAsyncComponent(() => import('./LocalSettings/LocalSettings.vue'));
+const AboutPanel = defineAsyncComponent(() => import('./AboutPanel.vue'));
 
 const appStore = useAppStore();
 

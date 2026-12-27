@@ -7,6 +7,8 @@ const SEND_CHANNELS = new Set([
     'close',
     'jumpToUrl',
     'openFile',
+    'revealInFolder',
+    'showSystemNotification',
     'flashFrame',
     'setProgressBar',
     'openDevTools',
@@ -36,6 +38,7 @@ const INVOKE_CHANNELS = new Set([
     'updaterDownload',
     'updaterCancel',
     'updaterInstall',
+    'performPowerAction',
 ]);
 
 const RECEIVE_CHANNELS = new Set([

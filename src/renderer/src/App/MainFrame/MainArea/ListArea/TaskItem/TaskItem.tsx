@@ -10,6 +10,7 @@ import showMenu from '@renderer/components/Menu/Menu';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import { getOutputDuration, formatTimeToFFmpegStyle, formatSize, parseTimeString, getOutputFileTime, getDefaultInputVideo, getDefaultInputAudio } from '@common/utils';
 import { ServiceBridgeStatus } from '@renderer/bridges/serviceBridge';
+import i11n from '@common/i11n/i11n';
 import IconInitializing from './initializing.svg';
 import IconIdle from './idle.svg';
 import IconIdleQueued from './idle_queued.svg';
@@ -362,6 +363,54 @@ export const TaskItem = defineComponent((props: Props) => {
 	const paramAreaRef = ref<HTMLDivElement>(null);
 	const isFirstRender = ref(true);
 	const windowWidth = ref(window.innerWidth);
+	const actualOutputBytes = ref<number>(0);
+	const actualInputBytes = ref<number>(0);
+
+	watch(
+		() => [props.task.status, props.task.outputFiles?.[0], props.task.before?.[0]?.size] as const,
+		async ([status, outFile, beforeSize]) => {
+			if (status !== TaskStatus.finished || appStore.currentServer?.entity.ip !== 'localhost' || !outFile) {
+				actualOutputBytes.value = 0;
+				return;
+			}
+			const outStat = await nodeBridge.getLocalFileStats(outFile).catch(() => undefined);
+			if (outStat?.size && outStat.size > 0) {
+				actualOutputBytes.value = outStat.size;
+			}
+			if (Number.isFinite(beforeSize) && beforeSize! > 0) {
+				actualInputBytes.value = beforeSize!;
+			} else {
+				const inPath = props.task.after?.input?.files?.[0]?.filePath;
+				if (inPath && !inPath.startsWith('[')) {
+					const inStat = await nodeBridge.getLocalFileStats(inPath).catch(() => undefined);
+					if (inStat?.size && inStat.size > 0) {
+						actualInputBytes.value = inStat.size;
+					}
+				}
+			}
+		},
+		{ immediate: true },
+	);
+
+	const finishedSavingsBadge = computed(() => {
+		appStore.frontendSettings.language;
+		if (props.task.status !== TaskStatus.finished || actualOutputBytes.value <= 0) {
+			return null;
+		}
+		const outText = formatSize(actualOutputBytes.value, appStore.frontendSettings.useIEC);
+		if (actualInputBytes.value <= 0) {
+			return { text: outText, grew: false };
+		}
+		const deltaPct = (1 - actualOutputBytes.value / actualInputBytes.value) * 100;
+		const qt = i11n.frontend.queueToolbar;
+		if (deltaPct >= 1) {
+			return { text: `${outText} · ${qt.savedPct(deltaPct.toFixed(0))}`, grew: false };
+		}
+		if (deltaPct <= -1) {
+			return { text: `${outText} · ${qt.grownPct(Math.abs(deltaPct).toFixed(0))}`, grew: true };
+		}
+		return { text: outText, grew: false };
+	});
 	let firstRenderTimer: ReturnType<typeof setTimeout> | null = null;
 	const windowWidthListener = () => {
 		windowWidth.value = window.innerWidth;
@@ -481,6 +530,9 @@ export const TaskItem = defineComponent((props: Props) => {
 				{ type: 'normal' as const, icon: <span>📈</span>, label: '查看任务信息', value: '查看任务信息', onClick: () => appStore.showTaskInfo = [props.id, 0] },
 				...(props.task.outputFiles?.length && [TaskStatus.finished, TaskStatus.error].includes(props.task.status) ? [
 					{ type: 'separator' as const },
+					...(appStore.currentServer.entity.ip === 'localhost' ? [
+						{ type: 'normal' as const, icon: <span>📂</span>, label: i11n.frontend.queueToolbar.revealInFolder, value: 'revealInFolder', onClick: () => nodeBridge.revealInFolder(props.task.outputFiles[0]) },
+					] : []),
 					{ type: 'submenu' as const, label: appStore.currentServer.entity.ip === 'localhost' ? '打开输出文件' : '下载输出文件', subMenu: props.task.outputFiles.map((file, index) => ({
 						type: 'normal' as const, label: file, value: file, onClick: () => openFile(file, index)
 					})) },
@@ -571,6 +623,22 @@ export const TaskItem = defineComponent((props: Props) => {
 					onMouseleave={() => Tooltip.hide()}
 				>
 					{props.task.taskName ?? '读取中'}
+					{finishedSavingsBadge.value && (
+						<span
+							style={{
+								marginLeft: '8px',
+								padding: '1px 6px',
+								borderRadius: '999px',
+								fontSize: '11px',
+								fontWeight: 600,
+								verticalAlign: 'middle',
+								background: finishedSavingsBadge.value.grew ? 'rgba(217, 119, 6, 0.14)' : 'rgba(16, 185, 129, 0.14)',
+								color: finishedSavingsBadge.value.grew ? '#b45309' : '#047857',
+							}}
+						>
+							{finishedSavingsBadge.value.text}
+						</span>
+					)}
 				</div>
 				{settings.showParams && (
 					<div

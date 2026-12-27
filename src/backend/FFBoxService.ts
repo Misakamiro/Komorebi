@@ -13,22 +13,28 @@ import { genTaskOutputFiles, getFFmpegParaArray } from '@common/getFFmpegParaArr
 import {
 	buildKomorebiFFmpegArgs,
 	buildKomorebiRemuxFallbackParams,
+	buildKomorebiVideoParams,
 	buildNcmDumpArgs,
 	clearKomorebiCpuFallbackState,
 	clearKomorebiRemuxFallbackState,
+	defaultKomorebiVideoPreset,
 	getKomorebiMediaHints,
 	isKomorebiHardwareEncoderName,
 	komorebiHardwareEncoderCandidates,
 	KomorebiEncodeSpeed,
 	KomorebiVideoCodec,
+	type KomorebiVideoPreset,
 	resolveKomorebiVideoEncoder,
 	shouldKomorebiRemuxTranscode,
 } from '@common/komorebiPresets';
 import {
+	formatTrimSeconds,
 	validateAndFixKomorebiAudioPreset,
 	validateAndFixKomorebiRemuxPreset,
 	validateAndFixKomorebiVideoPreset,
+	SUPPORTED_EXTERNAL_SUBTITLE_EXTS,
 } from '@common/komorebiValidator';
+import { parseCropDetectOutput, type KomorebiCropDetectResult } from '@common/komorebiDoctor';
 import localConfig from '@common/localConfig';
 import { parseFFmpegCodecsToCodecsList, parseFFmpegMuDeMuxersToList } from '@common/params/parser';
 import { getInitialServiceTask, TypedEventEmitter, replaceOutputParams, randomString, getOutputDuration, parseTimeString, getOutputFileTime } from '@common/utils';
@@ -37,6 +43,7 @@ import { FFmpeg, isKomorebiHwDecodeFailureMessage, isKomorebiNvencBFrameFailureM
 import { NcmDump } from './NcmDumpInvoke';
 import { webhookManager } from './utils/webhookManager';
 import { resolveSafeUploadPath } from './uiBridge';
+import { WatchFolderManager, type WatchFolderRule } from './watchFolderManager';
 
 const MAX_CMD_DATA_CHARS = 512 * 1024;
 const REMUX_NON_MUX_BLOCKERS = [
@@ -95,6 +102,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 	private fallbackRetryTimers: Map<number, ReturnType<typeof setTimeout>> = new Map();
 	private mergeUploadInFlight: Map<string, Promise<void>> = new Map();
 	private progressOutputSizeProbe: Map<number, { checkedAt: number; sizeKb: number }> = new Map();
+	private watchFolderManager: WatchFolderManager;
 	// 设置部分
 	private maxThreads = 2;
 	private customFFmpegPath: string;
@@ -239,6 +247,602 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		return task.before?.[0];
 	}
 
+	public getMaxThreads(): number {
+		return this.maxThreads;
+	}
+
+	public async reprobeHardwareEncoders(): Promise<string[]> {
+		await this.readyPromise;
+		if (!this.ffmpegPath) {
+			return [];
+		}
+		this.ffmpegInfo.scanning = true;
+		this.emitFFmpegInfo();
+		await this.probeHardwareEncoders(this.ffmpegScanToken);
+		this.ffmpegInfo.scanning = false;
+		this.emitFFmpegInfo();
+		return [...(this.ffmpegInfo.availableHardwareEncoders || [])];
+	}
+
+	private runFfmpegCapture(args: string[], timeoutMs = 12000): Promise<{ code: number; stdout: string; stderr: string }> {
+		return new Promise((resolve) => {
+			if (!this.ffmpegPath) {
+				resolve({ code: -1, stdout: '', stderr: 'FFmpeg path not ready' });
+				return;
+			}
+			let stdout = '';
+			let stderr = '';
+			let settled = false;
+			let child: ReturnType<typeof spawn> | null = null;
+			const finish = (code: number) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				resolve({ code, stdout, stderr });
+			};
+			const timer = setTimeout(() => {
+				try {
+					child?.kill('SIGKILL');
+				} catch {}
+				finish(-1);
+			}, timeoutMs);
+			try {
+				child = spawn(this.ffmpegPath, args, {
+					detached: false,
+					shell: false,
+					windowsHide: true,
+				});
+				child.stdout?.on('data', (chunk) => {
+					if (stdout.length < 256 * 1024) stdout += chunk.toString('utf8');
+				});
+				child.stderr?.on('data', (chunk) => {
+					if (stderr.length < 512 * 1024) stderr += chunk.toString('utf8');
+				});
+				child.on('error', (err) => {
+					stderr += `\n${err.message}`;
+					finish(-1);
+				});
+				child.on('close', (code) => finish(code ?? -1));
+			} catch (err: any) {
+				stderr += `\n${err?.message || err}`;
+				finish(-1);
+			}
+		});
+	}
+
+	public async detectCropBars(options: {
+		taskId?: number;
+		filePath?: string;
+		durationSec?: number;
+		sourceWidth?: number;
+		sourceHeight?: number;
+	}): Promise<KomorebiCropDetectResult> {
+		await this.readyPromise;
+		let targetPath = options.filePath?.trim() || '';
+		let dur = options.durationSec;
+		let srcW = options.sourceWidth;
+		let srcH = options.sourceHeight;
+
+		if (options.taskId !== undefined) {
+			const task = this.tasklist[options.taskId];
+			if (task) {
+				if (!targetPath) {
+					targetPath = task.after?.input?.files?.[0]?.filePath || '';
+				}
+				const hints = getKomorebiMediaHints(this.getPrimaryInputInfo(task));
+				dur = dur || hints.durationSec;
+				srcW = srcW || hints.videoWidth;
+				srcH = srcH || hints.videoHeight;
+			}
+		}
+
+		if (!targetPath) {
+			throw new Error('Missing input file path for crop detection');
+		}
+		const resolvedPath = path.resolve(targetPath);
+		const stat = await fsPromise.stat(resolvedPath);
+		if (!stat.isFile()) {
+			throw new Error('Input path is not a file');
+		}
+
+		const safeDur = Number.isFinite(dur) && dur! > 0 ? dur! : 10;
+		const samplePoints = safeDur >= 6
+			? [0.15, 0.35, 0.55, 0.75, 0.85].map((ratio) => Math.max(0, Math.round(safeDur * ratio * 10) / 10))
+			: [0];
+
+		const runs = await Promise.all(samplePoints.map((startSec) => this.runFfmpegCapture([
+			'-hide_banner',
+			'-loglevel', 'info',
+			...(startSec > 0 ? ['-ss', String(startSec)] : []),
+			'-i', resolvedPath,
+			'-frames:v', '12',
+			'-vf', 'cropdetect=24:16:0',
+			'-an', '-sn', '-dn',
+			'-f', 'null',
+			'-',
+		], 10000)));
+
+		const combinedStderr = runs.map((r) => r.stderr).join('\n');
+		return parseCropDetectOutput(combinedStderr, srcW, srcH);
+	}
+
+	public async convertSubtitleToUtf8(subtitlePath: string): Promise<{ utf8Path: string; detectedEncoding: string }> {
+		const cleaned = String(subtitlePath || '').trim().replace(/^["']|["']$/g, '');
+		if (!cleaned) {
+			throw new Error('Missing subtitle path');
+		}
+		const resolved = path.resolve(cleaned);
+		const ext = path.extname(resolved).toLowerCase();
+		if (!SUPPORTED_EXTERNAL_SUBTITLE_EXTS.has(ext)) {
+			throw new Error(`Unsupported subtitle extension: ${ext}`);
+		}
+		const stat = await fsPromise.stat(resolved);
+		if (!stat.isFile() || stat.size > 20 * 1024 * 1024) {
+			throw new Error('Subtitle file invalid or exceeds 20 MiB limit');
+		}
+		const rawBuf = await fsPromise.readFile(resolved);
+		let decoded = '';
+		let detectedEncoding = 'utf-8';
+
+		if (rawBuf.length >= 2 && rawBuf[0] === 0xFF && rawBuf[1] === 0xFE) {
+			decoded = new TextDecoder('utf-16le').decode(rawBuf.subarray(2));
+			detectedEncoding = 'utf-16le';
+		} else if (rawBuf.length >= 2 && rawBuf[0] === 0xFE && rawBuf[1] === 0xFF) {
+			decoded = new TextDecoder('utf-16be').decode(rawBuf.subarray(2));
+			detectedEncoding = 'utf-16be';
+		} else if (rawBuf.length >= 3 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF) {
+			decoded = new TextDecoder('utf-8').decode(rawBuf.subarray(3));
+			detectedEncoding = 'utf-8-bom';
+		} else {
+			let ok = false;
+			try {
+				decoded = new TextDecoder('utf-8', { fatal: true }).decode(rawBuf);
+				detectedEncoding = 'utf-8';
+				ok = true;
+			} catch {}
+			if (!ok) {
+				for (const enc of ['gb18030', 'gbk', 'big5', 'shift_jis', 'windows-1252']) {
+					try {
+						decoded = new TextDecoder(enc, { fatal: true }).decode(rawBuf);
+						detectedEncoding = enc;
+						ok = true;
+						break;
+					} catch {}
+				}
+			}
+			if (!ok) {
+				decoded = rawBuf.toString('latin1');
+				detectedEncoding = 'latin1';
+			}
+		}
+
+		const outDir = path.join(os.tmpdir(), 'komorebi-utf8-subs');
+		await fsPromise.mkdir(outDir, { recursive: true });
+		const hash = crypto.createHash('sha1').update(resolved).digest('hex').slice(0, 12);
+		const safeBase = path.basename(resolved, ext).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_').slice(0, 48) || 'subtitle';
+		const utf8Path = path.join(outDir, `${safeBase}_${hash}_utf8${ext}`);
+		await fsPromise.writeFile(utf8Path, decoded, 'utf8');
+		return { utf8Path, detectedEncoding };
+	}
+
+	public async extractPreviewFrame(options: {
+		taskId?: number;
+		filePath?: string;
+		timestampSec?: number;
+	}): Promise<{ dataUrl: string; timestampSec: number }> {
+		await this.readyPromise;
+		let targetPath = options.filePath?.trim() || '';
+		let dur = 0;
+		if (options.taskId !== undefined) {
+			const task = this.tasklist[options.taskId];
+			if (task) {
+				if (!targetPath) targetPath = task.after?.input?.files?.[0]?.filePath || '';
+				dur = this.getPrimaryInputInfo(task)?.duration || 0;
+			}
+		}
+		if (!targetPath) throw new Error('Missing input file path for frame extraction');
+		const resolved = path.resolve(targetPath);
+		const stat = await fsPromise.stat(resolved);
+		if (!stat.isFile()) throw new Error('Input path is not a file');
+
+		const safeTs = Number.isFinite(options.timestampSec) && options.timestampSec! >= 0
+			? (dur > 0 ? Math.min(Math.max(0, dur - 0.1), options.timestampSec!) : options.timestampSec!)
+			: (dur > 2 ? Math.round(dur * 0.35 * 10) / 10 : 0);
+
+		const tmpDir = await fsPromise.mkdtemp(path.join(os.tmpdir(), 'komorebi-frame-'));
+		try {
+			const outJpg = path.join(tmpDir, 'frame.jpg');
+			const run = await this.runFfmpegCapture([
+				'-y', '-hide_banner', '-loglevel', 'error',
+				...(safeTs > 0 ? ['-ss', String(safeTs)] : []),
+				'-i', resolved,
+				'-frames:v', '1',
+				'-vf', 'scale=min(1280\\,iw):-2',
+				'-q:v', '3',
+				outJpg,
+			], 15000);
+			if (run.code !== 0 || !fs.existsSync(outJpg)) {
+				throw new Error(run.stderr.trim() || 'Frame extraction failed');
+			}
+			const buf = await fsPromise.readFile(outJpg);
+			return {
+				dataUrl: `data:image/jpeg;base64,${buf.toString('base64')}`,
+				timestampSec: safeTs,
+			};
+		} finally {
+			await fsPromise.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+		}
+	}
+
+	public async runPreviewEncode(options: {
+		taskId?: number;
+		filePath?: string;
+		preset: KomorebiVideoPreset;
+		startSec?: number;
+		durationSec?: number;
+		computeVmaf?: boolean;
+	}): Promise<{
+		beforeDataUrl: string;
+		afterDataUrl: string;
+		startSec: number;
+		durationSec: number;
+		clipBytes: number;
+		sourceBytes: number;
+		projectedFullBytes: number;
+		projectedRatio: number;
+		ssim?: number;
+		psnr?: number;
+		vmaf?: number;
+		encodeMs: number;
+	}> {
+		await this.readyPromise;
+		let targetPath = options.filePath?.trim() || '';
+		let inputInfo: InputInfo | undefined;
+		if (options.taskId !== undefined) {
+			const task = this.tasklist[options.taskId];
+			if (task) {
+				if (!targetPath) targetPath = task.after?.input?.files?.[0]?.filePath || '';
+				inputInfo = this.getPrimaryInputInfo(task);
+			}
+		}
+		if (!targetPath) throw new Error('Missing input file path for preview encode');
+		const resolved = path.resolve(targetPath);
+		const stat = await fsPromise.stat(resolved);
+		if (!stat.isFile()) throw new Error('Input path is not a file');
+
+		const hints = getKomorebiMediaHints(inputInfo);
+		const fullDuration = hints.durationSec || inputInfo?.duration || 10;
+		const clipDur = Math.max(1, Math.min(10, Number(options.durationSec) || 5, fullDuration));
+		const defaultStart = fullDuration > clipDur + 2 ? Math.round(fullDuration * 0.35 * 10) / 10 : 0;
+		const startSec = Math.max(
+			0,
+			Math.min(
+				Math.max(0, fullDuration - clipDur),
+				Number.isFinite(options.startSec) ? options.startSec! : defaultStart,
+			),
+		);
+
+		const mergedPreset: KomorebiVideoPreset = {
+			...defaultKomorebiVideoPreset,
+			...options.preset,
+			trimStart: formatTrimSeconds(startSec),
+			trimEnd: formatTrimSeconds(startSec + clipDur),
+		};
+		const { preset: validatedPreset } = validateAndFixKomorebiVideoPreset(mergedPreset, {
+			mediaHints: hints,
+			availableEncoders: this.availableHardwareEncoders,
+			sourceDurationSec: fullDuration,
+		});
+
+		const tmpDir = await fsPromise.mkdtemp(path.join(os.tmpdir(), 'komorebi-preview-'));
+		const startedAt = Date.now();
+		try {
+			const ext = validatedPreset.container === 'gif' ? 'gif' : (validatedPreset.container || 'mp4');
+			const outClip = path.join(tmpDir, `preview.${ext}`);
+			const beforePng = path.join(tmpDir, 'before.jpg');
+			const afterPng = path.join(tmpDir, 'after.jpg');
+
+			const params = buildKomorebiVideoParams([resolved], validatedPreset);
+			let args = buildKomorebiFFmpegArgs(params, outClip, this.availableHardwareEncoders, false, hints);
+			let enc = await this.runFfmpegCapture(args, 45000);
+			if (enc.code !== 0) {
+				// Retry safely with CPU fallback for preview stability
+				args = buildKomorebiFFmpegArgs(params, outClip, [], true, hints);
+				enc = await this.runFfmpegCapture(args, 60000);
+			}
+			if (enc.code !== 0 || !fs.existsSync(outClip)) {
+				throw new Error(enc.stderr.slice(-500) || 'Preview encode failed');
+			}
+			const encodeMs = Date.now() - startedAt;
+			const clipStat = await fsPromise.stat(outClip);
+			const clipBytes = clipStat.size;
+
+			// Compute projected full output size based on measured clip bitrate
+			const speed = validatedPreset.playbackSpeed && validatedPreset.playbackSpeed > 0 ? validatedPreset.playbackSpeed : 1;
+			const scaleFactor = fullDuration / Math.max(0.5, clipDur);
+			const projectedFullBytes = Math.max(clipBytes, Math.round(clipBytes * scaleFactor));
+			const sourceBytes = stat.size;
+			const projectedRatio = sourceBytes > 0 ? projectedFullBytes / sourceBytes : 1;
+
+			// Extract matched midpoint comparison frames
+			const midOffsetSource = startSec + clipDur * 0.5;
+			const midOffsetAfter = (clipDur / speed) * 0.5;
+			await Promise.all([
+				this.runFfmpegCapture([
+					'-y', '-hide_banner', '-loglevel', 'error',
+					...(midOffsetSource > 0 ? ['-ss', String(midOffsetSource)] : []),
+					'-i', resolved,
+					'-frames:v', '1',
+					'-vf', 'scale=min(1280\\,iw):-2',
+					'-q:v', '2',
+					beforePng,
+				], 15000),
+				this.runFfmpegCapture([
+					'-y', '-hide_banner', '-loglevel', 'error',
+					...(midOffsetAfter > 0.05 ? ['-ss', String(midOffsetAfter)] : []),
+					'-i', outClip,
+					'-frames:v', '1',
+					'-vf', 'scale=min(1280\\,iw):-2',
+					'-q:v', '2',
+					afterPng,
+				], 15000),
+			]);
+
+			const beforeDataUrl = fs.existsSync(beforePng)
+				? `data:image/jpeg;base64,${(await fsPromise.readFile(beforePng)).toString('base64')}`
+				: '';
+			const afterDataUrl = fs.existsSync(afterPng)
+				? `data:image/jpeg;base64,${(await fsPromise.readFile(afterPng)).toString('base64')}`
+				: '';
+
+			// Compute SSIM & PSNR (and optional VMAF) when temporal/spatial alignment matches
+			let ssim: number | undefined;
+			let psnr: number | undefined;
+			let vmaf: number | undefined;
+			const aligned = validatedPreset.container !== 'gif'
+				&& Math.abs(speed - 1) < 0.01
+				&& (!validatedPreset.rotate || validatedPreset.rotate === 'none')
+				&& (!validatedPreset.flip || validatedPreset.flip === 'none')
+				&& !validatedPreset.cropRect;
+
+			if (aligned) {
+				const metricFilter = options.computeVmaf
+					? '[1:v][0:v]scale2ref=flags=bicubic[ref][dist];[dist]split=3[d1][d2][d3];[ref]split=3[r1][r2][r3];[d1][r1]ssim;[d2][r2]psnr;[d3][r3]libvmaf=n_threads=4'
+					: '[1:v][0:v]scale2ref=flags=bicubic[ref][dist];[dist]split=2[d1][d2];[ref]split=2[r1][r2];[d1][r1]ssim;[d2][r2]psnr';
+				const metricRun = await this.runFfmpegCapture([
+					'-hide_banner', '-loglevel', 'info',
+					'-i', outClip,
+					...(startSec > 0 ? ['-ss', String(startSec)] : []),
+					'-t', String(clipDur),
+					'-i', resolved,
+					'-filter_complex', metricFilter,
+					'-an', '-f', 'null', '-',
+				], options.computeVmaf ? 45000 : 20000);
+				const ssimMatch = metricRun.stderr.match(/SSIM\b[^\r\n]*?\bAll:([0-9.]+)/i);
+				const psnrMatch = metricRun.stderr.match(/PSNR\b[^\r\n]*?\baverage:([0-9.]+|inf)/i);
+				const vmafMatch = metricRun.stderr.match(/VMAF score:\s*([0-9.]+)/i);
+				if (ssimMatch) ssim = Number(ssimMatch[1]);
+				if (psnrMatch) psnr = psnrMatch[1].toLowerCase() === 'inf' ? 99 : Number(psnrMatch[1]);
+				if (vmafMatch) vmaf = Number(vmafMatch[1]);
+			}
+
+			return {
+				beforeDataUrl,
+				afterDataUrl,
+				startSec,
+				durationSec: clipDur,
+				clipBytes,
+				sourceBytes,
+				projectedFullBytes,
+				projectedRatio,
+				ssim,
+				psnr,
+				vmaf,
+				encodeMs,
+			};
+		} finally {
+			await fsPromise.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+		}
+	}
+
+	public async concatMediaFiles(options: {
+		inputs: string[];
+		outputPath?: string;
+		reencodeFallback?: boolean;
+	}): Promise<{ outputPath: string; mode: 'copy' | 'reencode'; outputBytes: number }> {
+		await this.readyPromise;
+		const cleaned = (options.inputs || []).map((p) => String(p || '').trim()).filter(Boolean);
+		if (cleaned.length < 2) {
+			throw new Error('At least 2 input files are required for concatenation');
+		}
+		const resolvedInputs: string[] = [];
+		for (const raw of cleaned) {
+			const full = path.resolve(raw);
+			const st = await fsPromise.stat(full);
+			if (!st.isFile()) throw new Error(`Not a valid file: ${full}`);
+			resolvedInputs.push(full);
+		}
+
+		const firstParsed = path.parse(resolvedInputs[0]);
+		const defaultOut = path.join(firstParsed.dir, `${firstParsed.name}_merged${firstParsed.ext || '.mp4'}`);
+		let finalOutput = options.outputPath?.trim() ? path.resolve(options.outputPath.trim()) : defaultOut;
+		if (resolvedInputs.some((inp) => this.normalizeComparePath(inp) === this.normalizeComparePath(finalOutput))) {
+			const p = path.parse(finalOutput);
+			finalOutput = path.join(p.dir, `${p.name}_merged_${Date.now()}${p.ext || '.mp4'}`);
+		}
+		await fsPromise.mkdir(path.dirname(finalOutput), { recursive: true });
+
+		const tmpDir = await fsPromise.mkdtemp(path.join(os.tmpdir(), 'komorebi-concat-'));
+		try {
+			const listPath = path.join(tmpDir, 'concat_list.txt');
+			const listBody = resolvedInputs
+				.map((f) => `file '${f.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
+				.join('\n');
+			await fsPromise.writeFile(listPath, listBody, 'utf8');
+
+			// 1. Try instant lossless stream-copy concat
+			const copyRun = await this.runFfmpegCapture([
+				'-y', '-hide_banner', '-loglevel', 'error',
+				'-f', 'concat', '-safe', '0',
+				'-i', listPath,
+				'-c', 'copy',
+				...(finalOutput.toLowerCase().endsWith('.mp4') ? ['-movflags', '+faststart'] : []),
+				finalOutput,
+			], 120000);
+
+			if (copyRun.code === 0 && fs.existsSync(finalOutput) && fs.statSync(finalOutput).size > 0) {
+				return { outputPath: finalOutput, mode: 'copy', outputBytes: fs.statSync(finalOutput).size };
+			}
+			if (options.reencodeFallback === false) {
+				throw new Error(copyRun.stderr.slice(-500) || 'Lossless concat failed');
+			}
+
+			// 2. Fallback: unified re-encode concat (handles mismatched codecs/fps/resolutions safely)
+			const reencArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error'];
+			for (const inp of resolvedInputs) {
+				reencArgs.push('-i', inp);
+			}
+			const n = resolvedInputs.length;
+			const filterParts: string[] = [];
+			const concatInputs: string[] = [];
+			for (let idx = 0; idx < n; idx++) {
+				filterParts.push(`[${idx}:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v${idx}]`);
+				concatInputs.push(`[v${idx}]`);
+			}
+			const fc = `${filterParts.join(';')};${concatInputs.join('')}concat=n=${n}:v=1:a=0[vout]`;
+			reencArgs.push(
+				'-filter_complex', fc,
+				'-map', '[vout]',
+				'-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+				...(finalOutput.toLowerCase().endsWith('.mp4') ? ['-movflags', '+faststart'] : []),
+				finalOutput,
+			);
+			const reencRun = await this.runFfmpegCapture(reencArgs, 300000);
+			if (reencRun.code !== 0 || !fs.existsSync(finalOutput)) {
+				throw new Error(reencRun.stderr.slice(-500) || 'Concat re-encode failed');
+			}
+			return { outputPath: finalOutput, mode: 'reencode', outputBytes: fs.statSync(finalOutput).size };
+		} finally {
+			await fsPromise.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+		}
+	}
+
+	public async extractEmbeddedSubtitles(options: {
+		taskId?: number;
+		filePath?: string;
+		outputDir?: string;
+	}): Promise<{ extracted: Array<{ index: number; codec: string; outputPath: string }> }> {
+		await this.readyPromise;
+		let targetPath = options.filePath?.trim() || '';
+		let streams = options.taskId !== undefined ? (this.getPrimaryInputInfo(this.tasklist[options.taskId])?.streams || []) : [];
+		if (options.taskId !== undefined && !targetPath) {
+			targetPath = this.tasklist[options.taskId]?.after?.input?.files?.[0]?.filePath || '';
+		}
+		if (!targetPath) throw new Error('Missing input file path for subtitle extraction');
+		const resolved = path.resolve(targetPath);
+		const stat = await fsPromise.stat(resolved);
+		if (!stat.isFile()) throw new Error('Input path is not a file');
+
+		// Fallback probe via ffmpeg -i if stream metadata wasn't cached
+		const subList: Array<{ subIdx: number; codec: string }> = [];
+		const cachedSubs = streams.filter((s) => `${s.type || ''}`.toLowerCase() === 'subtitle');
+		if (cachedSubs.length) {
+			cachedSubs.forEach((s, idx) => subList.push({ subIdx: idx, codec: (s.codec || 'srt').toLowerCase() }));
+		} else {
+			const probe = await this.runFfmpegCapture(['-hide_banner', '-i', resolved], 10000);
+			let idx = 0;
+			for (const m of probe.stderr.matchAll(/Stream #\d+:\d+[^\r\n]*Subtitle:\s*([a-zA-Z0-9_]+)/gi)) {
+				subList.push({ subIdx: idx++, codec: m[1].toLowerCase() });
+			}
+		}
+
+		if (!subList.length) {
+			return { extracted: [] };
+		}
+
+		const parsed = path.parse(resolved);
+		const outDir = options.outputDir?.trim() ? path.resolve(options.outputDir.trim()) : parsed.dir;
+		await fsPromise.mkdir(outDir, { recursive: true });
+
+		const extracted: Array<{ index: number; codec: string; outputPath: string }> = [];
+		for (const sub of subList) {
+			const isAss = sub.codec === 'ass' || sub.codec === 'ssa';
+			const isVtt = sub.codec === 'webvtt';
+			const outExt = isAss ? '.ass' : isVtt ? '.vtt' : '.srt';
+			const outCodec = isAss ? 'copy' : isVtt ? 'webvtt' : 'srt';
+			const outFile = path.join(outDir, `${parsed.name}.sub${sub.subIdx}${outExt}`);
+			const run = await this.runFfmpegCapture([
+				'-y', '-hide_banner', '-loglevel', 'error',
+				'-i', resolved,
+				'-map', `0:s:${sub.subIdx}`,
+				'-c:s', outCodec,
+				outFile,
+			], 30000);
+			if (run.code === 0 && fs.existsSync(outFile) && fs.statSync(outFile).size > 0) {
+				extracted.push({ index: sub.subIdx, codec: sub.codec, outputPath: outFile });
+			}
+		}
+		return { extracted };
+	}
+
+	public async generateContactSheet(options: {
+		taskId?: number;
+		filePath?: string;
+		cols?: number;
+		rows?: number;
+		outputPath?: string;
+	}): Promise<{ outputPath: string; bytes: number; dataUrl: string }> {
+		await this.readyPromise;
+		let targetPath = options.filePath?.trim() || '';
+		let dur = 0;
+		if (options.taskId !== undefined) {
+			const task = this.tasklist[options.taskId];
+			if (task) {
+				if (!targetPath) targetPath = task.after?.input?.files?.[0]?.filePath || '';
+				dur = this.getPrimaryInputInfo(task)?.duration || 0;
+			}
+		}
+		if (!targetPath) throw new Error('Missing input file path for contact sheet');
+		const resolved = path.resolve(targetPath);
+		const stat = await fsPromise.stat(resolved);
+		if (!stat.isFile()) throw new Error('Input path is not a file');
+
+		if (!dur || dur <= 0) {
+			const probe = await this.runFfmpegCapture(['-hide_banner', '-i', resolved], 10000);
+			const m = probe.stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+			if (m) dur = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+		}
+		const safeDur = Math.max(1, dur || 10);
+		const cols = Math.max(2, Math.min(6, Math.round(Number(options.cols) || 4)));
+		const rows = Math.max(2, Math.min(6, Math.round(Number(options.rows) || 4)));
+		const totalTiles = cols * rows;
+		const fpsExpr = (totalTiles / safeDur).toFixed(4);
+
+		const parsed = path.parse(resolved);
+		const finalOutput = options.outputPath?.trim()
+			? path.resolve(options.outputPath.trim())
+			: path.join(parsed.dir, `${parsed.name}_sheet_${cols}x${rows}.jpg`);
+		await fsPromise.mkdir(path.dirname(finalOutput), { recursive: true });
+
+		const run = await this.runFfmpegCapture([
+			'-y', '-hide_banner', '-loglevel', 'error',
+			'-i', resolved,
+			'-vf', `fps=${fpsExpr},scale=320:-2,tile=${cols}x${rows}:padding=4:margin=6:color=black`,
+			'-frames:v', '1',
+			'-q:v', '3',
+			finalOutput,
+		], 60000);
+		if (run.code !== 0 || !fs.existsSync(finalOutput)) {
+			throw new Error(run.stderr.slice(-500) || 'Contact sheet generation failed');
+		}
+		const buf = await fsPromise.readFile(finalOutput);
+		return {
+			outputPath: finalOutput,
+			bytes: buf.length,
+			dataUrl: `data:image/jpeg;base64,${buf.toString('base64')}`,
+		};
+	}
+
 	private normalizeKomorebiTaskBeforeStart(id: number, task: ServiceTask): void {
 		const preset = task.after.extra?.komorebiPreset;
 		if (task.after.extra?.komorebiWorkflow !== 'remux' || !preset || task.after.extra?.komorebiFallbackTried) {
@@ -330,12 +934,59 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		}
 	}
 
-	private buildTaskFFmpegArgs(task: ServiceTask, forceCpu = false): string[] {
+	private cleanupTwoPassState(task: ServiceTask): void {
+		const dir = task.after?.extra?.komorebiTwoPassDir;
+		if (typeof dir === 'string' && dir) {
+			void fsPromise.rm(dir, { recursive: true, force: true }).catch(() => {});
+		}
+		if (task.after?.extra) {
+			delete task.after.extra.komorebiTwoPassStage;
+			delete task.after.extra.komorebiTwoPassDir;
+			delete task.after.extra.komorebiTwoPassPrefix;
+		}
+	}
+
+	private prepareCpuTwoPassIfNeeded(id: number, task: ServiceTask, forceCpu: boolean): { pass: 1 | 2; logFilePrefix: string } | undefined {
+		const extra = task.after?.extra;
+		const preset = extra?.komorebiPreset as KomorebiVideoPreset | undefined;
+		if (extra?.komorebiWorkflow !== 'video-compress' || !preset?.twoPass) {
+			return undefined;
+		}
+		if (preset.rateControlMode !== 'vbr' && preset.rateControlMode !== 'target-size') {
+			return undefined;
+		}
+		const excluded = Array.isArray(extra.komorebiExcludedEncoders) ? extra.komorebiExcludedEncoders : [];
+		const resolved = resolveKomorebiVideoEncoder(preset.codec, this.getAvailableEncoderNames(), forceCpu, preset.hardwareEncoder || 'auto', excluded);
+		if (!['libx264', 'libx265', 'libvpx-vp9', 'libsvtav1'].includes(resolved)) {
+			return undefined;
+		}
+		if (!extra.komorebiTwoPassStage) {
+			const dir = path.join(os.tmpdir(), 'komorebi-2pass', `task-${id}-${randomString(6)}`);
+			fs.mkdirSync(dir, { recursive: true });
+			extra.komorebiTwoPassDir = dir;
+			extra.komorebiTwoPassPrefix = path.join(dir, 'passlog');
+			extra.komorebiTwoPassStage = 1;
+		}
+		return {
+			pass: extra.komorebiTwoPassStage === 2 ? 2 : 1,
+			logFilePrefix: extra.komorebiTwoPassPrefix,
+		};
+	}
+
+	private buildTaskFFmpegArgs(task: ServiceTask, forceCpu = false, twoPassStage?: { pass: 1 | 2; logFilePrefix: string }): string[] {
 		const outputFile = task.outputFiles?.[0];
 		if (outputFile && task.after.extra?.komorebiWorkflow) {
 			const mediaHints = getKomorebiMediaHints(this.getPrimaryInputInfo(task));
 			this.sanitizeKomorebiTaskPreset(task, mediaHints);
-			const args = buildKomorebiFFmpegArgs(task.after, outputFile, this.getAvailableEncoderNames(), forceCpu, mediaHints);
+			const args = buildKomorebiFFmpegArgs(
+				task.after,
+				outputFile,
+				this.getAvailableEncoderNames(),
+				forceCpu,
+				mediaHints,
+				undefined,
+				twoPassStage ? { twoPassStage } : undefined,
+			);
 			if (args) {
 				return this.applyKomorebiThreadLimit(args, task);
 			}
@@ -501,6 +1152,18 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 	constructor() {
 		super();
 		log.info('正在初始化 FFBox 服务。');
+		this.watchFolderManager = new WatchFolderManager(async (filePath, rule) => {
+			const preset: KomorebiVideoPreset = {
+				...defaultKomorebiVideoPreset,
+				...(rule.videoPreset || {}),
+				outputDir: rule.outputDir,
+			};
+			const taskParams = buildKomorebiVideoParams([filePath], preset);
+			const taskId = await this.taskAdd(path.basename(filePath), taskParams);
+			await this.taskReady(taskId);
+			await this.queueStart();
+			this.setNotification(taskId, `监控文件夹自动入队：${path.basename(filePath)}`, NotificationLevel.info);
+		});
 		this.readyPromise = new Promise<void>((resolve) => {
 			setTimeout(async () => {
 				try {
@@ -566,6 +1229,38 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		}
 
 		this.deleteFinishedTasks = await localConfig.get('service.deleteFinishedTasks') === true ? true : false;
+		try {
+			const storedRules = await localConfig.get('service.watchFolders') as WatchFolderRule[] | undefined;
+			if (Array.isArray(storedRules) && storedRules.length) {
+				for (const r of storedRules) {
+					if (r.enabled && r.watchDir) {
+						this.watchFolderManager.markExistingFilesAsSeen(r.watchDir);
+					}
+				}
+				this.watchFolderManager.setRules(storedRules);
+			}
+		} catch (err) {
+			log.warn('加载监控文件夹规则失败', err);
+		}
+	}
+
+	public getWatchFolders(): WatchFolderRule[] {
+		return this.watchFolderManager.getRules();
+	}
+
+	public async setWatchFolders(rules: WatchFolderRule[]): Promise<WatchFolderRule[]> {
+		for (const r of rules || []) {
+			if (r.enabled && r.watchDir) {
+				this.watchFolderManager.markExistingFilesAsSeen(r.watchDir);
+			}
+		}
+		const saved = this.watchFolderManager.setRules(rules);
+		await localConfig.set('service.watchFolders', saved);
+		return saved;
+	}
+
+	public stopWatchFolders(): void {
+		this.watchFolderManager.stop();
 	}
 
 	/**
@@ -1423,9 +2118,17 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				remoteArgs
 			);
 		} else {
-			task.outputFiles = genTaskOutputFiles(task.after);
-			await this.ensureSafeDistinctLocalOutputs(id, task);
-			const args = this.buildTaskFFmpegArgs(task, !!task.after.extra?.komorebiCpuFallbackTried);
+			if (!task.after.extra?.komorebiTwoPassStage) {
+				task.outputFiles = genTaskOutputFiles(task.after);
+				await this.ensureSafeDistinctLocalOutputs(id, task);
+			}
+			const twoPassStage = this.prepareCpuTwoPassIfNeeded(id, task, !!task.after.extra?.komorebiCpuFallbackTried);
+			if (twoPassStage?.pass === 1) {
+				this.setCmdText(id, '\n[Komorebi 2-Pass] Stage 1/2: Analyzing scene complexity...\n', true);
+			} else if (twoPassStage?.pass === 2) {
+				this.setCmdText(id, '\n[Komorebi 2-Pass] Stage 2/2: Encoding final video with optimal bitrate distribution...\n', true);
+			}
+			const args = this.buildTaskFFmpegArgs(task, !!task.after.extra?.komorebiCpuFallbackTried, twoPassStage);
 			task.paraArray = args;
 			newFFmpeg = new FFmpeg(this.ffmpegPath, 0, args);
 		}
@@ -1550,11 +2253,19 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 						this.setNotification(id, '任务「' + task.taskName + '」异常终止。' + errorMessages, NotificationLevel.error);
 					}
 					const wasStopping = task.status === TaskStatus.stopping;
+					this.cleanupTwoPassState(task);
 					task.status = TaskStatus.error;
 					if (!wasStopping) {
 						webhookManager.triggerTaskEvent('task.error', id, { taskId: id, task: task as any, error: errorMessages.join('\n') });
 					}
 				} else {
+					if (task.status !== TaskStatus.stopping && task.after.extra?.komorebiTwoPassStage === 1) {
+						log.info(`[任务 ${id}] 2-Pass 第 1 遍分析完成，准备启动第 2 遍编码。`);
+						task.after.extra.komorebiTwoPassStage = 2;
+						this.scheduleFallbackRetry(id, task);
+						return;
+					}
+					this.cleanupTwoPassState(task);
 					if (task.status !== TaskStatus.stopping) {
 						log.info(`[任务 ${id}] 完成：${task.taskName}。`);
 						const hasTimeError: string[] = [];

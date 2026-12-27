@@ -41,6 +41,7 @@ import type { UpdaterState } from '@common/updaterTypes';
 import { getPathBaseName, normalizeFilesystemPathForKomorebi } from '@common/filePath';
 import { ServiceBridge, ServiceBridgeStatus } from '@renderer/bridges/serviceBridge'
 import { LanguageCode, setLanguage } from '@common/i11n/i11n';
+import i11n from '@common/i11n/i11n';
 import { randomString, replaceOutputParams } from '@common/utils';
 import { getMenuItemByValue } from '@common/menu';
 import { allVcodecs, builtInVcodecs } from '@common/params/vcodecs';
@@ -102,7 +103,19 @@ interface StoreState {
 		useVirtualTaskList: boolean,
 		autoCheckUpdate: boolean,
 		skippedUpdateVersion: string,
+		postQueueAction: 'none' | 'notify' | 'open-output' | 'sleep' | 'shutdown',
+		updateMirrorPrefix: string,
+		experienceMode: 'simple' | 'studio' | 'pro',
 	},
+	serviceSettings: {
+		maxThreads: number,
+		preserveUnfinishedTasks: boolean,
+		reprobingGpu: boolean,
+	},
+	powerCountdown: {
+		action: 'sleep' | 'shutdown',
+		secondsLeft: number,
+	} | null,
 	updater: UpdaterState,
 	showUpdateDialog: boolean,
 	unreadNotificationCount: number,
@@ -183,7 +196,16 @@ export const useAppStore = defineStore('app', {
 				useVirtualTaskList: true,
 				autoCheckUpdate: true,
 				skippedUpdateVersion: '',
+				postQueueAction: 'notify',
+				updateMirrorPrefix: '',
+				experienceMode: 'studio',
 			},
+			serviceSettings: {
+				maxThreads: 2,
+				preserveUnfinishedTasks: true,
+				reprobingGpu: false,
+			},
+			powerCountdown: null,
 			updater: {
 				status: 'idle',
 				currentVersion: version.replace(/\s+\*$/, ''),
@@ -1150,6 +1172,9 @@ export const useAppStore = defineStore('app', {
 			server.data.machineId = properties.machineId;
 			server.data.functionLevel = properties.functionLevel;
 			server.data.ffmpegInfo = properties.ffmpegInfo;
+			if (server.entity.ip === 'localhost' && Number.isFinite(properties.maxThreads) && properties.maxThreads >= 1) {
+				this.serviceSettings.maxThreads = properties.maxThreads;
+			}
 
 			// workingStatus
 			if (workingStatus === WorkingStatus.idle || workingStatus === WorkingStatus.running) {
@@ -1614,7 +1639,7 @@ export const useAppStore = defineStore('app', {
 		},
 		async downloadAppUpdate() {
 			const 这 = useAppStore();
-			const state = await nodeBridge.updaterDownload();
+			const state = await nodeBridge.updaterDownload(这.frontendSettings.updateMirrorPrefix);
 			if (state) {
 				这.syncUpdaterState(state);
 			}
@@ -1642,6 +1667,114 @@ export const useAppStore = defineStore('app', {
 			这.applyFrontendSettings(true);
 		},
 		// #endregion 软件自动更新
+
+		// #region 本地服务设置与队列完成动作
+		async hydrateServiceSettings() {
+			const 这 = useAppStore();
+			if (nodeBridge.env !== 'electron') return;
+			try {
+				const svc = (await nodeBridge.localConfig.get('service')) || {};
+				if (Number.isFinite(svc.maxThreads) && svc.maxThreads >= 1) {
+					这.serviceSettings.maxThreads = Math.min(8, Math.max(1, Math.round(svc.maxThreads)));
+				}
+				if (typeof svc.preserveUnfinishedTasks === 'boolean') {
+					这.serviceSettings.preserveUnfinishedTasks = svc.preserveUnfinishedTasks;
+				}
+			} catch {}
+		},
+		async updateServiceSettings(patch: { maxThreads?: number; preserveUnfinishedTasks?: boolean }) {
+			const 这 = useAppStore();
+			if (patch.maxThreads !== undefined) {
+				这.serviceSettings.maxThreads = Math.min(8, Math.max(1, Math.round(patch.maxThreads)));
+			}
+			if (patch.preserveUnfinishedTasks !== undefined) {
+				这.serviceSettings.preserveUnfinishedTasks = patch.preserveUnfinishedTasks;
+			}
+			if (nodeBridge.env === 'electron') {
+				try {
+					const existing = (await nodeBridge.localConfig.get('service')) || {};
+					await nodeBridge.localConfig.set('service', {
+						...existing,
+						maxThreads: 这.serviceSettings.maxThreads,
+						preserveUnfinishedTasks: 这.serviceSettings.preserveUnfinishedTasks,
+					});
+					await 这.localServer?.entity.initSettings();
+				} catch (err) {
+					console.warn('Failed to update local service settings:', err);
+				}
+			}
+		},
+		async reprobeLocalHardware() {
+			const 这 = useAppStore();
+			const server = 这.currentServer;
+			if (!server?.entity || 这.serviceSettings.reprobingGpu) return;
+			这.serviceSettings.reprobingGpu = true;
+			try {
+				const res = await server.entity.reprobeHardwareEncoders();
+				if (server.data.ffmpegInfo && Array.isArray(res?.availableHardwareEncoders)) {
+					server.data.ffmpegInfo.availableHardwareEncoders = res.availableHardwareEncoders;
+					server.data.ffmpegInfo.hardwareProbed = true;
+				}
+			} catch (err) {
+				console.warn('GPU reprobe failed:', err);
+			} finally {
+				这.serviceSettings.reprobingGpu = false;
+			}
+		},
+		cancelPowerCountdown() {
+			const 这 = useAppStore();
+			if ((window as any).__komorebiPowerTimer) {
+				clearInterval((window as any).__komorebiPowerTimer);
+				(window as any).__komorebiPowerTimer = null;
+			}
+			这.powerCountdown = null;
+		},
+		handleQueueCompleted(server: Server) {
+			const 这 = useAppStore();
+			const taskList = Object.values(server.data.tasks || {}).filter(Boolean);
+			const finishedTasks = taskList.filter((t) => t.status === TaskStatus.finished);
+			const errorTasks = taskList.filter((t) => t.status === TaskStatus.error);
+			if (finishedTasks.length === 0 && errorTasks.length === 0) {
+				return;
+			}
+			const action = 这.frontendSettings.postQueueAction || 'notify';
+			const qt = i11n.frontend.queueToolbar;
+			const body = qt.queueDoneBody(finishedTasks.length, errorTasks.length);
+			if (action === 'none') {
+				Popup({ message: body, level: errorTasks.length > 0 ? NotificationLevel.warning : NotificationLevel.ok });
+				return;
+			}
+			if (nodeBridge.env === 'electron') {
+				nodeBridge.showSystemNotification(qt.queueDoneTitle, body);
+			}
+			Popup({ message: body, level: errorTasks.length > 0 ? NotificationLevel.warning : NotificationLevel.ok });
+
+			if (action === 'open-output' && server.entity.ip === 'localhost' && finishedTasks.length > 0) {
+				const lastOutput = finishedTasks[finishedTasks.length - 1]?.outputFiles?.[0];
+				if (lastOutput) {
+					nodeBridge.revealInFolder(lastOutput);
+				}
+				return;
+			}
+			if ((action === 'sleep' || action === 'shutdown') && nodeBridge.env === 'electron') {
+				这.cancelPowerCountdown();
+				这.powerCountdown = { action, secondsLeft: 60 };
+				(window as any).__komorebiPowerTimer = setInterval(() => {
+					if (!这.powerCountdown) {
+						这.cancelPowerCountdown();
+						return;
+					}
+					if (这.powerCountdown.secondsLeft <= 1) {
+						const pendingAction = 这.powerCountdown.action;
+						这.cancelPowerCountdown();
+						void nodeBridge.performPowerAction(pendingAction);
+					} else {
+						这.powerCountdown.secondsLeft -= 1;
+					}
+				}, 1000);
+			}
+		},
+		// #endregion 本地服务设置与队列完成动作
 		
 		// #endregion 鍏朵粬
 	},

@@ -464,6 +464,98 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 		return this.httpRequest<void>('POST', '/api/v1/system/settings/reload');
 	}
 
+	public reprobeHardwareEncoders(): Promise<{ success: boolean; availableHardwareEncoders: string[] }> {
+		return this.httpRequest<{ success: boolean; availableHardwareEncoders: string[] }>('POST', '/api/v1/system/hardware-reprobe');
+	}
+
+	public detectCropBars(payload: {
+		taskId?: number;
+		filePath?: string;
+		durationSec?: number;
+		sourceWidth?: number;
+		sourceHeight?: number;
+	}): Promise<{
+		detected: boolean;
+		cropRect?: { width: number; height: number; x: number; y: number };
+		sourceWidth?: number;
+		sourceHeight?: number;
+		savedPercent?: number;
+		samplesChecked: number;
+	}> {
+		return this.httpRequest('POST', '/api/v1/media/cropdetect', payload);
+	}
+
+	public convertSubtitleToUtf8(subtitlePath: string): Promise<{ success: boolean; utf8Path: string; detectedEncoding: string }> {
+		return this.httpRequest('POST', '/api/v1/media/convert-subtitle-utf8', { subtitlePath });
+	}
+
+	public extractPreviewFrame(payload: {
+		taskId?: number;
+		filePath?: string;
+		timestampSec?: number;
+	}): Promise<{ success: boolean; dataUrl: string; timestampSec: number }> {
+		return this.httpRequest('POST', '/api/v1/media/extract-frame', payload);
+	}
+
+	public runPreviewEncode(payload: {
+		taskId?: number;
+		filePath?: string;
+		preset: any;
+		startSec?: number;
+		durationSec?: number;
+		computeVmaf?: boolean;
+	}): Promise<{
+		success: boolean;
+		beforeDataUrl: string;
+		afterDataUrl: string;
+		startSec: number;
+		durationSec: number;
+		clipBytes: number;
+		sourceBytes: number;
+		projectedFullBytes: number;
+		projectedRatio: number;
+		ssim?: number;
+		psnr?: number;
+		vmaf?: number;
+		encodeMs: number;
+	}> {
+		return this.httpRequest('POST', '/api/v1/media/preview-encode', payload);
+	}
+
+	public concatMediaFiles(payload: {
+		inputs: string[];
+		outputPath?: string;
+		reencodeFallback?: boolean;
+	}): Promise<{ success: boolean; outputPath: string; mode: 'copy' | 'reencode'; outputBytes: number }> {
+		return this.httpRequest('POST', '/api/v1/media/concat', payload);
+	}
+
+	public extractEmbeddedSubtitles(payload: {
+		taskId?: number;
+		filePath?: string;
+		outputDir?: string;
+	}): Promise<{ success: boolean; extracted: Array<{ index: number; codec: string; outputPath: string }> }> {
+		return this.httpRequest('POST', '/api/v1/media/extract-subtitles', payload);
+	}
+
+	public generateContactSheet(payload: {
+		taskId?: number;
+		filePath?: string;
+		cols?: number;
+		rows?: number;
+		outputPath?: string;
+	}): Promise<{ success: boolean; outputPath: string; bytes: number; dataUrl: string }> {
+		return this.httpRequest('POST', '/api/v1/media/contact-sheet', payload);
+	}
+
+	public getWatchFolders(): Promise<{ rules: any[] }> {
+		return this.httpRequest('GET', '/api/v1/watch-folders');
+	}
+
+	public setWatchFolders(rules: any[]): Promise<{ success: boolean; rules: any[] }> {
+		return this.httpRequest('PUT', '/api/v1/watch-folders', { rules });
+	}
+
 	public initFFmpeg(): void {
 		// 后端内部调用，前端无需实现
 	}

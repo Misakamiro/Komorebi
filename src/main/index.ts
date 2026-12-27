@@ -1,4 +1,5 @@
-import { app, dialog, BrowserWindow, ipcMain, Menu, session, shell } from 'electron';
+import { app, dialog, BrowserWindow, ipcMain, Menu, Notification, session, shell } from 'electron';
+import { execFile } from 'child_process';
 import crypto from 'crypto';
 import net from 'net';
 import path from 'path';
@@ -996,9 +997,9 @@ class ElectronApp {
 			if (!this.isTrustedIpcEvent(event)) return undefined;
 			return this.updater.checkForUpdates();
 		});
-		ipcMain.handle('updaterDownload', async (event) => {
+		ipcMain.handle('updaterDownload', async (event, mirrorPrefix?: string) => {
 			if (!this.isTrustedIpcEvent(event)) return undefined;
-			return this.updater.downloadUpdate();
+			return this.updater.downloadUpdate(typeof mirrorPrefix === 'string' ? mirrorPrefix : undefined);
 		});
 		ipcMain.handle('updaterCancel', (event) => {
 			if (!this.isTrustedIpcEvent(event)) return undefined;
@@ -1036,6 +1037,61 @@ class ElectronApp {
 					mica.setBlur(win, on);
 					break;
 			}
+		});
+
+		// 在资源管理器中高亮定位本地文件（禁止 UNC 网络路径）
+		ipcMain.on('revealInFolder', async (event, rawPath: string) => {
+			if (!this.isTrustedIpcEvent(event) || typeof rawPath !== 'string') return;
+			const cleaned = cleanPathInput(rawPath);
+			if (!cleaned || /^\\\\/.test(cleaned) || /^\/\//.test(cleaned)) return;
+			const target = cleaned.toLowerCase().startsWith('file:') ? fileURLToPath(cleaned) : cleaned;
+			try {
+				await fs.stat(target);
+				shell.showItemInFolder(path.resolve(target));
+			} catch {
+				const parentDir = path.dirname(path.resolve(target));
+				const stat = await fs.stat(parentDir).catch(() => null);
+				if (stat?.isDirectory()) {
+					shell.openPath(parentDir);
+				}
+			}
+		});
+
+		// 原生桌面系统通知（点击激活主窗口）
+		ipcMain.on('showSystemNotification', (event, payload: { title?: string; body?: string }) => {
+			if (!this.isTrustedIpcEvent(event) || !payload || !Notification.isSupported()) return;
+			const title = String(payload.title || APP_NAME).slice(0, 120);
+			const body = String(payload.body || '').slice(0, 400);
+			const n = new Notification({ title, body });
+			n.on('click', () => {
+				const win = this.getActiveWindow();
+				if (win) {
+					if (win.isMinimized()) win.restore();
+					win.show();
+					win.focus();
+				}
+			});
+			n.show();
+		});
+
+		// 队列完成后电源动作（仅允许 sleep / shutdown，且先安全清理服务）
+		ipcMain.handle('performPowerAction', async (event, action: 'sleep' | 'shutdown') => {
+			if (!this.isTrustedIpcEvent(event) || (action !== 'sleep' && action !== 'shutdown')) {
+				return { ok: false, error: 'Unsupported power action' };
+			}
+			if (process.platform !== 'win32') {
+				return { ok: false, error: 'Power actions are only supported on Windows' };
+			}
+			if (action === 'shutdown') {
+				this.isQuitting = true;
+				this.blockWindowClose = false;
+				await this.shutdownService();
+				execFile('shutdown.exe', ['/s', '/t', '5'], { windowsHide: true }, () => {});
+				setTimeout(() => app.exit(0), 200);
+				return { ok: true };
+			}
+			execFile('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], { windowsHide: true }, () => {});
+			return { ok: true };
 		});
 
 		// 限制白名单键位的本地配置读写

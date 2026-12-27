@@ -1,11 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import { formatSize } from '@common/utils';
-import { TaskStatus, type InputInfo, type StreamInfo } from '@common/types';
+import { NotificationLevel, TaskStatus, type InputInfo, type StreamInfo } from '@common/types';
+import Popup from '@renderer/components/Popup/Popup';
 import i11n from '@common/i11n/i11n';
 import {
+	buildKomorebiAudioParams,
+	buildKomorebiFFmpegArgs,
+	buildKomorebiRemuxParams,
+	buildKomorebiVideoParams,
 	defaultKomorebiAudioPreset,
 	defaultKomorebiRemuxPreset,
 	defaultKomorebiVideoPreset,
@@ -53,7 +58,16 @@ import {
 	validateAndFixKomorebiVideoPreset,
 } from '@common/komorebiValidator';
 import { estimateKomorebiVideoOutput } from '@common/komorebiEstimator';
+import { diagnoseKomorebiMedia, type KomorebiDiagnosticPatch } from '@common/komorebiDoctor';
+import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
+import { computeVideoPresetDiff, getKomorebiGlossaryPack } from '@common/komorebiGlossary';
+import { parseFfmpegCliToPreset } from '@common/komorebiCliParser';
 import KomorebiProfileBar from './KomorebiProfileBar.vue';
+import KomorebiDoctorBanner from './KomorebiDoctorBanner.vue';
+import KomorebiParamCoach from './KomorebiParamCoach.vue';
+import KomorebiCommandXRay from './KomorebiCommandXRay.vue';
+import KomorebiSimpleWizard from './KomorebiSimpleWizard.vue';
+const KomorebiPreviewLab = defineAsyncComponent(() => import('./KomorebiPreviewLab.vue'));
 
 const appStore = useAppStore();
 
@@ -777,15 +791,30 @@ const videoAdvancedModifiedCount = computed(() => {
 	if (v.pixelFormat && v.pixelFormat !== 'auto') count++;
 	if (v.scaleMode && v.scaleMode !== 'pad') count++;
 	if (v.resolution === 'custom') count++;
+	if (v.rotate && v.rotate !== 'none') count++;
+	if (v.flip && v.flip !== 'none') count++;
+	if (v.playbackSpeed && Math.abs(v.playbackSpeed - 1) >= 0.01) count++;
 	if (v.hdrToSdr) count++;
 	if (v.deinterlace) count++;
 	if (v.keyintMode && v.keyintMode !== 'auto') count++;
+	if (v.audioStreamIndex !== undefined && v.audioStreamIndex !== 'auto') count++;
 	if (v.audioCodec && v.audioCodec !== 'auto') count++;
 	if (v.audioBitrateKbps) count++;
 	if (v.audioChannels && v.audioChannels !== 'source') count++;
 	if (v.audioSampleRate && v.audioSampleRate !== 'source') count++;
 	if (v.audioLoudnorm) count++;
+	if (v.twoPass) count++;
+	if (v.debandMode && v.debandMode !== 'none') count++;
+	if (v.denoiseMode && v.denoiseMode !== 'none') count++;
+	if (v.sharpenMode && v.sharpenMode !== 'none') count++;
+	if (v.watermark && v.watermark.mode !== 'none') count++;
+	if (v.cropRect) count++;
+	if (v.audioOffsetMs && Math.abs(v.audioOffsetMs) >= 1) count++;
+	if (v.audioDenoise) count++;
+	if (v.audioTrimSilence) count++;
+	if (v.audioFadeSec && v.audioFadeSec > 0) count++;
 	if (v.subtitleMode && v.subtitleMode !== 'auto') count++;
+	if (v.burnSubtitleMode && v.burnSubtitleMode !== 'none') count++;
 	if (v.keepMetadata === false) count++;
 	if (v.faststart === false) count++;
 	if (v.trimStart?.trim() || v.trimEnd?.trim()) count++;
@@ -822,19 +851,37 @@ const resetVideoAdvanced = () => {
 		rateControlMode: defaultKomorebiVideoPreset.rateControlMode,
 		customCrf: undefined,
 		targetVideoBitrateKbps: undefined,
+		targetSizeMB: undefined,
 		pixelFormat: defaultKomorebiVideoPreset.pixelFormat,
 		scaleMode: defaultKomorebiVideoPreset.scaleMode,
 		customWidth: undefined,
 		customHeight: undefined,
+		rotate: 'none',
+		flip: 'none',
+		playbackSpeed: 1,
 		hdrToSdr: false,
 		deinterlace: false,
+		twoPass: false,
+		debandMode: undefined,
+		denoiseMode: undefined,
+		sharpenMode: undefined,
+		watermark: { mode: 'none' },
+		cropRect: undefined,
 		keyintMode: defaultKomorebiVideoPreset.keyintMode,
+		audioStreamIndex: 'auto',
 		audioCodec: defaultKomorebiVideoPreset.audioCodec,
 		audioBitrateKbps: undefined,
 		audioChannels: defaultKomorebiVideoPreset.audioChannels,
 		audioSampleRate: defaultKomorebiVideoPreset.audioSampleRate,
 		audioLoudnorm: false,
+		audioOffsetMs: undefined,
+		audioDenoise: false,
+		audioTrimSilence: false,
+		audioFadeSec: undefined,
 		subtitleMode: defaultKomorebiVideoPreset.subtitleMode,
+		burnSubtitleMode: 'none',
+		embeddedSubtitleIndex: 0,
+		externalSubtitlePath: '',
 		keepMetadata: true,
 		faststart: true,
 		trimStart: '',
@@ -845,6 +892,111 @@ const resetVideoAdvanced = () => {
 		appStore.komorebi.video.resolution = 'source';
 	}
 	activeCorrections.value = [];
+};
+
+const detectedAudioStreams = computed(() => (
+	(currentInputInfo.value?.streams || [])
+		.filter((s) => `${s.type || ''}`.toLowerCase() === 'audio')
+		.map((s, idx) => ({
+			index: idx,
+			label: `#${idx} · ${(s.codec || 'audio').toUpperCase()}${s.infoText ? ` (${s.infoText.slice(0, 42)})` : ''}`,
+		}))
+));
+
+const detectedSubtitleStreams = computed(() => (
+	(currentInputInfo.value?.streams || [])
+		.filter((s) => `${s.type || ''}`.toLowerCase() === 'subtitle')
+		.map((s, idx) => ({
+			index: idx,
+			label: `#${idx} · ${(s.codec || 'subtitle').toUpperCase()}`,
+		}))
+));
+
+const chooseExternalSubtitle = async () => {
+	const files = (await nodeBridge.showOpenDialog({
+		properties: ['openFile'],
+		filters: [{ name: 'Subtitles', extensions: ['srt', 'ass', 'ssa', 'vtt', 'sub'] }],
+	})) || [];
+	if (files[0]) {
+		appStore.komorebi.video.externalSubtitlePath = files[0];
+		runAutoCorrectionForCurrentWorkflow();
+	}
+};
+
+const ensureWatermarkObj = () => {
+	if (!appStore.komorebi.video.watermark) {
+		appStore.komorebi.video.watermark = { mode: 'none', position: 'bottom-right', opacity: 0.75, fontSize: 28 };
+	}
+	return appStore.komorebi.video.watermark;
+};
+
+const watermarkModeModel = computed({
+	get: () => appStore.komorebi.video.watermark?.mode || 'none',
+	set: (val: 'none' | 'text' | 'image' | 'blur') => {
+		const wm = ensureWatermarkObj();
+		wm.mode = val;
+		if (val === 'blur' && !wm.blurRect) {
+			wm.blurRect = { width: 200, height: 80, x: 40, y: 40 };
+		}
+		runAutoCorrectionForCurrentWorkflow();
+	},
+});
+
+const blurRectInput = computed({
+	get: () => {
+		const r = appStore.komorebi.video.watermark?.blurRect;
+		return r ? `${r.width}:${r.height}:${r.x}:${r.y}` : '200:80:40:40';
+	},
+	set: (raw: string) => {
+		const parts = raw.split(/[:x,\s]+/).map(Number);
+		if (parts.length >= 4 && parts.every((n) => Number.isFinite(n) && n >= 0)) {
+			ensureWatermarkObj().blurRect = { width: Math.max(16, parts[0]), height: Math.max(16, parts[1]), x: parts[2], y: parts[3] };
+		}
+	},
+});
+
+const chooseWatermarkImage = async () => {
+	const files = (await nodeBridge.showOpenDialog({
+		properties: ['openFile'],
+		filters: [{ name: 'Images', extensions: ['png', 'webp', 'jpg', 'jpeg'] }],
+	})) || [];
+	if (files[0]) {
+		ensureWatermarkObj().imagePath = files[0];
+	}
+};
+
+const showCmdPreview = ref(false);
+const previewCommandArgs = computed<string[]>(() => {
+	const wf = appStore.komorebi.workflow;
+	if (wf === 'ncm') return [];
+	const sampleInput = firstTaskInputPath.value || 'input.mp4';
+	const hints = hasKnownInput.value ? mediaHints.value : undefined;
+	const encoders = availableHardwareEncoders.value;
+	let args: string[] | undefined;
+	if (wf === 'video-compress') {
+		const params = buildKomorebiVideoParams([sampleInput], appStore.komorebi.video);
+		const ext = appStore.komorebi.video.container || 'mp4';
+		args = buildKomorebiFFmpegArgs(params, `output.${ext}`, encoders, false, hints);
+	} else if (wf === 'audio-convert') {
+		const params = buildKomorebiAudioParams([sampleInput], appStore.komorebi.audio);
+		args = buildKomorebiFFmpegArgs(params, `output.${appStore.komorebi.audio.format || 'mp3'}`, encoders, false, hints);
+	} else if (wf === 'remux') {
+		const params = buildKomorebiRemuxParams([sampleInput], appStore.komorebi.remux);
+		args = buildKomorebiFFmpegArgs(params, `output.${appStore.komorebi.remux.container || 'mp4'}`, encoders, false, hints);
+	}
+	return args || [];
+});
+const previewCommandText = computed(() => {
+	if (!previewCommandArgs.value.length) return '';
+	return `ffmpeg ${previewCommandArgs.value.map((tok) => (/[\s"'()&|;]/.test(tok) ? `"${tok.replace(/"/g, '\\"')}"` : tok)).join(' ')}`;
+});
+
+const copyPreviewCommand = async () => {
+	if (!previewCommandText.value) return;
+	try {
+		await navigator.clipboard.writeText(previewCommandText.value);
+		Popup({ message: tr.value.advanced.copiedCmd, level: NotificationLevel.ok });
+	} catch {}
 };
 
 const resetAudioAdvanced = () => {
@@ -924,13 +1076,19 @@ watch(
 		appStore.komorebi.video.codec,
 		appStore.komorebi.video.hardwareEncoder,
 		appStore.komorebi.video.rateControlMode,
+		appStore.komorebi.video.targetSizeMB,
 		appStore.komorebi.video.pixelFormat,
+		appStore.komorebi.video.rotate,
+		appStore.komorebi.video.flip,
+		appStore.komorebi.video.playbackSpeed,
 		appStore.komorebi.video.audioSource,
 		appStore.komorebi.video.audioCodec,
 		appStore.komorebi.video.audioChannels,
 		appStore.komorebi.video.audioSampleRate,
 		appStore.komorebi.video.audioLoudnorm,
 		appStore.komorebi.video.subtitleMode,
+		appStore.komorebi.video.burnSubtitleMode,
+		appStore.komorebi.video.externalSubtitlePath,
 		appStore.komorebi.audio.format,
 		appStore.komorebi.audio.sampleRate,
 		appStore.komorebi.audio.channels,
@@ -944,6 +1102,220 @@ watch(
 watch(() => appStore.komorebi.workflow, () => {
 	activeCorrections.value = [];
 });
+
+const studioText = computed(() => getKomorebiStudioText(appStore.frontendSettings.language));
+const scanningCrop = ref(false);
+const mediaDiagnostics = computed(() => {
+	if (!hasKnownInput.value) {
+		return [];
+	}
+	return diagnoseKomorebiMedia({
+		workflow: appStore.komorebi.workflow,
+		inputInfo: currentInputInfo.value,
+		hints: mediaHints.value,
+		videoPreset: appStore.komorebi.video,
+		audioPreset: appStore.komorebi.audio,
+		remuxPreset: appStore.komorebi.remux,
+	});
+});
+
+const runBlackBarCropDetect = async () => {
+	const server = appStore.currentServer;
+	const task = firstSelectedTask.value;
+	if (!server || !task || scanningCrop.value) return;
+	scanningCrop.value = true;
+	try {
+		const res = await server.bridge.detectCropBars({
+			taskId: selectedTaskId.value,
+			filePath: task.after?.input?.files?.[0]?.filePath,
+			durationSec: mediaHints.value.durationSec,
+			sourceWidth: mediaHints.value.videoWidth,
+			sourceHeight: mediaHints.value.videoHeight,
+		});
+		if (res.detected && res.cropRect) {
+			appStore.komorebi.video.cropRect = res.cropRect;
+			Popup({ message: studioText.value.doctor.cropFound(res.cropRect.width, res.cropRect.height, res.savedPercent || 0), level: 1 });
+			replayInteractionPulse();
+		} else {
+			Popup({ message: studioText.value.doctor.cropNone, level: 0 });
+		}
+	} catch (err: any) {
+		Popup({ message: err?.message || String(err), level: 3 });
+	} finally {
+		scanningCrop.value = false;
+	}
+};
+
+const handleDoctorApply = async (patch: KomorebiDiagnosticPatch) => {
+	if (patch.triggerCropDetect) {
+		await runBlackBarCropDetect();
+		return;
+	}
+	if (patch.switchWorkflow) {
+		appStore.komorebi.workflow = patch.switchWorkflow;
+	}
+	if (patch.videoPatch) {
+		Object.assign(appStore.komorebi.video, patch.videoPatch);
+	}
+	if (patch.audioPatch) {
+		Object.assign(appStore.komorebi.audio, patch.audioPatch);
+	}
+	if (patch.remuxPatch) {
+		Object.assign(appStore.komorebi.remux, patch.remuxPatch);
+	}
+	runAutoCorrectionForCurrentWorkflow();
+	replayInteractionPulse();
+	Popup({ message: studioText.value.doctor.appliedToast, level: 1 });
+};
+
+const clearCropRect = () => {
+	appStore.komorebi.video.cropRect = undefined;
+	replayInteractionPulse();
+};
+
+const glossaryPack = computed(() => getKomorebiGlossaryPack(appStore.frontendSettings.language));
+const isSimpleMode = computed(() => appStore.frontendSettings.experienceMode === 'simple');
+const showSceneWhy = ref(false);
+const showPreviewLab = ref(false);
+const showCliImportBox = ref(false);
+const cliImportInput = ref('');
+const powerToolBusy = ref(false);
+
+const selectedLocalVideoPaths = computed<string[]>(() => {
+	const paths: string[] = [];
+	for (const id of appStore.selectedTask) {
+		const t = appStore.currentServer?.data.tasks[id];
+		const p = t?.after?.input?.files?.[0]?.filePath;
+		if (p && !p.startsWith('[') && t?.kind !== 'ncm') {
+			paths.push(p);
+		}
+	}
+	return paths;
+});
+
+const applyImportedCli = () => {
+	const res = parseFfmpegCliToPreset(cliImportInput.value);
+	if (!res.recognizedFields.length && !res.extraArgs) {
+		Popup({ message: studioText.value.powerTools.importCliEmpty, level: 2 });
+		return;
+	}
+	Object.assign(appStore.komorebi.video, res.patch);
+	showAdvancedVideo.value = true;
+	showCmdPreview.value = true;
+	runAutoCorrectionForCurrentWorkflow();
+	replayInteractionPulse();
+	Popup({ message: studioText.value.powerTools.importCliSuccess(res.recognizedFields.length), level: 1 });
+	showCliImportBox.value = false;
+	cliImportInput.value = '';
+};
+
+const runConcatSelected = async () => {
+	const server = appStore.currentServer;
+	if (!server || selectedLocalVideoPaths.value.length < 2 || powerToolBusy.value) return;
+	powerToolBusy.value = true;
+	try {
+		const res = await server.bridge.concatMediaFiles({ inputs: selectedLocalVideoPaths.value });
+		Popup({ message: studioText.value.powerTools.concatSuccess(res.mode, res.outputPath), level: 1 });
+		nodeBridge.revealInFolder(res.outputPath);
+	} catch (err: any) {
+		Popup({ message: err?.message || String(err), level: 3 });
+	} finally {
+		powerToolBusy.value = false;
+	}
+};
+
+const runExtractSubtitles = async () => {
+	const server = appStore.currentServer;
+	if (!server || !firstTaskInputPath.value || powerToolBusy.value) return;
+	powerToolBusy.value = true;
+	try {
+		const res = await server.bridge.extractEmbeddedSubtitles({
+			taskId: selectedTaskId.value,
+			filePath: firstTaskInputPath.value,
+		});
+		if (!res.extracted.length) {
+			Popup({ message: studioText.value.powerTools.extractSubsNone, level: 0 });
+		} else {
+			Popup({ message: studioText.value.powerTools.extractSubsSuccess(res.extracted.length), level: 1 });
+			nodeBridge.revealInFolder(res.extracted[0].outputPath);
+		}
+	} catch (err: any) {
+		Popup({ message: err?.message || String(err), level: 3 });
+	} finally {
+		powerToolBusy.value = false;
+	}
+};
+
+const runContactSheet = async () => {
+	const server = appStore.currentServer;
+	if (!server || !firstTaskInputPath.value || powerToolBusy.value) return;
+	powerToolBusy.value = true;
+	try {
+		const res = await server.bridge.generateContactSheet({
+			taskId: selectedTaskId.value,
+			filePath: firstTaskInputPath.value,
+			cols: 4,
+			rows: 4,
+		});
+		Popup({ message: studioText.value.powerTools.contactSheetSuccess(res.outputPath), level: 1 });
+		nodeBridge.revealInFolder(res.outputPath);
+	} catch (err: any) {
+		Popup({ message: err?.message || String(err), level: 3 });
+	} finally {
+		powerToolBusy.value = false;
+	}
+};
+const handlePreviewAdjustCrf = (delta: number) => {
+	appStore.komorebi.video.rateControlMode = 'crf';
+	const cur = Number.isFinite(appStore.komorebi.video.customCrf) ? appStore.komorebi.video.customCrf! : 23;
+	appStore.komorebi.video.customCrf = Math.max(0, Math.min(51, cur + delta));
+	runAutoCorrectionForCurrentWorkflow();
+	replayInteractionPulse();
+};
+const expandedCorrectionWhy = ref<Record<string, boolean>>({});
+const highlightedFieldKey = ref('');
+let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+
+const activeSceneRationale = computed(() => glossaryPack.value.sceneWhy[appStore.komorebi.video.scene]);
+const videoPresetDiffs = computed(() => computeVideoPresetDiff(appStore.komorebi.video));
+
+const handleOpenFromWizard = (focusAdvanced?: boolean) => {
+	appStore.frontendSettings.experienceMode = 'studio';
+	if (focusAdvanced) {
+		showAdvancedVideo.value = true;
+	}
+};
+
+const handleHighlightField = (fieldKey: string) => {
+	const advancedFields = new Set([
+		'rateControlMode', 'customCrf', 'targetSizeMB', 'pixelFormat', 'keyintMode',
+		'rotate', 'playbackSpeed', 'hdrToSdr', 'deinterlace', 'audioStreamIndex',
+		'audioCodec', 'audioBitrateKbps', 'audioChannels', 'audioSampleRate',
+		'audioLoudnorm', 'subtitleMode', 'burnSubtitleMode', 'trimStart', 'trimEnd',
+		'keepMetadata', 'faststart', 'twoPass', 'deband', 'denoise', 'sharpen',
+	]);
+	if (advancedFields.has(fieldKey)) {
+		showAdvancedVideo.value = true;
+	}
+	highlightedFieldKey.value = fieldKey;
+	if (highlightTimer) clearTimeout(highlightTimer);
+	nextTick(() => {
+		const el = document.querySelector(`.komorebi-normal [data-field="${fieldKey}"]`);
+		el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+	});
+	highlightTimer = setTimeout(() => {
+		highlightedFieldKey.value = '';
+	}, 2200);
+};
+
+watch(() => appStore.frontendSettings.experienceMode, (mode) => {
+	if (mode === 'pro') {
+		showAdvancedVideo.value = true;
+		showAdvancedAudio.value = true;
+		showAdvancedRemux.value = true;
+		showCmdPreview.value = true;
+	}
+}, { immediate: true });
 </script>
 
 <template>
@@ -952,45 +1324,101 @@ watch(() => appStore.komorebi.workflow, () => {
 		<Transition name="hintPulse" mode="out-in">
 			<div class="compat-hint" :key="`${appStore.frontendSettings.language}-${selectionHint}`">{{ selectionHint }}</div>
 		</Transition>
+		<KomorebiDoctorBanner
+			:diagnostics="mediaDiagnostics"
+			:crop-rect="appStore.komorebi.workflow === 'video-compress' ? appStore.komorebi.video.cropRect : undefined"
+			:scanning-crop="scanningCrop"
+			@apply="handleDoctorApply"
+			@clear-crop="clearCropRect"
+		/>
 		<div v-if="activeCorrections.length" class="correction-banner">
 			<div class="correction-head">
 				<span>{{ tr.corrections.title(activeCorrections.length) }}</span>
 				<button class="correction-close" @click="activeCorrections = []">×</button>
 			</div>
 			<ul>
-				<li v-for="item in activeCorrections" :key="`${item.code}-${item.field}`">{{ formatCorrectionText(item) }}</li>
+				<li v-for="item in activeCorrections" :key="`${item.code}-${item.field}`">
+					<div class="correction-row">
+						<span>{{ formatCorrectionText(item) }}</span>
+						<button
+							v-if="glossaryPack.correctionWhy[item.code]"
+							type="button"
+							class="correction-why-btn"
+							@click="expandedCorrectionWhy[item.code] = !expandedCorrectionWhy[item.code]"
+						>
+							{{ expandedCorrectionWhy[item.code] ? glossaryPack.coach.hideWhy : glossaryPack.coach.whyFixed }}
+						</button>
+					</div>
+					<div v-if="expandedCorrectionWhy[item.code] && glossaryPack.correctionWhy[item.code]" class="correction-why-text">
+						💡 {{ glossaryPack.correctionWhy[item.code] }}
+					</div>
+				</li>
 			</ul>
 		</div>
-		<section v-if="appStore.komorebi.workflow === 'video-compress'" class="panel">
+		<KomorebiSimpleWizard v-if="isSimpleMode" @open-studio="handleOpenFromWizard" />
+		<section v-else-if="appStore.komorebi.workflow === 'video-compress'" class="panel">
 			<Transition name="estimatePulse" mode="out-in">
 				<div class="estimate summary" :class="{ warning: estimateVideoDisplay.isLargeGrowth }" :key="`${estimateVideoSize}-${interactionPulseKey}`">{{ estimateVideoSize }}</div>
 			</Transition>
 			<div v-if="estimateVideoDisplay.isLargeGrowth" class="estimate-warning">{{ tr.notes.sizeGrowWarning }}</div>
-			<div class="scene-hint">{{ currentVideoSceneHint }}</div>
+			<div class="scene-hint-row">
+				<div class="scene-hint">{{ currentVideoSceneHint }}</div>
+				<div class="scene-hint-actions">
+					<button
+						v-if="hasKnownInput && firstTaskInputPath"
+						type="button"
+						class="scene-why-toggle"
+						@click="showPreviewLab = true"
+					>
+						{{ studioText.previewLab.openBtn }}
+					</button>
+					<button type="button" class="scene-why-toggle" @click="showSceneWhy = !showSceneWhy">
+						{{ glossaryPack.coach.sceneWhyBtn }}
+					</button>
+				</div>
+			</div>
+			<KomorebiPreviewLab
+				v-if="showPreviewLab"
+				:task-id="selectedTaskId"
+				:file-path="firstTaskInputPath"
+				:duration-sec="mediaHints.durationSec"
+				@close="showPreviewLab = false"
+				@adjust-crf="handlePreviewAdjustCrf"
+			/>
+			<div v-if="showSceneWhy && activeSceneRationale" class="scene-why-card">
+				<div class="sw-title">{{ glossaryPack.coach.sceneWhyTitle }} — {{ activeSceneRationale.summary }}</div>
+				<ul>
+					<li v-for="(pt, idx) in activeSceneRationale.techPoints" :key="idx">{{ pt }}</li>
+				</ul>
+			</div>
+			<div v-if="videoPresetDiffs.length" class="preset-diff-bar">
+				<span class="diff-prefix">{{ glossaryPack.coach.diffPrefix((tr.scenes as Record<string, string>)[appStore.komorebi.video.scene] || appStore.komorebi.video.scene, videoPresetDiffs.length) }}</span>
+				<span v-for="d in videoPresetDiffs.slice(0, 6)" :key="d.field" class="diff-pill">{{ d.field }}: {{ d.from }} → {{ d.to }}</span>
+			</div>
 			<div class="grid">
-				<label>
-					<span>{{ tr.fields.scene }}</span>
+				<label data-field="scene" :class="{ 'xray-highlight': highlightedFieldKey === 'scene' }">
+					<span>{{ tr.fields.scene }}<KomorebiParamCoach param-key="scene" /></span>
 					<select :value="appStore.komorebi.video.scene" @change="handleVideoSceneChange">
 						<option v-for="item in komorebiVideoSceneCatalog" :key="item.value" :value="item.value">
 							{{ (tr.scenes as Record<string, string>)[item.value] || item.value }}
 						</option>
 					</select>
 				</label>
-				<label>
-					<span>{{ tr.fields.encoder }}</span>
+				<label data-field="codec" :class="{ 'xray-highlight': highlightedFieldKey === 'codec' }">
+					<span>{{ tr.fields.encoder }}<KomorebiParamCoach param-key="codec" /></span>
 					<select v-model="appStore.komorebi.video.codec" :disabled="isGifVideoContainer" @change="replayInteractionPulse">
 						<option v-for="item in videoCodecSelectOptions" :key="item.value" :value="item.value" :disabled="item.disabled">{{ item.label }}</option>
 					</select>
 				</label>
-				<label :class="{ disabled: !isHardwareEncoderSupported }">
-					<span>{{ tr.fields.hardwareEncoder }}</span>
+				<label data-field="hardwareEncoder" :class="{ disabled: !isHardwareEncoderSupported, 'xray-highlight': highlightedFieldKey === 'hardwareEncoder' }">
+					<span>{{ tr.fields.hardwareEncoder }}<KomorebiParamCoach param-key="hardwareEncoder" /></span>
 					<select v-model="appStore.komorebi.video.hardwareEncoder" :disabled="!isHardwareEncoderSupported" @change="replayInteractionPulse">
 						<option v-for="item in hardwareEncoderOptions" :key="item.value" :value="item.value" :disabled="item.disabled">{{ item.label }}</option>
 					</select>
 					<span v-if="currentTaskCpuFallback" class="cpu-fallback-note">{{ tr.notes.cpuFallback }}</span>
 				</label>
-				<label>
-					<span>{{ tr.fields.quality }}</span>
+				<label data-field="quality" :class="{ 'xray-highlight': highlightedFieldKey === 'quality' }">
+					<span>{{ tr.fields.quality }}<KomorebiParamCoach param-key="quality" /></span>
 					<select v-model.number="appStore.komorebi.video.quality" @change="replayInteractionPulse">
 						<option :value="1">{{ tr.options.qualityHigh }}</option>
 						<option :value="2">{{ tr.options.qualityBalanced }}</option>
@@ -998,7 +1426,7 @@ watch(() => appStore.komorebi.workflow, () => {
 						<option :value="4">{{ tr.options.qualityTiny }}</option>
 					</select>
 				</label>
-				<label>
+				<label data-field="container" :class="{ 'xray-highlight': highlightedFieldKey === 'container' }">
 					<span>{{ tr.fields.container }}</span>
 					<select v-model="appStore.komorebi.video.container" @change="replayInteractionPulse">
 						<option v-for="item in videoContainerOptions" :key="item.value" :value="item.value" :disabled="item.disabled">{{ item.label }}</option>
@@ -1065,28 +1493,68 @@ watch(() => appStore.komorebi.workflow, () => {
 			</div>
 
 			<div v-if="showAdvancedVideo" class="advanced-panel grid">
-				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
-					<span>{{ tr.advanced.rateControl }}</span>
+				<label data-field="rateControlMode" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'rateControlMode' }">
+					<span>{{ tr.advanced.rateControl }}<KomorebiParamCoach param-key="rateControlMode" /></span>
 					<select v-model="appStore.komorebi.video.rateControlMode" :disabled="isGifVideoContainer || isAmvVideoContainer" @change="runAutoCorrectionForCurrentWorkflow">
 						<option value="auto">{{ tr.advanced.rateControlAuto }}</option>
 						<option value="crf" :disabled="appStore.komorebi.video.codec === 'mpeg4'">{{ tr.advanced.rateControlCrf }}</option>
 						<option value="vbr">{{ tr.advanced.rateControlVbr }}</option>
+						<option value="target-size">{{ tr.advanced.rateControlTargetSize }}</option>
 					</select>
 				</label>
-				<label v-if="appStore.komorebi.video.rateControlMode === 'crf'" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
-					<span>{{ tr.advanced.customCrf }}</span>
+				<label v-if="appStore.komorebi.video.rateControlMode === 'crf'" data-field="customCrf" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'customCrf' }">
+					<span>{{ tr.advanced.customCrf }}<KomorebiParamCoach param-key="customCrf" /></span>
 					<input type="number" v-model.number="appStore.komorebi.video.customCrf" min="0" max="63" placeholder="23" @blur="runAutoCorrectionForCurrentWorkflow" />
 				</label>
-				<label v-if="appStore.komorebi.video.rateControlMode === 'vbr'" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
+				<label v-if="appStore.komorebi.video.rateControlMode === 'vbr'" data-field="targetVideoBitrateKbps" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
 					<span>{{ tr.advanced.targetBitrate }}</span>
 					<input type="number" v-model.number="appStore.komorebi.video.targetVideoBitrateKbps" min="100" max="150000" step="100" placeholder="4000" @blur="runAutoCorrectionForCurrentWorkflow" />
 				</label>
-				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
-					<span>{{ tr.advanced.pixelFormat }}</span>
+				<label v-if="appStore.komorebi.video.rateControlMode === 'target-size'" data-field="targetSizeMB" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'targetSizeMB' }">
+					<span>{{ tr.advanced.targetSizeMB }}<KomorebiParamCoach param-key="targetSizeMB" /></span>
+					<div class="target-size-row">
+						<input type="number" v-model.number="appStore.komorebi.video.targetSizeMB" min="1" max="100000" step="1" placeholder="25" @blur="runAutoCorrectionForCurrentWorkflow" />
+						<div class="size-chips">
+							<button type="button" v-for="mb in [10, 25, 50, 100]" :key="mb" @click="() => { appStore.komorebi.video.targetSizeMB = mb; runAutoCorrectionForCurrentWorkflow(); }">{{ mb }}M</button>
+						</div>
+					</div>
+				</label>
+				<label data-field="pixelFormat" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'pixelFormat' }">
+					<span>{{ tr.advanced.pixelFormat }}<KomorebiParamCoach param-key="pixelFormat" /></span>
 					<select v-model="appStore.komorebi.video.pixelFormat" :disabled="isGifVideoContainer || isAmvVideoContainer">
 						<option value="auto">{{ tr.advanced.pixelFormatAuto }}</option>
 						<option value="8bit">{{ tr.advanced.pixelFormat8bit }}</option>
 						<option value="10bit">{{ tr.advanced.pixelFormat10bit }}</option>
+					</select>
+				</label>
+				<label data-field="rotate" :class="{ disabled: isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'rotate' }">
+					<span>{{ tr.advanced.rotate }}</span>
+					<select v-model="appStore.komorebi.video.rotate" :disabled="isAmvVideoContainer">
+						<option value="none">{{ tr.advanced.rotateNone }}</option>
+						<option value="90">{{ tr.advanced.rotate90 }}</option>
+						<option value="180">{{ tr.advanced.rotate180 }}</option>
+						<option value="270">{{ tr.advanced.rotate270 }}</option>
+					</select>
+				</label>
+				<label :class="{ disabled: isAmvVideoContainer }">
+					<span>{{ tr.advanced.flip }}</span>
+					<select v-model="appStore.komorebi.video.flip" :disabled="isAmvVideoContainer">
+						<option value="none">{{ tr.advanced.flipNone }}</option>
+						<option value="hflip">{{ tr.advanced.flipH }}</option>
+						<option value="vflip">{{ tr.advanced.flipV }}</option>
+					</select>
+				</label>
+				<label data-field="playbackSpeed" :class="{ disabled: isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'playbackSpeed' }">
+					<span>{{ tr.advanced.playbackSpeed }}<KomorebiParamCoach param-key="playbackSpeed" /></span>
+					<select v-model.number="appStore.komorebi.video.playbackSpeed" :disabled="isAmvVideoContainer" @change="runAutoCorrectionForCurrentWorkflow">
+						<option :value="0.5">0.5×</option>
+						<option :value="0.75">0.75×</option>
+						<option :value="1">1.0×</option>
+						<option :value="1.25">1.25×</option>
+						<option :value="1.5">1.5×</option>
+						<option :value="2">2.0×</option>
+						<option :value="3">3.0×</option>
+						<option :value="4">4.0×</option>
 					</select>
 				</label>
 				<label>
@@ -1105,13 +1573,23 @@ watch(() => appStore.komorebi.workflow, () => {
 					<span>{{ tr.advanced.customHeight }}</span>
 					<input type="number" v-model.number="appStore.komorebi.video.customHeight" min="16" max="4320" step="2" placeholder="1080" @blur="runAutoCorrectionForCurrentWorkflow" />
 				</label>
-				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
-					<span>{{ tr.advanced.keyintMode }}</span>
+				<label data-field="keyintMode" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'keyintMode' }">
+					<span>{{ tr.advanced.keyintMode }}<KomorebiParamCoach param-key="keyintMode" /></span>
 					<select v-model="appStore.komorebi.video.keyintMode" :disabled="isGifVideoContainer || isAmvVideoContainer">
 						<option value="auto">{{ tr.advanced.keyintAuto }}</option>
 						<option value="short">{{ tr.advanced.keyintShort }}</option>
 						<option value="standard">{{ tr.advanced.keyintStandard }}</option>
 						<option value="long">{{ tr.advanced.keyintLong }}</option>
+					</select>
+				</label>
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource !== 'source' }">
+					<span>{{ tr.advanced.audioStream }}</span>
+					<select v-model="appStore.komorebi.video.audioStreamIndex" :disabled="isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource !== 'source'">
+						<option value="auto">{{ tr.advanced.audioStreamAuto }}</option>
+						<option value="all">{{ studioText.proFilters.audioStreamAll }}</option>
+						<option v-for="stream in detectedAudioStreams" :key="stream.index" :value="stream.index">{{ stream.label }}</option>
+						<option v-if="!detectedAudioStreams.length" :value="0">#0</option>
+						<option v-if="!detectedAudioStreams.length" :value="1">#1</option>
 					</select>
 				</label>
 				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' }">
@@ -1164,6 +1642,29 @@ watch(() => appStore.komorebi.workflow, () => {
 						<option value="none">{{ tr.advanced.subtitleNone }}</option>
 					</select>
 				</label>
+				<label :class="{ disabled: isAmvVideoContainer }">
+					<span>{{ tr.advanced.burnSubtitle }}</span>
+					<select v-model="appStore.komorebi.video.burnSubtitleMode" :disabled="isAmvVideoContainer">
+						<option value="none">{{ tr.advanced.burnSubtitleNone }}</option>
+						<option value="embedded">{{ tr.advanced.burnSubtitleEmbedded }}</option>
+						<option value="external">{{ tr.advanced.burnSubtitleExternal }}</option>
+					</select>
+				</label>
+				<label v-if="appStore.komorebi.video.burnSubtitleMode === 'embedded'">
+					<span>{{ tr.advanced.embeddedSubtitleIdx }}</span>
+					<select v-model.number="appStore.komorebi.video.embeddedSubtitleIndex">
+						<option v-for="sub in detectedSubtitleStreams" :key="sub.index" :value="sub.index">{{ sub.label }}</option>
+						<option v-if="!detectedSubtitleStreams.length" :value="0">#0</option>
+						<option v-if="!detectedSubtitleStreams.length" :value="1">#1</option>
+					</select>
+				</label>
+				<label v-if="appStore.komorebi.video.burnSubtitleMode === 'external'">
+					<span>{{ tr.advanced.externalSubtitlePath }}</span>
+					<div class="path-row">
+						<input v-model="appStore.komorebi.video.externalSubtitlePath" placeholder="C:/Subtitles/movie.ass" @blur="runAutoCorrectionForCurrentWorkflow" />
+						<button type="button" @click="chooseExternalSubtitle">{{ tr.actions.choose }}</button>
+					</div>
+				</label>
 				<label>
 					<span>{{ tr.advanced.trimStart }}</span>
 					<input v-model="appStore.komorebi.video.trimStart" :placeholder="tr.advanced.trimPlaceholder" @blur="runAutoCorrectionForCurrentWorkflow" />
@@ -1176,9 +1677,87 @@ watch(() => appStore.komorebi.workflow, () => {
 					<span>{{ tr.advanced.extraFfmpegArgs }}</span>
 					<input v-model="appStore.komorebi.video.extraFfmpegArgs" :placeholder="tr.advanced.extraArgsPlaceholder" @blur="runAutoCorrectionForCurrentWorkflow" />
 				</label>
+				<label data-field="deband" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'deband' }">
+					<span>{{ studioText.proFilters.deband }}<KomorebiParamCoach param-key="deband" /></span>
+					<select v-model="appStore.komorebi.video.debandMode" :disabled="isGifVideoContainer || isAmvVideoContainer">
+						<option :value="undefined">{{ studioText.proFilters.strengthNone }}</option>
+						<option value="light">{{ studioText.proFilters.strengthLight }}</option>
+						<option value="strong">{{ studioText.proFilters.strengthStrong }}</option>
+					</select>
+				</label>
+				<label data-field="denoise" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'denoise' }">
+					<span>{{ studioText.proFilters.denoise }}<KomorebiParamCoach param-key="denoise" /></span>
+					<select v-model="appStore.komorebi.video.denoiseMode" :disabled="isGifVideoContainer || isAmvVideoContainer">
+						<option :value="undefined">{{ studioText.proFilters.strengthNone }}</option>
+						<option value="light">{{ studioText.proFilters.strengthLight }}</option>
+						<option value="strong">{{ studioText.proFilters.strengthStrong }}</option>
+					</select>
+				</label>
+				<label data-field="sharpen" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'sharpen' }">
+					<span>{{ studioText.proFilters.sharpen }}<KomorebiParamCoach param-key="sharpen" /></span>
+					<select v-model="appStore.komorebi.video.sharpenMode" :disabled="isGifVideoContainer || isAmvVideoContainer">
+						<option :value="undefined">{{ studioText.proFilters.strengthNone }}</option>
+						<option value="light">{{ studioText.proFilters.strengthLight }}</option>
+						<option value="strong">{{ studioText.proFilters.strengthStrong }}</option>
+					</select>
+				</label>
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
+					<span>{{ studioText.proFilters.watermarkMode }}</span>
+					<select v-model="watermarkModeModel" :disabled="isGifVideoContainer || isAmvVideoContainer">
+						<option value="none">{{ studioText.proFilters.wmNone }}</option>
+						<option value="text">{{ studioText.proFilters.wmText }}</option>
+						<option value="image">{{ studioText.proFilters.wmImage }}</option>
+						<option value="blur">{{ studioText.proFilters.wmBlur }}</option>
+					</select>
+				</label>
+				<label v-if="watermarkModeModel === 'text' && appStore.komorebi.video.watermark">
+					<span>{{ studioText.proFilters.wmTextInput }}</span>
+					<input v-model="appStore.komorebi.video.watermark.text" placeholder="Komorebi" />
+				</label>
+				<label v-if="watermarkModeModel === 'image' && appStore.komorebi.video.watermark">
+					<span>{{ studioText.proFilters.wmImagePath }}</span>
+					<div class="path-row">
+						<input v-model="appStore.komorebi.video.watermark.imagePath" placeholder="C:/logo.png" />
+						<button type="button" @click="chooseWatermarkImage">{{ tr.actions.choose }}</button>
+					</div>
+				</label>
+				<label v-if="(watermarkModeModel === 'text' || watermarkModeModel === 'image') && appStore.komorebi.video.watermark">
+					<span>{{ studioText.proFilters.wmPosition }}</span>
+					<select v-model="appStore.komorebi.video.watermark.position">
+						<option value="bottom-right">{{ studioText.proFilters.posBottomRight }}</option>
+						<option value="bottom-left">{{ studioText.proFilters.posBottomLeft }}</option>
+						<option value="top-right">{{ studioText.proFilters.posTopRight }}</option>
+						<option value="top-left">{{ studioText.proFilters.posTopLeft }}</option>
+						<option value="center">{{ studioText.proFilters.posCenter }}</option>
+					</select>
+				</label>
+				<label v-if="watermarkModeModel === 'blur'">
+					<span>{{ studioText.proFilters.wmBlurArea }}</span>
+					<input v-model="blurRectInput" placeholder="200:80:40:40" />
+				</label>
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' }">
+					<span>{{ studioText.proFilters.audioOffsetMs }}</span>
+					<input type="number" v-model.number="appStore.komorebi.video.audioOffsetMs" min="-5000" max="5000" step="50" placeholder="0" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' }">
+					<span>{{ studioText.proFilters.audioFadeSec }}</span>
+					<input type="number" v-model.number="appStore.komorebi.video.audioFadeSec" min="0" max="15" step="0.5" placeholder="0" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label data-field="twoPass" class="check" :class="{ disabled: !(appStore.komorebi.video.rateControlMode === 'vbr' || appStore.komorebi.video.rateControlMode === 'target-size') || isGifVideoContainer || isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'twoPass' }">
+					<input type="checkbox" v-model="appStore.komorebi.video.twoPass" :disabled="!(appStore.komorebi.video.rateControlMode === 'vbr' || appStore.komorebi.video.rateControlMode === 'target-size') || isGifVideoContainer || isAmvVideoContainer" @change="runAutoCorrectionForCurrentWorkflow" />
+					<span>{{ studioText.proFilters.twoPass }}<KomorebiParamCoach param-key="twoPass" /></span>
+				</label>
+				<label class="check" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' }">
+					<input type="checkbox" v-model="appStore.komorebi.video.audioDenoise" :disabled="isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none'" @change="runAutoCorrectionForCurrentWorkflow" />
+					<span>{{ studioText.proFilters.audioDenoise }}</span>
+				</label>
+				<label class="check" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' }">
+					<input type="checkbox" v-model="appStore.komorebi.video.audioTrimSilence" :disabled="isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none'" @change="runAutoCorrectionForCurrentWorkflow" />
+					<span>{{ studioText.proFilters.audioTrimSilence }}</span>
+				</label>
 				<label class="check" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
 					<input type="checkbox" v-model="appStore.komorebi.video.hdrToSdr" :disabled="isGifVideoContainer || isAmvVideoContainer" />
-					<span>{{ tr.advanced.hdrToSdr }}</span>
+					<span>{{ tr.advanced.hdrToSdr }}<KomorebiParamCoach param-key="hdrToSdr" /></span>
 				</label>
 				<label class="check" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
 					<input type="checkbox" v-model="appStore.komorebi.video.deinterlace" :disabled="isGifVideoContainer || isAmvVideoContainer" />
@@ -1196,6 +1775,62 @@ watch(() => appStore.komorebi.workflow, () => {
 					<input type="checkbox" v-model="appStore.komorebi.video.faststart" :disabled="!['mp4', 'm4v', 'mov'].includes(appStore.komorebi.video.container)" />
 					<span>{{ tr.advanced.faststart }}</span>
 				</label>
+			</div>
+
+			<div v-if="showAdvancedVideo" class="cmd-preview-box">
+				<div class="cmd-preview-bar">
+					<button type="button" class="advanced-reset" @click="showCmdPreview = !showCmdPreview">
+						{{ showCmdPreview ? tr.advanced.previewCmdHide : tr.advanced.previewCmdShow }}
+					</button>
+					<button v-if="showCmdPreview && previewCommandText" type="button" class="advanced-reset" @click="copyPreviewCommand">
+						{{ tr.advanced.copyCmd }}
+					</button>
+					<button type="button" class="advanced-reset" @click="showCliImportBox = !showCliImportBox">
+						{{ studioText.powerTools.importCliBtn }}
+					</button>
+					<button
+						v-if="selectedLocalVideoPaths.length >= 2"
+						type="button"
+						class="advanced-reset"
+						:disabled="powerToolBusy"
+						@click="runConcatSelected"
+					>
+						{{ powerToolBusy ? studioText.powerTools.busyWorking : studioText.powerTools.concatBtn(selectedLocalVideoPaths.length) }}
+					</button>
+					<button
+						v-if="hasKnownInput && firstTaskInputPath"
+						type="button"
+						class="advanced-reset"
+						:disabled="powerToolBusy"
+						@click="runExtractSubtitles"
+					>
+						{{ studioText.powerTools.extractSubsBtn }}
+					</button>
+					<button
+						v-if="hasKnownInput && firstTaskInputPath"
+						type="button"
+						class="advanced-reset"
+						:disabled="powerToolBusy"
+						@click="runContactSheet"
+					>
+						{{ studioText.powerTools.contactSheetBtn }}
+					</button>
+				</div>
+				<div v-if="showCliImportBox" class="cli-import-box">
+					<input
+						v-model="cliImportInput"
+						:placeholder="studioText.powerTools.importCliPrompt"
+						@keydown.enter="applyImportedCli"
+					/>
+					<button type="button" class="advanced-reset" @click="applyImportedCli">✓</button>
+				</div>
+				<KomorebiCommandXRay
+					v-if="showCmdPreview && previewCommandArgs.length"
+					:args="previewCommandArgs"
+					:full-command-text="previewCommandText"
+					@highlight-field="handleHighlightField"
+					@copy="copyPreviewCommand"
+				/>
 			</div>
 		</section>
 
@@ -1724,6 +2359,52 @@ watch(() => appStore.komorebi.workflow, () => {
 		background: hwb(var(--bg96) / 0.55);
 		border: 1px solid hwb(var(--bg90) / 0.5);
 	}
+	.target-size-row {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		.size-chips {
+			display: flex;
+			gap: 4px;
+			button {
+				flex: 1;
+				height: 22px;
+				border-radius: 5px;
+				border: 1px solid hwb(var(--primaryColor) / 0.28);
+				background: hwb(var(--primaryColor) / 0.08);
+				color: hwb(var(--primaryColor));
+				font-size: 11px;
+				cursor: pointer;
+				&:hover {
+					background: hwb(var(--primaryColor) / 0.16);
+				}
+			}
+		}
+	}
+	.cmd-preview-box {
+		margin-top: 10px;
+		text-align: left;
+		.cmd-preview-bar {
+			display: flex;
+			align-items: center;
+			gap: 8px;
+		}
+		.cmd-preview-code {
+			margin: 8px 0 0;
+			padding: 10px 12px;
+			border-radius: 6px;
+			background: hwb(var(--bg95) / 0.9);
+			border: 1px solid hwb(var(--bg85) / 0.7);
+			font-family: Consolas, monospace;
+			font-size: 11.5px;
+			line-height: 1.5;
+			white-space: pre-wrap;
+			word-break: break-all;
+			max-height: 140px;
+			overflow: auto;
+			user-select: text;
+		}
+	}
 	.actions {
 		max-width: 1120px;
 		margin: 16px auto 0;
@@ -1774,6 +2455,116 @@ watch(() => appStore.komorebi.workflow, () => {
 	.estimatePulse-leave-to {
 		opacity: 0;
 		transform: translateY(3px);
+	}
+	.scene-hint-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		flex-wrap: wrap;
+	}
+	.scene-hint-actions {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		flex-wrap: wrap;
+	}
+	.scene-why-toggle {
+		border: 1px solid hwb(var(--primaryColor) / 0.3);
+		background: hwb(var(--primaryColor) / 0.08);
+		color: hwb(var(--primaryColor));
+		border-radius: 999px;
+		padding: 2px 10px;
+		font-size: 11.5px;
+		cursor: pointer;
+		&:hover {
+			background: hwb(var(--primaryColor) / 0.16);
+		}
+	}
+	.scene-why-card {
+		margin-top: 6px;
+		margin-bottom: 8px;
+		padding: 8px 11px;
+		border-radius: 8px;
+		background: hwb(var(--bg96) / 0.85);
+		border-left: 3px solid hwb(var(--primaryColor));
+		font-size: 11.5px;
+		color: var(--33);
+		.sw-title {
+			font-weight: 700;
+			color: var(--22);
+			margin-bottom: 4px;
+		}
+		ul {
+			margin: 0;
+			padding-left: 16px;
+			line-height: 1.5;
+		}
+	}
+	.preset-diff-bar {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 5px;
+		margin: 4px 0 8px;
+		font-size: 11px;
+		.diff-prefix {
+			color: var(--66);
+		}
+		.diff-pill {
+			padding: 1px 6px;
+			border-radius: 5px;
+			background: hwb(var(--primaryColor) / 0.1);
+			color: hwb(var(--primaryColor));
+			font-family: Consolas, monospace;
+		}
+	}
+	.correction-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+	}
+	.correction-why-btn {
+		border: none;
+		background: transparent;
+		color: hwb(var(--primaryColor));
+		font-size: 11px;
+		cursor: pointer;
+		text-decoration: underline;
+		flex: 0 0 auto;
+	}
+	.correction-why-text {
+		margin-top: 3px;
+		padding: 4px 7px;
+		border-radius: 5px;
+		background: hwb(var(--bg100) / 0.65);
+		color: var(--44);
+		font-size: 11px;
+		line-height: 1.45;
+	}
+	.cli-import-box {
+		display: flex;
+		gap: 6px;
+		margin-top: 6px;
+		input {
+			flex: 1 1 auto;
+			height: 28px;
+			padding: 0 8px;
+			border-radius: 6px;
+			border: 1px solid hwb(var(--primaryColor) / 0.35);
+			background: hwb(var(--bg100));
+			color: var(--22);
+			font-family: Consolas, monospace;
+			font-size: 11.5px;
+		}
+	}
+	label.xray-highlight {
+		border-radius: 8px;
+		box-shadow: 0 0 0 2px hwb(var(--primaryColor)), 0 0 12px hwb(var(--primaryColor) / 0.35);
+		background: hwb(var(--primaryColor) / 0.08);
+		padding: 4px;
+		transition: box-shadow 0.2s ease, background 0.2s ease;
 	}
 	@keyframes panelSettle {
 		from {

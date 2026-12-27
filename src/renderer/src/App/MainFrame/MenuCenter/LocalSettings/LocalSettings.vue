@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import RadioList, { Props as RadioListProps } from '@renderer/components/RadioList/RadioList.vue';
 import { useTooltip } from '@renderer/common/tooltipUtil';
 import i11n, { languageOptions } from '@common/i11n/i11n';
+import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
+import nodeBridge from '@renderer/bridges/nodeBridge';
+import Popup from '@renderer/components/Popup/Popup';
 
 const appStore = useAppStore();
 
@@ -38,6 +41,20 @@ const autoCheckUpdateList = computed<RadioListProps['list']>(() => [
 	{ value: true, caption: tr.value.autoCheckUpdateOn },
 	{ value: false, caption: tr.value.autoCheckUpdateOff },
 ]);
+const concurrencyList: RadioListProps['list'] = [
+	{ value: 1, caption: '1' },
+	{ value: 2, caption: '2' },
+	{ value: 3, caption: '3' },
+	{ value: 4, caption: '4' },
+];
+const preserveUnfinishedList = computed<RadioListProps['list']>(() => [
+	{ value: true, caption: tr.value.preserveUnfinishedOn },
+	{ value: false, caption: tr.value.preserveUnfinishedOff },
+]);
+const detectedGpuText = computed(() => {
+	const list = appStore.currentServer?.data.ffmpegInfo?.availableHardwareEncoders || [];
+	return list.length ? list.join(', ') : tr.value.noGpuDetected;
+});
 
 const updaterStatusText = computed(() => {
 	const u = appStore.updater;
@@ -54,6 +71,80 @@ const handleSettingChange = (key: keyof typeof appStore.frontendSettings, value:
 	(appStore.frontendSettings[key] as any) = value;
 	appStore.applyFrontendSettings(true);
 };
+
+interface UiWatchRule {
+	id: string;
+	enabled: boolean;
+	watchDir: string;
+	outputDir: string;
+	workflow: 'video-compress';
+	profileName?: string;
+	videoPreset?: Record<string, any>;
+	stableSeconds?: number;
+}
+
+const wfText = computed(() => getKomorebiStudioText(appStore.frontendSettings.language).watchFolder);
+const watchRules = ref<UiWatchRule[]>([]);
+const watchSaving = ref(false);
+
+const loadWatchFolders = async () => {
+	try {
+		const res = await appStore.currentServer?.bridge.getWatchFolders();
+		if (Array.isArray(res?.rules)) {
+			watchRules.value = res.rules;
+		}
+	} catch {}
+};
+
+const addWatchRule = () => {
+	if (watchRules.value.length >= 5) return;
+	watchRules.value.push({
+		id: `wf-${Date.now()}`,
+		enabled: false,
+		watchDir: '',
+		outputDir: '',
+		workflow: 'video-compress',
+		stableSeconds: 3,
+	});
+};
+
+const pickWatchDir = async (rule: UiWatchRule, field: 'watchDir' | 'outputDir') => {
+	const picked = await nodeBridge.openFileDialog({ properties: ['openDirectory'] });
+	if (picked?.[0]) {
+		rule[field] = picked[0];
+	}
+};
+
+const saveWatchRules = async () => {
+	const server = appStore.currentServer;
+	if (!server || watchSaving.value) return;
+	watchSaving.value = true;
+	try {
+		const payload = watchRules.value.map((r) => {
+			const matchedProfile = appStore.komorebiProfiles.find((p) => p.name === r.profileName && p.workflow === 'video-compress');
+			return {
+				...r,
+				videoPreset: matchedProfile ? matchedProfile.preset : appStore.komorebi.video,
+			};
+		});
+		const res = await server.bridge.setWatchFolders(payload);
+		watchRules.value = res.rules || payload;
+		Popup({ message: wfText.value.saved, level: 1 });
+	} catch (err: any) {
+		Popup({ message: err?.message || wfText.value.sameDirError, level: 3 });
+	} finally {
+		watchSaving.value = false;
+	}
+};
+
+const removeWatchRule = async (idx: number) => {
+	watchRules.value.splice(idx, 1);
+	await saveWatchRules();
+};
+
+onMounted(() => {
+	void loadWatchFolders();
+});
 </script>
 
 <template>
@@ -71,6 +162,43 @@ const handleSettingChange = (key: keyof typeof appStore.frontendSettings, value:
 			<RadioList v-bind="useTooltip(tr.useVirtualTaskListDesc, 't')" :list="useVirtualTaskListList" :value="appStore.frontendSettings.useVirtualTaskList" @change="(value) => handleSettingChange('useVirtualTaskList', value)" />
 			<span>{{ tr.autoCheckUpdate }}</span>
 			<RadioList :list="autoCheckUpdateList" :value="appStore.frontendSettings.autoCheckUpdate" @change="(value) => handleSettingChange('autoCheckUpdate', value)" />
+			<span>{{ tr.maxConcurrency }}</span>
+			<RadioList :list="concurrencyList" :value="appStore.serviceSettings.maxThreads" @change="(value) => appStore.updateServiceSettings({ maxThreads: value })" />
+			<span>{{ tr.preserveUnfinished }}</span>
+			<RadioList :list="preserveUnfinishedList" :value="appStore.serviceSettings.preserveUnfinishedTasks" @change="(value) => appStore.updateServiceSettings({ preserveUnfinishedTasks: value })" />
+			<span>{{ tr.postQueueAction }}</span>
+			<select
+				class="settingSelect"
+				:value="appStore.frontendSettings.postQueueAction"
+				@change="(e) => handleSettingChange('postQueueAction', (e.target as HTMLSelectElement).value)"
+			>
+				<option value="none">{{ tr.postQueueNone }}</option>
+				<option value="notify">{{ tr.postQueueNotify }}</option>
+				<option value="open-output">{{ tr.postQueueOpenOutput }}</option>
+				<option value="sleep">{{ tr.postQueueSleep }}</option>
+				<option value="shutdown">{{ tr.postQueueShutdown }}</option>
+			</select>
+			<span>{{ tr.gpuEncoders }}</span>
+			<div class="updateRow">
+				<button
+					class="updateBtn"
+					:disabled="appStore.serviceSettings.reprobingGpu"
+					@click="appStore.reprobeLocalHardware()"
+				>
+					{{ appStore.serviceSettings.reprobingGpu ? tr.reprobingGpu : tr.reprobeGpu }}
+				</button>
+				<span class="updateStatus">{{ detectedGpuText }}</span>
+			</div>
+			<span>{{ tr.updateMirror }}</span>
+			<div class="mirrorBox">
+				<input
+					class="settingInput"
+					:value="appStore.frontendSettings.updateMirrorPrefix"
+					:placeholder="tr.updateMirrorPlaceholder"
+					@change="(e) => handleSettingChange('updateMirrorPrefix', (e.target as HTMLInputElement).value.trim())"
+				/>
+				<span class="mirrorHint">{{ tr.updateMirrorHint }}</span>
+			</div>
 			<span>{{ tr.softwareUpdate }}</span>
 			<div class="updateRow">
 				<button
@@ -81,6 +209,42 @@ const handleSettingChange = (key: keyof typeof appStore.frontendSettings, value:
 					{{ appStore.updater.status === 'available' || appStore.updater.status === 'downloaded' ? trUpdater.downloadBtn : trUpdater.checkNow }}
 				</button>
 				<span class="updateStatus">{{ updaterStatusText }}</span>
+			</div>
+			<span>{{ wfText.title }}</span>
+			<div class="watchFolderBox">
+				<div class="mirrorHint">{{ wfText.desc }}</div>
+				<div v-if="!watchRules.length" class="mirrorHint">{{ wfText.empty }}</div>
+				<div v-for="(rule, idx) in watchRules" :key="rule.id" class="wfRuleCard">
+					<div class="wfRow">
+						<label class="wfCheck">
+							<input type="checkbox" v-model="rule.enabled" />
+							<span>{{ wfText.enabled }}</span>
+						</label>
+						<select class="settingSelect wfProfile" v-model="rule.profileName">
+							<option :value="undefined">{{ wfText.defaultProfile }}</option>
+							<option
+								v-for="prof in appStore.komorebiProfiles.filter((p) => p.workflow === 'video-compress')"
+								:key="prof.id"
+								:value="prof.name"
+							>
+								{{ prof.name }}
+							</option>
+						</select>
+						<button type="button" class="updateBtn" @click="removeWatchRule(idx)">{{ wfText.remove }}</button>
+					</div>
+					<div class="wfPathRow">
+						<input class="settingInput" v-model="rule.watchDir" :placeholder="wfText.watchDir" />
+						<button type="button" class="updateBtn" @click="pickWatchDir(rule, 'watchDir')">{{ wfText.choose }}</button>
+					</div>
+					<div class="wfPathRow">
+						<input class="settingInput" v-model="rule.outputDir" :placeholder="wfText.outputDir" />
+						<button type="button" class="updateBtn" @click="pickWatchDir(rule, 'outputDir')">{{ wfText.choose }}</button>
+					</div>
+				</div>
+				<div class="updateRow">
+					<button type="button" class="updateBtn" :disabled="watchRules.length >= 5" @click="addWatchRule">{{ wfText.addRule }}</button>
+					<button v-if="watchRules.length" type="button" class="updateBtn" :disabled="watchSaving" @click="saveWatchRules">✓</button>
+				</div>
 			</div>
 		</div>
 	</div>
@@ -130,6 +294,56 @@ const handleSettingChange = (key: keyof typeof appStore.frontendSettings, value:
 			.updateStatus {
 				font-size: 13px;
 				color: var(--66);
+			}
+			.settingSelect, .settingInput {
+				height: 30px;
+				max-width: 360px;
+				width: 100%;
+				box-sizing: border-box;
+				padding: 0 10px;
+				border-radius: 6px;
+				border: 1px solid hwb(var(--bg85) / 0.8);
+				background: hwb(var(--bg100) / 0.9);
+				color: var(--33);
+				font-size: 13px;
+				outline: none;
+			}
+			.mirrorBox {
+				display: flex;
+				flex-direction: column;
+				gap: 4px;
+			}
+			.mirrorHint {
+				font-size: 11.5px;
+				color: var(--66);
+			}
+			.watchFolderBox {
+				display: flex;
+				flex-direction: column;
+				gap: 8px;
+			}
+			.wfRuleCard {
+				display: flex;
+				flex-direction: column;
+				gap: 6px;
+				padding: 8px 10px;
+				border-radius: 8px;
+				background: hwb(var(--bg95) / 0.8);
+				border: 1px solid hwb(var(--bg88) / 0.7);
+			}
+			.wfRow, .wfPathRow {
+				display: flex;
+				align-items: center;
+				gap: 8px;
+			}
+			.wfCheck {
+				display: flex;
+				align-items: center;
+				gap: 4px;
+				font-size: 12.5px;
+			}
+			.wfProfile {
+				flex: 1 1 auto;
 			}
 		}
 	}

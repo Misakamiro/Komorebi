@@ -54,6 +54,45 @@ export interface I11n {
 			autoCheckUpdateOn: string;
 			autoCheckUpdateOff: string;
 			softwareUpdate: string;
+			updateMirror: string;
+			updateMirrorPlaceholder: string;
+			updateMirrorHint: string;
+			maxConcurrency: string;
+			preserveUnfinished: string;
+			preserveUnfinishedOn: string;
+			preserveUnfinishedOff: string;
+			postQueueAction: string;
+			postQueueNone: string;
+			postQueueNotify: string;
+			postQueueOpenOutput: string;
+			postQueueSleep: string;
+			postQueueShutdown: string;
+			gpuEncoders: string;
+			reprobeGpu: string;
+			reprobingGpu: string;
+			noGpuDetected: string;
+		},
+		queueToolbar: {
+			addFiles: string;
+			startQueue: string;
+			pauseQueue: string;
+			filterAll: string;
+			filterActive: string;
+			filterFinished: string;
+			filterError: string;
+			retryFailed: string;
+			clearFinished: string;
+			concurrencyBadge: (n: number) => string;
+			revealInFolder: string;
+			savedPct: (pct: string) => string;
+			grownPct: (pct: string) => string;
+			queueDoneTitle: string;
+			queueDoneBody: (finished: number, failed: number) => string;
+			powerCountdownTitle: (action: string) => string;
+			powerCountdownDesc: (action: string, seconds: number) => string;
+			cancelPowerAction: string;
+			sleepWord: string;
+			shutdownWord: string;
 		},
 		updater: {
 			checkNow: string;
@@ -344,12 +383,36 @@ export interface I11n {
 				rateControlAuto: string;
 				rateControlCrf: string;
 				rateControlVbr: string;
+				rateControlTargetSize: string;
+				targetSizeMB: string;
 				customCrf: string;
 				targetBitrate: string;
 				pixelFormat: string;
 				pixelFormatAuto: string;
 				pixelFormat8bit: string;
 				pixelFormat10bit: string;
+				rotate: string;
+				rotateNone: string;
+				rotate90: string;
+				rotate180: string;
+				rotate270: string;
+				flip: string;
+				flipNone: string;
+				flipH: string;
+				flipV: string;
+				playbackSpeed: string;
+				audioStream: string;
+				audioStreamAuto: string;
+				burnSubtitle: string;
+				burnSubtitleNone: string;
+				burnSubtitleEmbedded: string;
+				burnSubtitleExternal: string;
+				embeddedSubtitleIdx: string;
+				externalSubtitlePath: string;
+				previewCmdShow: string;
+				previewCmdHide: string;
+				copyCmd: string;
+				copiedCmd: string;
 				scaleMode: string;
 				scaleModePad: string;
 				scaleModeCrop: string;
@@ -415,6 +478,12 @@ export interface I11n {
 				trimEndBeforeStart: () => string;
 				extraArgsSanitized: (p: Record<string, any>) => string;
 				volumeDbClamped: (p: Record<string, any>) => string;
+				playbackSpeedClamped: (p: Record<string, any>) => string;
+				targetSizeClamped: (p: Record<string, any>) => string;
+				targetSizeLowBitrate: (p: Record<string, any>) => string;
+				hardsubUnsupported: (p: Record<string, any>) => string;
+				externalSubtitleInvalidExt: (p: Record<string, any>) => string;
+				hardsubDisablesSoftsub: () => string;
 			};
 		},
 		applicationMenu: {

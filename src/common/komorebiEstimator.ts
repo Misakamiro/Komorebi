@@ -18,7 +18,7 @@ import {
 	type KomorebiVideoPreset,
 	type KomorebiVideoScene,
 } from './komorebiPresets';
-import { parseAndValidateTrimRange } from './komorebiValidator';
+import { computeTargetSizeVideoBitrateKbps, parseAndValidateTrimRange } from './komorebiValidator';
 
 export interface KomorebiEstimateInput {
 	durationSec: number;
@@ -211,11 +211,15 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 
 	const preset = normalizeKomorebiVideoPreset(input.preset);
 	const trimRange = parseAndValidateTrimRange(preset.trimStart, preset.trimEnd, durationSec);
-	const effectiveDurationSec = trimRange.durationSec
+	const trimmedDurationSec = trimRange.durationSec
 		? Math.min(durationSec, trimRange.durationSec)
 		: trimRange.startSec !== undefined && trimRange.startSec > 0
 			? Math.max(0.1, durationSec - trimRange.startSec)
 			: durationSec;
+	const playbackSpeed = typeof preset.playbackSpeed === 'number' && Number.isFinite(preset.playbackSpeed) && preset.playbackSpeed > 0
+		? clamp(preset.playbackSpeed, 0.25, 4)
+		: 1;
+	const effectiveDurationSec = Math.max(0.1, trimmedDurationSec / playbackSpeed);
 	const safeSourceDims = parseKomorebiResolution(`${Math.round(input.sourceWidth)}x${Math.round(input.sourceHeight)}`);
 	const sourcePixels = Math.max(1, safeSourceDims.width * safeSourceDims.height);
 	const sourceTotalKbps = (sourceBytes * 8) / 1000 / durationSec;
@@ -322,7 +326,9 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 	const sourceWeight = sourceDensity < 0.65 ? 0.75 : sourceDensity > 1.65 ? 0.45 : 0.60;
 	let rawVideoKbps = sourceGuidedKbps * sourceWeight + referenceKbps * (1 - sourceWeight);
 
-	if (preset.rateControlMode === 'vbr' && typeof preset.targetVideoBitrateKbps === 'number' && preset.targetVideoBitrateKbps > 0) {
+	if (preset.rateControlMode === 'target-size' && typeof preset.targetSizeMB === 'number' && preset.targetSizeMB > 0) {
+		rawVideoKbps = computeTargetSizeVideoBitrateKbps(preset.targetSizeMB, effectiveDurationSec, audioKbps).videoKbps;
+	} else if (preset.rateControlMode === 'vbr' && typeof preset.targetVideoBitrateKbps === 'number' && preset.targetVideoBitrateKbps > 0) {
 		rawVideoKbps = preset.targetVideoBitrateKbps;
 	} else if (preset.rateControlMode === 'crf' && typeof preset.customCrf === 'number' && Number.isFinite(preset.customCrf)) {
 		const is63Scale = !isKomorebiHardwareEncoderName(resolvedEncoder) && (preset.codec === 'av1' || preset.codec === 'vp9');
@@ -332,9 +338,10 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 		rawVideoKbps = rawVideoKbps * Math.pow(2, clamp(crfDelta / 6, -3.5, 3.5));
 	}
 
-	const lowerBound = preset.rateControlMode === 'vbr' ? 100 : Math.max(12, referenceKbps * 0.20);
+	const isFixedBitrateMode = preset.rateControlMode === 'vbr' || preset.rateControlMode === 'target-size';
+	const lowerBound = isFixedBitrateMode ? 100 : Math.max(12, referenceKbps * 0.20);
 	const maxEfficiencyMultiplier = Math.max(1.25, effRatio * 1.35);
-	const upperBound = preset.rateControlMode === 'vbr'
+	const upperBound = isFixedBitrateMode
 		? 150000
 		: Math.max(
 			referenceKbps * 2.2,

@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import { useAppStore } from '@renderer/stores/appStore';
-import { NotificationLevel } from '@common/types';
+import { NotificationLevel, TaskStatus, WorkingStatus } from '@common/types';
 import { getOutputFileBaseName } from '@common/params/formats';
 import { getOutputFileTime } from '@common/utils';
 import { showAddTaskPrompt, showOpenFilePrompt } from '@renderer/components/misc/AddTasks';
@@ -18,6 +18,82 @@ const tr = computed(() => {
 	appStore.frontendSettings.language;
 	return i11n.frontend.ffmpegGuide;
 });
+const trToolbar = computed(() => {
+	appStore.frontendSettings.language;
+	return i11n.frontend.queueToolbar;
+});
+
+type TaskStatusFilter = 'all' | 'active' | 'finished' | 'error';
+const statusFilter = ref<TaskStatusFilter>('all');
+
+const taskCounts = computed(() => {
+	const list = tasks.value;
+	let active = 0;
+	let finished = 0;
+	let error = 0;
+	for (const t of list) {
+		if ([TaskStatus.running, TaskStatus.idle_queued, TaskStatus.paused, TaskStatus.paused_queued, TaskStatus.stopping, TaskStatus.finishing].includes(t.status)) {
+			active++;
+		} else if (t.status === TaskStatus.finished) {
+			finished++;
+		} else if (t.status === TaskStatus.error) {
+			error++;
+		}
+	}
+	return { all: list.length, active, finished, error };
+});
+
+const filteredTaskIds = computed(() => {
+	const list = tasks.value;
+	const filter = statusFilter.value;
+	return list
+		.filter((t) => {
+			if (filter === 'all') return true;
+			if (filter === 'finished') return t.status === TaskStatus.finished;
+			if (filter === 'error') return t.status === TaskStatus.error;
+			return [TaskStatus.running, TaskStatus.idle_queued, TaskStatus.paused, TaskStatus.paused_queued, TaskStatus.stopping, TaskStatus.finishing].includes(t.status);
+		})
+		.map((t) => t.id);
+});
+
+const isQueueRunning = computed(() => appStore.currentServer?.data.workingStatus === WorkingStatus.running);
+
+const handleToolbarAddFiles = () => {
+	showOpenFilePrompt().then((fileList) => appStore.addTasks(fileList));
+};
+
+const handleToolbarToggleQueue = () => {
+	if (!appStore.currentServer?.entity) return;
+	if (isQueueRunning.value) {
+		appStore.currentServer.entity.queuePause();
+	} else {
+		appStore.currentServer.entity.queueStart();
+	}
+};
+
+const handleToolbarRetryFailed = () => {
+	const entity = appStore.currentServer?.entity;
+	if (!entity) return;
+	for (const t of tasks.value) {
+		if (t.status === TaskStatus.error) {
+			entity.taskReset(t.id);
+			entity.taskReady(t.id);
+		}
+	}
+	entity.queueStart();
+};
+
+const handleToolbarClearFinished = () => {
+	const ids = tasks.value.filter((t) => t.status === TaskStatus.finished).map((t) => t.id);
+	if (ids.length) {
+		appStore.deleteTasks(ids);
+	}
+};
+
+const handleCycleConcurrency = () => {
+	const next = appStore.serviceSettings.maxThreads >= 4 ? 1 : appStore.serviceSettings.maxThreads + 1;
+	void appStore.updateServiceSettings({ maxThreads: next });
+};
 
 const selectedTask_last = ref(-1);
 const taskListRef = ref<HTMLDivElement>();
@@ -253,10 +329,35 @@ const intersectProps = computed(() => ({ onChange: handleEntry, options: {  } })
 
 <template>
 	<div class="listarea">
+		<div v-if="appStore.currentServer?.data.ffmpegInfo.version" class="queue-toolbar">
+			<div class="toolbar-left">
+				<button class="tb-btn primary" @click="handleToolbarAddFiles">+ {{ trToolbar.addFiles }}</button>
+				<button class="tb-btn" :disabled="taskCounts.all === 0" @click="handleToolbarToggleQueue">
+					{{ isQueueRunning ? `⏸ ${trToolbar.pauseQueue}` : `▶ ${trToolbar.startQueue}` }}
+				</button>
+				<div class="filter-pills">
+					<button :class="{ active: statusFilter === 'all' }" @click="statusFilter = 'all'">{{ trToolbar.filterAll }} ({{ taskCounts.all }})</button>
+					<button :class="{ active: statusFilter === 'active' }" @click="statusFilter = 'active'">{{ trToolbar.filterActive }} ({{ taskCounts.active }})</button>
+					<button :class="{ active: statusFilter === 'finished' }" @click="statusFilter = 'finished'">{{ trToolbar.filterFinished }} ({{ taskCounts.finished }})</button>
+					<button v-if="taskCounts.error > 0 || statusFilter === 'error'" :class="{ active: statusFilter === 'error', danger: taskCounts.error > 0 }" @click="statusFilter = 'error'">{{ trToolbar.filterError }} ({{ taskCounts.error }})</button>
+				</div>
+			</div>
+			<div class="toolbar-right">
+				<button v-if="taskCounts.error > 0" class="tb-btn warn" @click="handleToolbarRetryFailed">{{ trToolbar.retryFailed }}</button>
+				<button v-if="taskCounts.finished > 0" class="tb-btn" @click="handleToolbarClearFinished">{{ trToolbar.clearFinished }}</button>
+				<button
+					v-if="appStore.currentServer?.entity.ip === 'localhost'"
+					class="tb-btn"
+					@click="handleCycleConcurrency"
+				>
+					{{ trToolbar.concurrencyBadge(appStore.serviceSettings.maxThreads) }}
+				</button>
+			</div>
+		</div>
 		<div class="tasklist" ref="taskListRef">
 			<TransitionGroup name="tasklistTrans">
 				<TaskItem
-					v-for="(id, index) in Object.keys(appStore.frontendSettings.useVirtualTaskList ? appStore.currentServer.data.tasks : []).map(Number)"
+					v-for="(id, index) in (appStore.frontendSettings.useVirtualTaskList ? filteredTaskIds : [])"
 					v-intersect="intersectProps"
 					:key="id"
 					:task="appStore.currentServer.data.tasks[id]"
@@ -270,7 +371,7 @@ const intersectProps = computed(() => ({ onChange: handleEntry, options: {  } })
 					@batchContextMenu="handleTaskBatchContextMenu"
 				/>
 				<TaskItem
-					v-for="(id, index) in Object.keys(appStore.frontendSettings.useVirtualTaskList ? [] : appStore.currentServer.data.tasks).map(Number)"
+					v-for="(id, index) in (appStore.frontendSettings.useVirtualTaskList ? [] : filteredTaskIds)"
 					:key="id"
 					:task="appStore.currentServer.data.tasks[id]"
 					:id="id"
@@ -329,8 +430,87 @@ const intersectProps = computed(() => ({ onChange: handleEntry, options: {  } })
 		flex-direction: column;
 		box-sizing: border-box;
 		height: 100%;
-		padding: 8px 0;
+		padding: 0 0 8px;
 		overflow-y: auto;
+		.queue-toolbar {
+			position: sticky;
+			top: 0;
+			z-index: 4;
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			gap: 8px;
+			flex-wrap: wrap;
+			padding: 6px 12px;
+			margin-bottom: 6px;
+			background: hwb(var(--bg97) / 0.9);
+			backdrop-filter: blur(8px);
+			border-bottom: 1px solid hwb(var(--bg90) / 0.45);
+			.toolbar-left, .toolbar-right {
+				display: flex;
+				align-items: center;
+				gap: 6px;
+				flex-wrap: wrap;
+			}
+			.tb-btn {
+				height: 24px;
+				padding: 0 10px;
+				border-radius: 6px;
+				border: 1px solid hwb(var(--bg85) / 0.7);
+				background: hwb(var(--bg99) / 0.9);
+				color: var(--44);
+				font-size: 12px;
+				cursor: pointer;
+				&:hover:not(:disabled) {
+					border-color: hwb(var(--primaryColor) / 0.4);
+					color: hwb(var(--primaryColor));
+				}
+				&:disabled {
+					opacity: 0.45;
+					cursor: default;
+				}
+				&.primary {
+					border-color: hwb(var(--primaryColor) / 0.35);
+					background: hwb(var(--primaryColor) / 0.12);
+					color: hwb(var(--primaryColor));
+					font-weight: 600;
+				}
+				&.warn {
+					border-color: rgba(217, 119, 6, 0.4);
+					background: rgba(217, 119, 6, 0.1);
+					color: #b45309;
+				}
+			}
+			.filter-pills {
+				display: inline-flex;
+				align-items: center;
+				border: 1px solid hwb(var(--bg88) / 0.65);
+				border-radius: 6px;
+				overflow: hidden;
+				background: hwb(var(--bg99) / 0.7);
+				button {
+					height: 22px;
+					padding: 0 8px;
+					border: none;
+					border-right: 1px solid hwb(var(--bg88) / 0.5);
+					background: transparent;
+					color: var(--66);
+					font-size: 11.5px;
+					cursor: pointer;
+					&:last-child {
+						border-right: none;
+					}
+					&.active {
+						background: hwb(var(--primaryColor) / 0.14);
+						color: hwb(var(--primaryColor));
+						font-weight: 600;
+					}
+					&.danger {
+						color: #dc2626;
+					}
+				}
+			}
+		}
 		.tasklist {
 			margin-bottom: 14px;
 			.tasklistTrans-enter-from {

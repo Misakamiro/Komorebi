@@ -211,6 +211,25 @@ const nodeBridge = {
 		}
 	},
 
+	revealInFolder(filePath: string): void {
+		if (window.jsb?.ipcRenderer && filePath) {
+			window.jsb.ipcRenderer.send('revealInFolder', filePath);
+		}
+	},
+
+	showSystemNotification(title: string, body: string): void {
+		if (window.jsb?.ipcRenderer) {
+			window.jsb.ipcRenderer.send('showSystemNotification', { title, body });
+		}
+	},
+
+	performPowerAction(action: 'sleep' | 'shutdown'): Promise<{ ok: boolean; error?: string }> {
+		if (!window.jsb?.ipcRenderer) {
+			return Promise.resolve({ ok: false, error: 'Desktop runtime required' });
+		}
+		return window.jsb.ipcRenderer.invoke('performPowerAction', action);
+	},
+
 	/** 将包含多行路径的字符串归类为本地文件、本地目录、远程文件的数量统计，及每行的类型。若为 electron 环境则自动展开子目录，若为浏览器环境则将全部本地路径归类为本地文件 */
 	getPathsCategorized(value: string): Promise<{ localFilesCount: number, localDirsCount: number, remotesCount: number, unknownsCount: number, lineResults: ('lf' | 'ld' | 'r' | 'u')[] }> {
 		if (window.jsb) {
@@ -336,11 +355,11 @@ const nodeBridge = {
 		return window.jsb.ipcRenderer.invoke('updaterCheck');
 	},
 
-	updaterDownload(): Promise<UpdaterState | undefined> {
+	updaterDownload(mirrorPrefix?: string): Promise<UpdaterState | undefined> {
 		if (!window.jsb?.ipcRenderer) {
 			return Promise.resolve(undefined);
 		}
-		return window.jsb.ipcRenderer.invoke('updaterDownload');
+		return window.jsb.ipcRenderer.invoke('updaterDownload', mirrorPrefix);
 	},
 
 	updaterCancel(): Promise<UpdaterState | undefined> {

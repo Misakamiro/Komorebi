@@ -1172,6 +1172,7 @@ function getRouter(): Router {
 			machineId: ffboxService!.machineId,
 			functionLevel: ffboxService!.functionLevel,
 			ffmpegInfo: ffboxService!.ffmpegInfo,
+			maxThreads: ffboxService!.getMaxThreads(),
 		};
 	});
 
@@ -1299,6 +1300,189 @@ function getRouter(): Router {
 	router.post('/api/v1/system/settings/reload', optionalAuth, async function (ctx) {
 		await ffboxService!.initSettings();
 		ctx.body = { success: true };
+	});
+
+	router.post('/api/v1/system/hardware-reprobe', optionalAuth, async function (ctx) {
+		const encoders = await ffboxService!.reprobeHardwareEncoders();
+		ctx.body = { success: true, availableHardwareEncoders: encoders };
+	});
+
+	router.post('/api/v1/media/cropdetect', optionalAuth, async function (ctx) {
+		if (isRemoteRequest(ctx)) {
+			ctx.status = 403;
+			ctx.body = { error: 'Media crop detection is restricted to local requests' };
+			return;
+		}
+		const body = (ctx.request.body || {}) as Record<string, any>;
+		try {
+			const result = await ffboxService!.detectCropBars({
+				taskId: body.taskId !== undefined ? Number(body.taskId) : undefined,
+				filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+				durationSec: body.durationSec !== undefined ? Number(body.durationSec) : undefined,
+				sourceWidth: body.sourceWidth !== undefined ? Number(body.sourceWidth) : undefined,
+				sourceHeight: body.sourceHeight !== undefined ? Number(body.sourceHeight) : undefined,
+			});
+			ctx.body = result;
+		} catch (err: any) {
+			ctx.status = 400;
+			ctx.body = { error: err?.message || 'Crop detection failed' };
+		}
+	});
+
+	router.post('/api/v1/media/convert-subtitle-utf8', optionalAuth, async function (ctx) {
+		if (isRemoteRequest(ctx)) {
+			ctx.status = 403;
+			ctx.body = { error: 'Subtitle conversion is restricted to local requests' };
+			return;
+		}
+		const body = (ctx.request.body || {}) as Record<string, any>;
+		try {
+			const result = await ffboxService!.convertSubtitleToUtf8(String(body.subtitlePath || ''));
+			ctx.body = { success: true, ...result };
+		} catch (err: any) {
+			ctx.status = 400;
+			ctx.body = { error: err?.message || 'Subtitle UTF-8 conversion failed' };
+		}
+	});
+
+	router.post('/api/v1/media/extract-frame', optionalAuth, async function (ctx) {
+		if (isRemoteRequest(ctx)) {
+			ctx.status = 403;
+			ctx.body = { error: 'Frame extraction is restricted to local requests' };
+			return;
+		}
+		const body = (ctx.request.body || {}) as Record<string, any>;
+		try {
+			const result = await ffboxService!.extractPreviewFrame({
+				taskId: body.taskId !== undefined ? Number(body.taskId) : undefined,
+				filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+				timestampSec: body.timestampSec !== undefined ? Number(body.timestampSec) : undefined,
+			});
+			ctx.body = { success: true, ...result };
+		} catch (err: any) {
+			ctx.status = 400;
+			ctx.body = { error: err?.message || 'Frame extraction failed' };
+		}
+	});
+
+	router.post('/api/v1/media/preview-encode', optionalAuth, async function (ctx) {
+		if (isRemoteRequest(ctx)) {
+			ctx.status = 403;
+			ctx.body = { error: 'Preview encode is restricted to local requests' };
+			return;
+		}
+		const body = (ctx.request.body || {}) as Record<string, any>;
+		if (!body.preset || typeof body.preset !== 'object') {
+			ctx.status = 400;
+			ctx.body = { error: 'Missing preset for preview encode' };
+			return;
+		}
+		try {
+			const result = await ffboxService!.runPreviewEncode({
+				taskId: body.taskId !== undefined ? Number(body.taskId) : undefined,
+				filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+				preset: body.preset,
+				startSec: body.startSec !== undefined ? Number(body.startSec) : undefined,
+				durationSec: body.durationSec !== undefined ? Number(body.durationSec) : undefined,
+				computeVmaf: Boolean(body.computeVmaf),
+			});
+			ctx.body = { success: true, ...result };
+		} catch (err: any) {
+			ctx.status = 400;
+			ctx.body = { error: err?.message || 'Preview encode failed' };
+		}
+	});
+
+	router.post('/api/v1/media/concat', optionalAuth, async function (ctx) {
+		if (isRemoteRequest(ctx)) {
+			ctx.status = 403;
+			ctx.body = { error: 'Media concatenation is restricted to local requests' };
+			return;
+		}
+		const body = (ctx.request.body || {}) as Record<string, any>;
+		try {
+			const result = await ffboxService!.concatMediaFiles({
+				inputs: Array.isArray(body.inputs) ? body.inputs : [],
+				outputPath: typeof body.outputPath === 'string' ? body.outputPath : undefined,
+				reencodeFallback: body.reencodeFallback !== false,
+			});
+			ctx.body = { success: true, ...result };
+		} catch (err: any) {
+			ctx.status = 400;
+			ctx.body = { error: err?.message || 'Concatenation failed' };
+		}
+	});
+
+	router.post('/api/v1/media/extract-subtitles', optionalAuth, async function (ctx) {
+		if (isRemoteRequest(ctx)) {
+			ctx.status = 403;
+			ctx.body = { error: 'Subtitle extraction is restricted to local requests' };
+			return;
+		}
+		const body = (ctx.request.body || {}) as Record<string, any>;
+		try {
+			const result = await ffboxService!.extractEmbeddedSubtitles({
+				taskId: body.taskId !== undefined ? Number(body.taskId) : undefined,
+				filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+				outputDir: typeof body.outputDir === 'string' ? body.outputDir : undefined,
+			});
+			ctx.body = { success: true, ...result };
+		} catch (err: any) {
+			ctx.status = 400;
+			ctx.body = { error: err?.message || 'Subtitle extraction failed' };
+		}
+	});
+
+	router.post('/api/v1/media/contact-sheet', optionalAuth, async function (ctx) {
+		if (isRemoteRequest(ctx)) {
+			ctx.status = 403;
+			ctx.body = { error: 'Contact sheet generation is restricted to local requests' };
+			return;
+		}
+		const body = (ctx.request.body || {}) as Record<string, any>;
+		try {
+			const result = await ffboxService!.generateContactSheet({
+				taskId: body.taskId !== undefined ? Number(body.taskId) : undefined,
+				filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
+				cols: body.cols !== undefined ? Number(body.cols) : undefined,
+				rows: body.rows !== undefined ? Number(body.rows) : undefined,
+				outputPath: typeof body.outputPath === 'string' ? body.outputPath : undefined,
+			});
+			ctx.body = { success: true, ...result };
+		} catch (err: any) {
+			ctx.status = 400;
+			ctx.body = { error: err?.message || 'Contact sheet generation failed' };
+		}
+	});
+
+	router.get('/api/v1/watch-folders', optionalAuth, async function (ctx) {
+		if (isRemoteRequest(ctx)) {
+			ctx.status = 403;
+			ctx.body = { error: 'Watch folders are restricted to local requests' };
+			return;
+		}
+		ctx.body = { rules: ffboxService!.getWatchFolders() };
+	});
+
+	router.put('/api/v1/watch-folders', optionalAuth, async function (ctx) {
+		if (isRemoteRequest(ctx)) {
+			ctx.status = 403;
+			ctx.body = { error: 'Watch folders are restricted to local requests' };
+			return;
+		}
+		const body = (ctx.request.body || {}) as Record<string, any>;
+		if (!Array.isArray(body.rules)) {
+			ctx.status = 400;
+			ctx.body = { error: 'rules must be an array' };
+			return;
+		}
+		try {
+			const rules = await ffboxService!.setWatchFolders(body.rules);
+			ctx.body = { success: true, rules };
+		} catch (err: any) {
+			ctx.status = 400;
+			ctx.body = { error: err?.message || 'Failed to save watch folder rules' };
+		}
 	});
 
 	// #endregion

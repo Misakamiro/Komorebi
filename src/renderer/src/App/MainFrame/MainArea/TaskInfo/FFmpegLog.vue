@@ -1,13 +1,75 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
+import { TaskStatus } from '@common/types';
+import { diagnoseKomorebiFailure } from '@common/komorebiFailureDoctor';
+import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
+import { buildKomorebiVideoParams, defaultKomorebiVideoPreset, type KomorebiVideoPreset } from '@common/komorebiPresets';
+import nodeBridge from '@renderer/bridges/nodeBridge';
+import Popup from '@renderer/components/Popup/Popup';
 
 const appStore = useAppStore();
+const fixing = ref(false);
 const selectedTasks = computed(() => {
 	const targetId = appStore.showTaskInfo?.[0] ?? [...appStore.selectedTask][0];
 	const task = targetId !== undefined ? appStore.currentServer?.data.tasks[targetId] : undefined;
-	return task ? { task, count: Math.max(1, appStore.selectedTask.size) } : { task: undefined, count: 0 };
+	return task ? { task, id: targetId as number, count: Math.max(1, appStore.selectedTask.size) } : { task: undefined, id: undefined, count: 0 };
 });
+const fdText = computed(() => getKomorebiStudioText(appStore.frontendSettings.language).failureDoctor);
+const failureDiagnosis = computed(() => {
+	const task = selectedTasks.value.task;
+	if (!task || task.status !== TaskStatus.error) {
+		return null;
+	}
+	return diagnoseKomorebiFailure(task.cmdData || '', task.after?.extra?.komorebiPreset);
+});
+
+const applyFailureFix = async () => {
+	const diag = failureDiagnosis.value;
+	const task = selectedTasks.value.task;
+	const taskId = selectedTasks.value.id;
+	const server = appStore.currentServer;
+	if (!diag || !task || taskId === undefined || !server || fixing.value) {
+		return;
+	}
+	fixing.value = true;
+	try {
+		const basePreset: KomorebiVideoPreset = {
+			...defaultKomorebiVideoPreset,
+			...(task.after?.extra?.komorebiPreset || appStore.komorebi.video),
+		};
+		const inputPaths = (task.after?.input?.files || []).map((f) => f.filePath).filter(Boolean) as string[];
+		let updatedPreset: KomorebiVideoPreset = { ...basePreset };
+
+		if (diag.actionKind === 'change-output-dir') {
+			const picked = await nodeBridge.openFileDialog({ properties: ['openDirectory'] });
+			if (!picked?.[0]) {
+				return;
+			}
+			updatedPreset.outputDir = picked[0];
+			appStore.komorebi.video.outputDir = picked[0];
+		} else if (diag.actionKind === 'convert-subtitle-utf8' && basePreset.externalSubtitlePath) {
+			const res = await server.bridge.convertSubtitleToUtf8(basePreset.externalSubtitlePath);
+			updatedPreset.externalSubtitlePath = res.utf8Path;
+			appStore.komorebi.video.externalSubtitlePath = res.utf8Path;
+			Popup({ message: fdText.value.subtitleConverted(res.detectedEncoding), level: 1 });
+		} else if (diag.videoPatch) {
+			updatedPreset = { ...updatedPreset, ...diag.videoPatch };
+		} else {
+			return;
+		}
+
+		const rebuilt = buildKomorebiVideoParams(inputPaths, updatedPreset);
+		await server.bridge.setParameters([taskId], [rebuilt]);
+		await server.bridge.taskReset(taskId);
+		await server.bridge.taskStart(taskId);
+		Popup({ message: fdText.value.fixedAndRetrying, level: 1 });
+	} catch (err: any) {
+		Popup({ message: err?.message || String(err), level: 3 });
+	} finally {
+		fixing.value = false;
+	}
+};
 
 const cmdRef = ref<HTMLTextAreaElement>(null);
 watch(() => selectedTasks.value.task?.cmdData, () => {
@@ -36,6 +98,28 @@ onMounted(() => {
 <template>
 	<div class="ffmpegLog">
 		<div class="title">{{ !selectedTasks.task ? '您未选择任务' : selectedTasks.task.taskName }}</div>
+		<div v-if="failureDiagnosis" class="failure-doctor-card">
+			<div class="fd-head">
+				<span class="fd-badge">🩺 {{ fdText.header }}</span>
+				<span class="fd-title">{{ fdText.texts[failureDiagnosis.titleKey] }}</span>
+				<button
+					v-if="failureDiagnosis.actionKind !== 'none' && failureDiagnosis.actionLabelKey"
+					type="button"
+					class="fd-btn"
+					:disabled="fixing"
+					@click="applyFailureFix"
+				>
+					{{ fixing ? fdText.fixing : fdText.actions[failureDiagnosis.actionLabelKey] }}
+				</button>
+			</div>
+			<div class="fd-body">
+				<div>{{ fdText.texts[failureDiagnosis.causeKey] }}</div>
+				<div class="fd-suggestion">{{ fdText.texts[failureDiagnosis.suggestionKey] }}</div>
+				<div v-if="failureDiagnosis.matchedLine" class="fd-matched">
+					{{ fdText.matchedLabel }}<code>{{ failureDiagnosis.matchedLine }}</code>
+				</div>
+			</div>
+		</div>
 		<div class="code">
 			<textarea
 				aria-label="任务命令行"
@@ -56,6 +140,65 @@ onMounted(() => {
 		.title {
 			font-size: 14px;
 			padding: 4px;
+		}
+		.failure-doctor-card {
+			margin: 0 12px 8px;
+			padding: 10px 12px;
+			border-radius: 8px;
+			background: hwb(358deg 90% 0% / 0.72);
+			border: 1px solid hwb(358deg 45% 10% / 0.45);
+			display: flex;
+			flex-direction: column;
+			gap: 6px;
+			font-size: 12px;
+			.fd-head {
+				display: flex;
+				align-items: center;
+				gap: 8px;
+				flex-wrap: wrap;
+			}
+			.fd-badge {
+				font-weight: 700;
+				color: hwb(358deg 15% 25%);
+			}
+			.fd-title {
+				font-weight: 600;
+				color: var(--22);
+				flex: 1 1 auto;
+			}
+			.fd-btn {
+				height: 26px;
+				padding: 0 10px;
+				border-radius: 6px;
+				border: none;
+				background: hwb(var(--primaryColor));
+				color: #fff;
+				font-size: 12px;
+				cursor: pointer;
+				&:disabled {
+					opacity: 0.6;
+					cursor: wait;
+				}
+			}
+			.fd-body {
+				color: var(--44);
+				line-height: 1.45;
+				display: flex;
+				flex-direction: column;
+				gap: 3px;
+			}
+			.fd-suggestion {
+				color: var(--22);
+				font-weight: 500;
+			}
+			.fd-matched {
+				font-size: 11px;
+				color: var(--66);
+				code {
+					font-family: Consolas, monospace;
+					word-break: break-all;
+				}
+			}
 		}
 		.code {
 			width: 100%;

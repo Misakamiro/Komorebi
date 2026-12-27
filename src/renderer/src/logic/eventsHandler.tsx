@@ -84,6 +84,7 @@ export function handleWorkingStatusUpdate(server: Server, workingStatus: 'start'
 		// if (nodeBridge.remote && nodeBridge.remote.getCurrentWindow().isFocused()) {
 		if (workingStatus === 'stop') {
 			nodeBridge.flashFrame(true);
+			useAppStore().handleQueueCompleted(server);
 		}
 		// }
 	}

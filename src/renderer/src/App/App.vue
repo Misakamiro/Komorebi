@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 以下这句对全局有效
 /// <reference types="vite-svg-loader" />
-import { onMounted, onUnmounted } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted } from 'vue'
 import { useAppStore } from '@renderer/stores/appStore';
 import { handleCloseConfirm } from '@renderer/logic/eventsHandler';
 import { Server } from '@renderer/types';
@@ -10,10 +10,15 @@ import { parseFFmpegCodecsToCodecsList, parseFFmpegFiltersToFiltersList, parseFF
 import Popup from '@renderer/components/Popup/Popup';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import MainFrame from './MainFrame/MainFrame.vue';
-import UpdateDialog from '@renderer/components/misc/UpdateDialog.vue';
 import i11n from '@common/i11n/i11n';
 
+const UpdateDialog = defineAsyncComponent(() => import('@renderer/components/misc/UpdateDialog.vue'));
+
 const appStore = useAppStore();
+const trQueue = computed(() => {
+	appStore.frontendSettings.language;
+	return i11n.frontend.queueToolbar;
+});
 let colorSchemeMediaQuery: MediaQueryList | undefined;
 let colorSchemeListener: (() => void) | undefined;
 let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -155,11 +160,12 @@ onMounted(async () => {
 		}
 		await appStore.hydrateKomorebiGlobalPresets();
 		appStore.hydrateKomorebiProfiles();
+		void appStore.hydrateServiceSettings();
 		const storedFrontendSettings = await nodeBridge.localStorage.get('frontendSettings') || {};
 		if (!storedFrontendSettings.colorThemeMode && storedFrontendSettings.colorTheme) {
 			storedFrontendSettings.colorThemeMode = storedFrontendSettings.colorTheme === 'themeDark' ? 'dark' : 'light';
 		}
-		const validFrontendSettings = ['colorTheme', 'colorThemeMode', 'language', 'animationSpeed', 'useIEC', 'useVirtualTaskList', 'autoCheckUpdate', 'skippedUpdateVersion'];
+		const validFrontendSettings = ['colorTheme', 'colorThemeMode', 'language', 'animationSpeed', 'useIEC', 'useVirtualTaskList', 'autoCheckUpdate', 'skippedUpdateVersion', 'postQueueAction', 'updateMirrorPrefix', 'experienceMode'];
 		for (const key of Object.keys(storedFrontendSettings)) {
 			if (!validFrontendSettings.includes(key)) {
 				delete storedFrontendSettings[key];
@@ -199,6 +205,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+	appStore.cancelPowerCountdown();
 	if (autoUpdateTimer) {
 		clearTimeout(autoUpdateTimer);
 		autoUpdateTimer = null;
@@ -216,7 +223,14 @@ onUnmounted(() => {
 
 <template>
 	<MainFrame />
-	<UpdateDialog />
+	<UpdateDialog v-if="appStore.showUpdateDialog" />
+	<div v-if="appStore.powerCountdown" class="power-countdown-mask">
+		<div class="power-countdown-card">
+			<h3>{{ trQueue.powerCountdownTitle(appStore.powerCountdown.action === 'shutdown' ? trQueue.shutdownWord : trQueue.sleepWord) }}</h3>
+			<p>{{ trQueue.powerCountdownDesc(appStore.powerCountdown.action === 'shutdown' ? trQueue.shutdownWord : trQueue.sleepWord, appStore.powerCountdown.secondsLeft) }}</p>
+			<button class="power-cancel-btn" @click="appStore.cancelPowerCountdown()">{{ trQueue.cancelPowerAction }}</button>
+		</div>
+	</div>
 </template>
 
 <style src="./theme.css"></style>
@@ -264,5 +278,45 @@ onUnmounted(() => {
 	}
 	* {
 		scrollbar-color: hwb(var(--bg80, 0 80% 20%) / 0.45) transparent;
+	}
+	.power-countdown-mask {
+		position: fixed;
+		inset: 0;
+		z-index: 980;
+		background: rgba(15, 23, 42, 0.48);
+		backdrop-filter: blur(4px);
+		display: flex;
+		align-items: center;
+		justify-content: center;
+	}
+	.power-countdown-card {
+		width: min(420px, 90vw);
+		padding: 20px 22px;
+		border-radius: 12px;
+		background: hwb(var(--bg99) / 0.98);
+		border: 1px solid rgba(217, 119, 6, 0.45);
+		box-shadow: 0 20px 44px rgba(0, 0, 0, 0.25);
+		color: var(--33);
+		h3 {
+			margin: 0 0 8px;
+			font-size: 16px;
+			color: #b45309;
+		}
+		p {
+			margin: 0 0 16px;
+			font-size: 13.5px;
+			line-height: 1.6;
+		}
+		.power-cancel-btn {
+			height: 34px;
+			padding: 0 22px;
+			border-radius: 8px;
+			border: none;
+			background: hwb(var(--primaryColor));
+			color: #fff;
+			font-size: 13.5px;
+			font-weight: 600;
+			cursor: pointer;
+		}
 	}
 </style>
