@@ -13,8 +13,20 @@ const tr = computed(() => {
 	appStore.frontendSettings.language;
 	return i11n.frontend.updater;
 });
+const trSettings = computed(() => {
+	appStore.frontendSettings.language;
+	return i11n.frontend.settings;
+});
 
 const updater = computed(() => appStore.updater);
+
+const updateMirrorModel = computed({
+	get: () => appStore.frontendSettings.updateMirrorPrefix || '',
+	set: (val: string) => {
+		appStore.frontendSettings.updateMirrorPrefix = val.trim();
+		appStore.applyFrontendSettings(true);
+	},
+});
 
 const busyTaskCount = computed(() => {
 	let count = 0;
@@ -103,7 +115,15 @@ const handleInstall = async () => {
 				</div>
 
 				<div v-else-if="updater.status === 'error'" class="status-err">
-					{{ tr.error(updater.errorMessage) }}
+					<div>{{ tr.error(updater.errorMessage) }}</div>
+					<div class="mirror-quick">
+						<input
+							v-model="updateMirrorModel"
+							class="mirror-input"
+							:placeholder="trSettings.updateMirrorPlaceholder"
+						/>
+						<span class="mirror-hint">{{ trSettings.updateMirrorHint }}</span>
+					</div>
 				</div>
 
 				<footer class="update-footer">
@@ -162,6 +182,7 @@ const handleInstall = async () => {
 	border: 1px solid hwb(var(--bg85) / 0.65);
 	box-shadow: 0 20px 44px rgba(0, 0, 0, 0.22);
 	color: var(--33);
+	text-align: left;
 }
 .update-header {
 	display: flex;
@@ -266,6 +287,28 @@ const handleInstall = async () => {
 	border-radius: 8px;
 	background: rgba(239, 68, 68, 0.11);
 	color: #b91c1c;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	.mirror-quick {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+	.mirror-input {
+		height: 30px;
+		padding: 0 10px;
+		border-radius: 6px;
+		border: 1px solid rgba(185, 28, 28, 0.35);
+		background: hwb(var(--bg100));
+		color: var(--22);
+		font-size: 12.5px;
+		outline: none;
+	}
+	.mirror-hint {
+		font-size: 11px;
+		color: var(--55);
+	}
 }
 .update-footer {
 	display: flex;

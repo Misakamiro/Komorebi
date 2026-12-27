@@ -37,9 +37,11 @@ globalThis.buildInfo = { isDev: false, version: pkgJson.version, buildNumber: 22
 
 const {
 	compareSemver,
+	formatFriendlyUpdateError,
 	isAllowedUpdateUrl,
 	KomorebiUpdater,
 	parseLatestYmlSha512,
+	resolveEnvProxyUrl,
 	selectReleaseAsset,
 } = require(path.join(rootDir, 'src', 'main', 'updater.ts'));
 
@@ -169,6 +171,23 @@ const {
 	} finally {
 		srv.close();
 		fs.rmSync(tempDir, { recursive: true, force: true });
+	}
+}
+
+// 5. Proxy resolution & DNS loopback error guidance
+{
+	const prevHttps = process.env.HTTPS_PROXY;
+	const prevNo = process.env.NO_PROXY;
+	try {
+		process.env.HTTPS_PROXY = 'http://127.0.0.1:7897';
+		process.env.NO_PROXY = 'localhost,127.0.0.1';
+		assert.equal(resolveEnvProxyUrl(new URL('https://release-assets.githubusercontent.com/file.exe'))?.href, 'http://127.0.0.1:7897/');
+		assert.equal(resolveEnvProxyUrl(new URL('http://127.0.0.1:8888/file.exe')), null, 'Loopback must bypass proxy');
+		assert.match(formatFriendlyUpdateError('connect ECONNREFUSED 127.0.0.1:443'), /release-assets\.githubusercontent\.com/i);
+		console.log('PASS proxy resolution & DNS sinkhole error guidance');
+	} finally {
+		if (prevHttps === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = prevHttps;
+		if (prevNo === undefined) delete process.env.NO_PROXY; else process.env.NO_PROXY = prevNo;
 	}
 }
 

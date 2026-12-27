@@ -5,6 +5,7 @@ import http from 'http';
 import https from 'https';
 import os from 'os';
 import path from 'path';
+import tls from 'tls';
 import { spawn } from 'child_process';
 import { version as currentAppVersion } from '@common/constants';
 import type { UpdaterInstallMode, UpdaterState } from '@common/updaterTypes';
@@ -172,11 +173,114 @@ function sanitizeUpdateFileName(name: string): string {
 	return cleaned || 'Komorebi_update.exe';
 }
 
-function requestWithSafeRedirects(
+interface UpdateResponseStream {
+	statusCode: number;
+	headers: Record<string, string | string[] | undefined>;
+	onData: (cb: (chunk: Buffer) => void) => void;
+	onEnd: (cb: () => void) => void;
+	onError: (cb: (err: Error) => void) => void;
+	destroy: () => void;
+}
+
+function getElectronNet(): any | null {
+	if (!process.versions?.electron) {
+		return null;
+	}
+	try {
+		// eslint-disable-next-line @typescript-eslint/no-var-requires
+		const electron = require('electron');
+		if (electron?.net && typeof electron.net.request === 'function' && (!electron.app || electron.app.isReady())) {
+			return electron.net;
+		}
+	} catch {}
+	return null;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+	const h = hostname.toLowerCase();
+	return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+}
+
+export function resolveEnvProxyUrl(targetUrl: URL): URL | null {
+	if (isLoopbackHost(targetUrl.hostname)) {
+		return null;
+	}
+	const noProxyRaw = process.env.NO_PROXY || process.env.no_proxy || '';
+	if (noProxyRaw) {
+		const host = targetUrl.hostname.toLowerCase();
+		const entries = noProxyRaw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+		for (const entry of entries) {
+			if (entry === '*' || host === entry || (entry.startsWith('.') && host.endsWith(entry)) || host.endsWith(`.${entry}`)) {
+				return null;
+			}
+		}
+	}
+	const raw = targetUrl.protocol === 'https:'
+		? (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy || process.env.HTTP_PROXY || process.env.http_proxy || '')
+		: (process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy || '');
+	if (!raw.trim()) {
+		return null;
+	}
+	try {
+		const parsed = new URL(raw.includes('://') ? raw.trim() : `http://${raw.trim()}`);
+		if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+			return parsed;
+		}
+	} catch {}
+	return null;
+}
+
+function openHttpProxyTunnel(proxyUrl: URL, targetHost: string, targetPort: number, timeoutMs: number, signal?: AbortSignal): Promise<tls.TLSSocket> {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(new Error('ABORTED'));
+			return;
+		}
+		const proxyHeaders: Record<string, string> = {
+			Host: `${targetHost}:${targetPort}`,
+		};
+		if (proxyUrl.username || proxyUrl.password) {
+			const auth = Buffer.from(`${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`).toString('base64');
+			proxyHeaders['Proxy-Authorization'] = `Basic ${auth}`;
+		}
+		const proxyTransport = proxyUrl.protocol === 'https:' ? https : http;
+		const connectReq = proxyTransport.request({
+			hostname: proxyUrl.hostname,
+			port: proxyUrl.port ? Number(proxyUrl.port) : (proxyUrl.protocol === 'https:' ? 443 : 80),
+			method: 'CONNECT',
+			path: `${targetHost}:${targetPort}`,
+			headers: proxyHeaders,
+			timeout: timeoutMs,
+		});
+		const onAbort = () => connectReq.destroy(new Error('ABORTED'));
+		signal?.addEventListener('abort', onAbort, { once: true });
+		connectReq.on('close', () => signal?.removeEventListener('abort', onAbort));
+		connectReq.on('timeout', () => connectReq.destroy(new Error('Proxy connection timed out')));
+		connectReq.on('error', reject);
+		connectReq.on('connect', (res, socket) => {
+			signal?.removeEventListener('abort', onAbort);
+			if (res.statusCode !== 200) {
+				socket.destroy();
+				reject(new Error(`Proxy CONNECT failed with HTTP ${res.statusCode || 0}`));
+				return;
+			}
+			const tlsSocket = tls.connect({
+				socket,
+				servername: targetHost,
+			});
+			tlsSocket.once('error', reject);
+			tlsSocket.once('secureConnect', () => resolve(tlsSocket));
+		});
+		connectReq.end();
+	});
+}
+
+function requestWithElectronNet(
+	electronNet: any,
 	rawUrl: string,
 	options: { headers?: Record<string, string>; timeoutMs?: number; allowLoopbackForTest?: boolean; extraAllowedHosts?: Set<string>; signal?: AbortSignal },
-	redirectsLeft = MAX_REDIRECTS,
-): Promise<http.IncomingMessage> {
+	maxRedirects = MAX_REDIRECTS,
+): Promise<UpdateResponseStream> {
 	return new Promise((resolve, reject) => {
 		if (!isAllowedUpdateUrl(rawUrl, options.allowLoopbackForTest, options.extraAllowedHosts)) {
 			reject(new Error(`Blocked untrusted update URL: ${rawUrl}`));
@@ -186,10 +290,169 @@ function requestWithSafeRedirects(
 			reject(new Error('ABORTED'));
 			return;
 		}
-		const parsed = new URL(rawUrl);
+		let redirectsLeft = maxRedirects;
+		let currentUrl = rawUrl;
+		let settled = false;
+		const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+
+		const req = electronNet.request({
+			url: rawUrl,
+			method: 'GET',
+			redirect: 'manual',
+		});
+		req.setHeader('User-Agent', `Komorebi/${currentAppVersion}`);
+		for (const [k, v] of Object.entries(options.headers || {})) {
+			req.setHeader(k, v);
+		}
+
+		let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+		const resetTimer = () => {
+			if (inactivityTimer) clearTimeout(inactivityTimer);
+			inactivityTimer = setTimeout(() => {
+				try { req.abort(); } catch {}
+				fail(new Error('Request timed out'));
+			}, timeoutMs);
+		};
+		const clearTimer = () => {
+			if (inactivityTimer) {
+				clearTimeout(inactivityTimer);
+				inactivityTimer = null;
+			}
+		};
+		const fail = (err: Error) => {
+			clearTimer();
+			if (!settled) {
+				settled = true;
+				reject(err);
+			}
+		};
+
+		const onAbort = () => {
+			try { req.abort(); } catch {}
+			fail(new Error('ABORTED'));
+		};
+		options.signal?.addEventListener('abort', onAbort, { once: true });
+
+		req.on('redirect', (_statusCode: number, _method: string, redirectUrl: string) => {
+			resetTimer();
+			const nextUrl = new URL(redirectUrl, currentUrl).href;
+			if (redirectsLeft <= 0) {
+				try { req.abort(); } catch {}
+				fail(new Error('Too many redirects while fetching update'));
+				return;
+			}
+			if (!isAllowedUpdateUrl(nextUrl, options.allowLoopbackForTest, options.extraAllowedHosts)) {
+				try { req.abort(); } catch {}
+				fail(new Error(`Blocked untrusted update URL: ${nextUrl}`));
+				return;
+			}
+			redirectsLeft -= 1;
+			currentUrl = nextUrl;
+			req.followRedirect();
+		});
+
+		req.on('error', (err: Error) => {
+			options.signal?.removeEventListener('abort', onAbort);
+			fail(err);
+		});
+
+		req.on('response', (res: any) => {
+			resetTimer();
+			const status = res.statusCode || 0;
+			if (status < 200 || status >= 300) {
+				try { req.abort(); } catch {}
+				options.signal?.removeEventListener('abort', onAbort);
+				fail(new Error(`HTTP ${status}`));
+				return;
+			}
+			if (settled) return;
+			settled = true;
+
+			const dataListeners: Array<(chunk: Buffer) => void> = [];
+			const endListeners: Array<() => void> = [];
+			const errListeners: Array<(err: Error) => void> = [];
+			let ended = false;
+			let errored = false;
+
+			const emitErr = (err: Error) => {
+				if (errored || ended) return;
+				errored = true;
+				clearTimer();
+				options.signal?.removeEventListener('abort', onAbort);
+				for (const cb of errListeners) cb(err);
+			};
+
+			res.on('data', (chunk: Buffer) => {
+				resetTimer();
+				for (const cb of dataListeners) cb(chunk);
+			});
+			res.on('end', () => {
+				if (ended) return;
+				ended = true;
+				clearTimer();
+				options.signal?.removeEventListener('abort', onAbort);
+				for (const cb of endListeners) cb();
+			});
+			res.on('aborted', () => emitErr(new Error(options.signal?.aborted ? 'ABORTED' : 'Connection aborted unexpectedly')));
+			res.on('error', (err: Error) => emitErr(err));
+
+			resolve({
+				statusCode: status,
+				headers: res.headers || {},
+				onData: (cb) => dataListeners.push(cb),
+				onEnd: (cb) => endListeners.push(cb),
+				onError: (cb) => errListeners.push(cb),
+				destroy: () => {
+					clearTimer();
+					options.signal?.removeEventListener('abort', onAbort);
+					try { req.abort(); } catch {}
+				},
+			});
+		});
+
+		resetTimer();
+		req.end();
+	});
+}
+
+async function requestWithNodeHttp(
+	rawUrl: string,
+	options: { headers?: Record<string, string>; timeoutMs?: number; allowLoopbackForTest?: boolean; extraAllowedHosts?: Set<string>; signal?: AbortSignal },
+	redirectsLeft = MAX_REDIRECTS,
+): Promise<UpdateResponseStream> {
+	if (!isAllowedUpdateUrl(rawUrl, options.allowLoopbackForTest, options.extraAllowedHosts)) {
+		throw new Error(`Blocked untrusted update URL: ${rawUrl}`);
+	}
+	if (options.signal?.aborted) {
+		throw new Error('ABORTED');
+	}
+	const parsed = new URL(rawUrl);
+	const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+	const proxyUrl = resolveEnvProxyUrl(parsed);
+
+	let tunnelSocket: tls.TLSSocket | undefined;
+	if (proxyUrl && parsed.protocol === 'https:') {
+		const targetPort = parsed.port ? Number(parsed.port) : 443;
+		tunnelSocket = await openHttpProxyTunnel(proxyUrl, parsed.hostname, targetPort, timeoutMs, options.signal);
+	}
+
+	return new Promise((resolve, reject) => {
 		const transport = parsed.protocol === 'http:' ? http : https;
-		const req = transport.request(
-			{
+		const reqOptions: https.RequestOptions = tunnelSocket
+			? {
+				hostname: parsed.hostname,
+				port: parsed.port ? Number(parsed.port) : 443,
+				path: `${parsed.pathname}${parsed.search}`,
+				method: 'GET',
+				createConnection: () => tunnelSocket!,
+				headers: {
+					Host: parsed.host,
+					'User-Agent': `Komorebi/${currentAppVersion}`,
+					...(options.headers || {}),
+				},
+				timeout: timeoutMs,
+			}
+			: {
 				protocol: parsed.protocol,
 				hostname: parsed.hostname,
 				port: parsed.port ? Number(parsed.port) : undefined,
@@ -199,28 +462,51 @@ function requestWithSafeRedirects(
 					'User-Agent': `Komorebi/${currentAppVersion}`,
 					...(options.headers || {}),
 				},
-				timeout: options.timeoutMs ?? REQUEST_TIMEOUT_MS,
-			},
-			(res) => {
-				const status = res.statusCode || 0;
-				if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
-					res.resume();
-					if (redirectsLeft <= 0) {
-						reject(new Error('Too many redirects while fetching update'));
-						return;
-					}
-					const nextUrl = new URL(res.headers.location, rawUrl).href;
-					requestWithSafeRedirects(nextUrl, options, redirectsLeft - 1).then(resolve, reject);
+				timeout: timeoutMs,
+			};
+
+		const req = transport.request(reqOptions, (res) => {
+			const status = res.statusCode || 0;
+			if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+				res.resume();
+				if (redirectsLeft <= 0) {
+					reject(new Error('Too many redirects while fetching update'));
 					return;
 				}
-				if (status < 200 || status >= 300) {
-					res.resume();
-					reject(new Error(`HTTP ${status}`));
-					return;
-				}
-				resolve(res);
-			},
-		);
+				const nextUrl = new URL(res.headers.location, rawUrl).href;
+				requestWithNodeHttp(nextUrl, options, redirectsLeft - 1).then(resolve, reject);
+				return;
+			}
+			if (status < 200 || status >= 300) {
+				res.resume();
+				reject(new Error(`HTTP ${status}`));
+				return;
+			}
+			let ended = false;
+			let errored = false;
+			const errListeners: Array<(err: Error) => void> = [];
+			const emitErr = (err: Error) => {
+				if (errored || ended) return;
+				errored = true;
+				for (const cb of errListeners) cb(err);
+			};
+			res.on('end', () => { ended = true; });
+			res.on('aborted', () => emitErr(new Error(options.signal?.aborted ? 'ABORTED' : 'Connection aborted unexpectedly')));
+			res.on('close', () => {
+				if (!ended) emitErr(new Error(options.signal?.aborted ? 'ABORTED' : 'Connection closed before download finished'));
+			});
+			res.on('error', emitErr);
+
+			resolve({
+				statusCode: status,
+				headers: res.headers,
+				onData: (cb) => res.on('data', cb),
+				onEnd: (cb) => res.on('end', cb),
+				onError: (cb) => errListeners.push(cb),
+				destroy: () => res.destroy(),
+			});
+		});
+
 		const onAbort = () => {
 			req.destroy(new Error('ABORTED'));
 		};
@@ -236,21 +522,42 @@ function requestWithSafeRedirects(
 	});
 }
 
+function requestWithSafeRedirects(
+	rawUrl: string,
+	options: { headers?: Record<string, string>; timeoutMs?: number; allowLoopbackForTest?: boolean; extraAllowedHosts?: Set<string>; signal?: AbortSignal },
+	redirectsLeft = MAX_REDIRECTS,
+): Promise<UpdateResponseStream> {
+	const electronNet = !options.allowLoopbackForTest ? getElectronNet() : null;
+	if (electronNet) {
+		return requestWithElectronNet(electronNet, rawUrl, options, redirectsLeft);
+	}
+	return requestWithNodeHttp(rawUrl, options, redirectsLeft);
+}
+
+export function formatFriendlyUpdateError(rawMessage: string): string {
+	const msg = String(rawMessage || '').trim();
+	if (/ECONNREFUSED\s+127\.0\.0\.1:443|ERR_CONNECTION_REFUSED/i.test(msg)) {
+		return `${msg} — GitHub 下载域名（release-assets.githubusercontent.com）被本地 DNS 解析到了 127.0.0.1。请开启系统代理，或在下方填入 HTTPS 镜像加速地址后重试。`;
+	}
+	return msg;
+}
+
 async function fetchText(rawUrl: string, headers: Record<string, string>, allowLoopbackForTest = false): Promise<string> {
 	const res = await requestWithSafeRedirects(rawUrl, { headers, timeoutMs: REQUEST_TIMEOUT_MS, allowLoopbackForTest });
 	return new Promise((resolve, reject) => {
 		const chunks: Buffer[] = [];
 		let total = 0;
-		res.on('data', (chunk: Buffer) => {
+		res.onData((chunk: Buffer) => {
 			total += chunk.length;
 			if (total > 2 * 1024 * 1024) {
-				res.destroy(new Error('Response too large'));
+				res.destroy();
+				reject(new Error('Response too large'));
 				return;
 			}
 			chunks.push(chunk);
 		});
-		res.on('error', reject);
-		res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+		res.onError(reject);
+		res.onEnd(() => resolve(Buffer.concat(chunks).toString('utf8')));
 	});
 }
 
@@ -464,17 +771,22 @@ export class KomorebiUpdater {
 			const startedAt = Date.now();
 
 			await new Promise<void>((resolve, reject) => {
+				let failed = false;
 				const cleanupOnError = (err: Error) => {
+					if (failed) return;
+					failed = true;
 					res.destroy();
 					writeStream.destroy();
 					reject(err);
 				};
-				res.on('data', (chunk: Buffer) => {
+				res.onData((chunk: Buffer) => {
+					if (failed) return;
 					downloadedBytes += chunk.length;
 					if (downloadedBytes > MAX_DOWNLOAD_BYTES) {
 						cleanupOnError(new Error('Update package exceeds maximum allowed size'));
 						return;
 					}
+					writeStream.write(chunk);
 					const now = Date.now();
 					if (now - lastEmitAt >= 150) {
 						lastEmitAt = now;
@@ -488,10 +800,16 @@ export class KomorebiUpdater {
 						});
 					}
 				});
-				res.on('error', cleanupOnError);
+				res.onError(cleanupOnError);
+				res.onEnd(() => {
+					if (!failed) {
+						writeStream.end();
+					}
+				});
 				writeStream.on('error', cleanupOnError);
-				writeStream.on('finish', () => resolve());
-				res.pipe(writeStream);
+				writeStream.on('finish', () => {
+					if (!failed) resolve();
+				});
 			});
 
 			if (expectedCheck) {
@@ -529,7 +847,7 @@ export class KomorebiUpdater {
 			}
 			return this.setState({
 				status: 'error',
-				errorMessage: error instanceof Error ? error.message : String(error),
+				errorMessage: formatFriendlyUpdateError(error instanceof Error ? error.message : String(error)),
 			});
 		} finally {
 			this.abortController = null;
