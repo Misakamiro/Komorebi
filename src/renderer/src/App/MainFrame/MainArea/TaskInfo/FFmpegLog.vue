@@ -4,7 +4,17 @@ import { useAppStore } from '@renderer/stores/appStore';
 import { TaskStatus } from '@common/types';
 import { diagnoseKomorebiFailure } from '@common/komorebiFailureDoctor';
 import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
-import { buildKomorebiVideoParams, defaultKomorebiVideoPreset, type KomorebiVideoPreset } from '@common/komorebiPresets';
+import {
+	buildKomorebiAudioParams,
+	buildKomorebiRemuxParams,
+	buildKomorebiVideoParams,
+	defaultKomorebiAudioPreset,
+	defaultKomorebiRemuxPreset,
+	defaultKomorebiVideoPreset,
+	type KomorebiAudioPreset,
+	type KomorebiRemuxPreset,
+	type KomorebiVideoPreset,
+} from '@common/komorebiPresets';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import Popup from '@renderer/components/Popup/Popup';
 
@@ -18,7 +28,7 @@ const selectedTasks = computed(() => {
 const fdText = computed(() => getKomorebiStudioText(appStore.frontendSettings.language).failureDoctor);
 const failureDiagnosis = computed(() => {
 	const task = selectedTasks.value.task;
-	if (!task || task.status !== TaskStatus.error) {
+	if (!task || task.kind === 'ncm' || task.status !== TaskStatus.error) {
 		return null;
 	}
 	return diagnoseKomorebiFailure(task.cmdData || '', task.after?.extra?.komorebiPreset);
@@ -29,38 +39,75 @@ const applyFailureFix = async () => {
 	const task = selectedTasks.value.task;
 	const taskId = selectedTasks.value.id;
 	const server = appStore.currentServer;
-	if (!diag || !task || taskId === undefined || !server || fixing.value) {
+	if (!diag || !task || task.kind === 'ncm' || taskId === undefined || !server || fixing.value) {
 		return;
 	}
 	fixing.value = true;
 	try {
-		const basePreset: KomorebiVideoPreset = {
-			...defaultKomorebiVideoPreset,
-			...(task.after?.extra?.komorebiPreset || appStore.komorebi.video),
-		};
+		const workflow = task.after?.extra?.komorebiWorkflow || 'video-compress';
 		const inputPaths = (task.after?.input?.files || []).map((f) => f.filePath).filter(Boolean) as string[];
-		let updatedPreset: KomorebiVideoPreset = { ...basePreset };
+		let rebuilt: any;
 
-		if (diag.actionKind === 'change-output-dir') {
-			const picked = await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
-			if (!picked?.[0]) {
+		if (workflow === 'audio-convert') {
+			const updatedAudio: KomorebiAudioPreset = {
+				...defaultKomorebiAudioPreset,
+				...(task.after?.extra?.komorebiPreset || appStore.komorebi.audio),
+			};
+			if (diag.actionKind === 'change-output-dir') {
+				const picked = await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
+				if (!picked?.[0]) return;
+				updatedAudio.outputDir = picked[0];
+				appStore.komorebi.audio.outputDir = picked[0];
+			} else if (diag.videoPatch?.extraFfmpegArgs) {
+				updatedAudio.extraFfmpegArgs = diag.videoPatch.extraFfmpegArgs;
+			} else {
 				return;
 			}
-			updatedPreset.outputDir = picked[0];
-			appStore.komorebi.video.outputDir = picked[0];
-		} else if (diag.actionKind === 'convert-subtitle-utf8' && basePreset.externalSubtitlePath) {
-			const res = await server.entity.convertSubtitleToUtf8(basePreset.externalSubtitlePath);
-			updatedPreset.externalSubtitlePath = res.utf8Path;
-			appStore.komorebi.video.externalSubtitlePath = res.utf8Path;
-			Popup({ message: fdText.value.subtitleConverted(res.detectedEncoding), level: 1 });
-		} else if (diag.videoPatch) {
-			updatedPreset = { ...updatedPreset, ...diag.videoPatch };
+			rebuilt = buildKomorebiAudioParams(inputPaths, updatedAudio);
+		} else if (workflow === 'remux') {
+			const updatedRemux: KomorebiRemuxPreset = {
+				...defaultKomorebiRemuxPreset,
+				...(task.after?.extra?.komorebiPreset || appStore.komorebi.remux),
+			};
+			if (diag.actionKind === 'change-output-dir') {
+				const picked = await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
+				if (!picked?.[0]) return;
+				updatedRemux.outputDir = picked[0];
+				appStore.komorebi.remux.outputDir = picked[0];
+			} else {
+				return;
+			}
+			rebuilt = buildKomorebiRemuxParams(inputPaths, updatedRemux);
 		} else {
-			return;
+			const basePreset: KomorebiVideoPreset = {
+				...defaultKomorebiVideoPreset,
+				...(task.after?.extra?.komorebiPreset || appStore.komorebi.video),
+			};
+			let updatedPreset: KomorebiVideoPreset = { ...basePreset };
+
+			if (diag.actionKind === 'change-output-dir') {
+				const picked = await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
+				if (!picked?.[0]) return;
+				updatedPreset.outputDir = picked[0];
+				appStore.komorebi.video.outputDir = picked[0];
+			} else if (diag.actionKind === 'convert-subtitle-utf8' && basePreset.externalSubtitlePath) {
+				const res = await server.entity.convertSubtitleToUtf8(basePreset.externalSubtitlePath);
+				updatedPreset.externalSubtitlePath = res.utf8Path;
+				appStore.komorebi.video.externalSubtitlePath = res.utf8Path;
+				Popup({ message: fdText.value.subtitleConverted(res.detectedEncoding), level: 1 });
+			} else if (diag.videoPatch) {
+				updatedPreset = { ...updatedPreset, ...diag.videoPatch };
+				if (appStore.selectedTask.has(taskId)) {
+					Object.assign(appStore.komorebi.video, diag.videoPatch);
+				}
+			} else {
+				return;
+			}
+			rebuilt = buildKomorebiVideoParams(inputPaths, updatedPreset);
 		}
 
-		const rebuilt = buildKomorebiVideoParams(inputPaths, updatedPreset);
 		await server.entity.setParameters([taskId], [rebuilt]);
+		task.after = rebuilt;
 		await server.entity.taskReset(taskId);
 		await server.entity.taskStart(taskId);
 		Popup({ message: fdText.value.fixedAndRetrying, level: 1 });
@@ -145,8 +192,8 @@ onMounted(() => {
 			margin: 0 12px 8px;
 			padding: 10px 12px;
 			border-radius: 8px;
-			background: hwb(358deg 90% 0% / 0.72);
-			border: 1px solid hwb(358deg 45% 10% / 0.45);
+			background: var(--dangerBg);
+			border: 1px solid var(--dangerBorder);
 			display: flex;
 			flex-direction: column;
 			gap: 6px;
@@ -159,7 +206,7 @@ onMounted(() => {
 			}
 			.fd-badge {
 				font-weight: 700;
-				color: hwb(358deg 15% 25%);
+				color: var(--dangerText);
 			}
 			.fd-title {
 				font-weight: 600;

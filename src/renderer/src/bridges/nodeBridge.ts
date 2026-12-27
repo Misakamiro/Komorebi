@@ -327,8 +327,9 @@ const nodeBridge = {
 
 	zoomPage(type: 'in' | 'out' | 'reset') {
 		if (window.jsb) {
-			const webFrame = window.jsb.webFrame;
-			const finalZoomLevel = type === 'reset' ? 0 : webFrame.zoomLevel + (type === 'in' ? 1 : -1);
+			const webFrame = window.jsb.webFrame as any;
+			const currentLevel = typeof webFrame.getZoomLevel === 'function' ? webFrame.getZoomLevel() : (webFrame.zoomLevel || 0);
+			const finalZoomLevel = type === 'reset' ? 0 : currentLevel + (type === 'in' ? 1 : -1);
 			webFrame.setZoomLevel(finalZoomLevel);
 		}
 	},
@@ -348,11 +349,11 @@ const nodeBridge = {
 		return window.jsb.ipcRenderer.invoke('updaterGetState');
 	},
 
-	updaterCheck(): Promise<UpdaterState | undefined> {
+	updaterCheck(mirrorPrefix?: string): Promise<UpdaterState | undefined> {
 		if (!window.jsb?.ipcRenderer) {
 			return Promise.resolve(undefined);
 		}
-		return window.jsb.ipcRenderer.invoke('updaterCheck');
+		return window.jsb.ipcRenderer.invoke('updaterCheck', mirrorPrefix);
 	},
 
 	updaterDownload(mirrorPrefix?: string): Promise<UpdaterState | undefined> {

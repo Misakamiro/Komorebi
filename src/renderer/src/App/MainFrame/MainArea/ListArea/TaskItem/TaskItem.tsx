@@ -56,7 +56,7 @@ export const TaskItem = defineComponent((props: Props) => {
 	// #region 预先计算以减少下方计算量
 
 	const outputDuration = computed(() => getOutputDuration(props.task));
-	const uploadFiles = computed(() => appStore.currentServer.data.uploadFiles.filter((uploadFile) => uploadFile.taskId === props.id));
+	const uploadFiles = computed(() => (appStore.currentServer?.data.uploadFiles || []).filter((uploadFile) => uploadFile.taskId === props.id));
 	const uploadStatus = computed(() => {
 		if (uploadFiles.value.length > 0 && props.task.status === TaskStatus.initializing) {
 			if (uploadFiles.value.every((file) => file.status !== 'error')) {
@@ -95,7 +95,7 @@ export const TaskItem = defineComponent((props: Props) => {
 			return '读取中';
 		} else {
 			const bps = kbps * 1000;
-			if (window.frontendSettings.useIEC) {
+			if (appStore.frontendSettings.useIEC) {
 				if (bps >= 10 * 1024 ** 2) {
 					return (bps / 1024 ** 2).toFixed(1) + ' Mibps';
 				} else {

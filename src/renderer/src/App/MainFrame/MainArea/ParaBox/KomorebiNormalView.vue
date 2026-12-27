@@ -226,9 +226,24 @@ const getVideoPresetKey = (preset?: Partial<KomorebiVideoPreset>) => {
 		preset.audioSource,
 		preset.aspectRatio || 'source',
 		preset.resolution || 'source',
+		preset.customWidth || '',
+		preset.customHeight || '',
 		preset.frameRate || preset.gifFps || 'auto',
 		preset.encodeSpeed || 'balanced',
 		preset.hardwareEncoder || 'auto',
+		preset.rateControlMode || 'auto',
+		preset.customCrf ?? '',
+		preset.targetVideoBitrateKbps ?? '',
+		preset.targetSizeMB ?? '',
+		preset.pixelFormat || 'auto',
+		preset.proPixelFormat || 'auto',
+		preset.hdrToSdr ? '1' : '0',
+		preset.trimStart || '',
+		preset.trimEnd || '',
+		preset.playbackSpeed ?? 1,
+		preset.cropRect ? `${preset.cropRect.width}x${preset.cropRect.height}:${preset.cropRect.x}:${preset.cropRect.y}` : '',
+		preset.audioCodec || 'auto',
+		preset.audioBitrateKbps ?? '',
 	].join('|');
 };
 const currentVideoPresetKey = computed(() => getVideoPresetKey(currentVideoPreset.value));
@@ -617,6 +632,10 @@ watch(videoContainerOptions, (items) => {
 	appStore.komorebi.video.container = pickFirstEnabled(items, appStore.komorebi.video.container) as any;
 }, { immediate: true });
 watch(() => [appStore.komorebi.video.container, appStore.komorebi.video.quality] as const, () => {
+	if (hydratingFromTask) {
+		lastVideoContainer.value = appStore.komorebi.video.container;
+		return;
+	}
 	const previousVideoContainer = lastVideoContainer.value;
 	const normalized = normalizeKomorebiVideoPreset(appStore.komorebi.video);
 	const currentFrameRate = appStore.komorebi.video.frameRate || appStore.komorebi.video.gifFps || 'auto';
@@ -711,6 +730,10 @@ watch(remuxContainerOptions, (items) => {
 	appStore.komorebi.remux.container = pickFirstEnabled(items, appStore.komorebi.remux.container) as any;
 }, { immediate: true });
 watch(() => appStore.komorebi.remux.container, () => {
+	if (hydratingFromTask) {
+		lastRemuxContainer.value = appStore.komorebi.remux.container;
+		return;
+	}
 	const previousRemuxContainer = lastRemuxContainer.value;
 	const normalized = normalizeKomorebiRemuxPreset(appStore.komorebi.remux);
 	if (normalized.container === 'amv' && previousRemuxContainer !== 'amv') {
@@ -1205,13 +1228,17 @@ watch(
 		hydratingFromTask = true;
 		if (taskWorkflow === 'video-compress') {
 			appStore.komorebi.workflow = 'video-compress';
-			appStore.komorebi.video = normalizeKomorebiVideoPreset({ ...defaultKomorebiVideoPreset, ...JSON.parse(JSON.stringify(taskPreset)) });
+			const hydrated = normalizeKomorebiVideoPreset({ ...defaultKomorebiVideoPreset, ...JSON.parse(JSON.stringify(taskPreset)) });
+			lastVideoContainer.value = hydrated.container;
+			appStore.komorebi.video = hydrated;
 		} else if (taskWorkflow === 'audio-convert') {
 			appStore.komorebi.workflow = 'audio-convert';
 			appStore.komorebi.audio = { ...defaultKomorebiAudioPreset, ...JSON.parse(JSON.stringify(taskPreset)) };
 		} else if (taskWorkflow === 'remux') {
 			appStore.komorebi.workflow = 'remux';
-			appStore.komorebi.remux = normalizeKomorebiRemuxPreset({ ...defaultKomorebiRemuxPreset, ...JSON.parse(JSON.stringify(taskPreset)) });
+			const hydrated = normalizeKomorebiRemuxPreset({ ...defaultKomorebiRemuxPreset, ...JSON.parse(JSON.stringify(taskPreset)) });
+			lastRemuxContainer.value = hydrated.container;
+			appStore.komorebi.remux = hydrated;
 		}
 		nextTick(() => { hydratingFromTask = false; });
 	},
@@ -1237,10 +1264,10 @@ const currentWorkflowPresetSnapshot = computed(() => {
 watch(
 	[() => appStore.komorebi.workflow, currentWorkflowPresetSnapshot],
 	() => {
-		if (hydratingFromTask || applyingAutoFix) return;
+		if (hydratingFromTask || applyingAutoFix || appStore.suppressLiveSync) return;
 		if (liveSyncTimer) clearTimeout(liveSyncTimer);
 		liveSyncTimer = setTimeout(() => {
-			if (hydratingFromTask || applyingAutoFix) return;
+			if (hydratingFromTask || applyingAutoFix || appStore.suppressLiveSync) return;
 			const wf = appStore.komorebi.workflow;
 			if (wf === 'ncm') {
 				if (selectedNcmTaskCount.value > 0) {
@@ -1259,6 +1286,7 @@ watch(
 
 onBeforeUnmount(() => {
 	if (liveSyncTimer) clearTimeout(liveSyncTimer);
+	if (highlightTimer) clearTimeout(highlightTimer);
 });
 
 const studioText = computed(() => getKomorebiStudioText(appStore.frontendSettings.language));
@@ -1446,9 +1474,20 @@ const runContactSheet = async () => {
 	}
 };
 const handlePreviewAdjustCrf = (delta: number) => {
-	appStore.komorebi.video.rateControlMode = 'crf';
-	const cur = Number.isFinite(appStore.komorebi.video.customCrf) ? appStore.komorebi.video.customCrf! : 23;
-	appStore.komorebi.video.customCrf = Math.max(0, Math.min(51, cur + delta));
+	const v = appStore.komorebi.video;
+	if (v.container === 'gif' || v.container === 'amv' || v.codec === 'mpeg4') return;
+	const qIdx = Math.max(0, Math.min(3, (v.quality || 2) - 1));
+	const baseMap: Record<string, number[]> = {
+		av1: [26, 32, 38, 44],
+		vp9: [26, 31, 36, 42],
+		hevc: [22, 26, 30, 34],
+		h264: [20, 23, 27, 31],
+	};
+	const maxCrf = (v.codec === 'av1' || v.codec === 'vp9') ? 63 : 51;
+	const fallbackCrf = (baseMap[v.codec] || baseMap.h264)[qIdx];
+	const cur = (v.rateControlMode === 'crf' && Number.isFinite(v.customCrf)) ? v.customCrf! : fallbackCrf;
+	v.rateControlMode = 'crf';
+	v.customCrf = Math.max(0, Math.min(maxCrf, cur + delta));
 	runAutoCorrectionForCurrentWorkflow();
 	replayInteractionPulse();
 };
@@ -1566,6 +1605,7 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 				:resolution-options="videoResolutionOptions"
 				:aspect-ratio-options="videoAspectRatioOptions"
 				:frame-rate-options="videoFrameRateOptions"
+				:power-tool-busy="powerToolBusy"
 				@open-visual-editor="openVisualEditorAt"
 				@open-preview-lab="showPreviewLab = true"
 				@validate="runAutoCorrectionForCurrentWorkflow"
@@ -2408,7 +2448,7 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 			transform: translateY(1px);
 		}
 		.cpu-fallback-note {
-			color: #b85c00;
+			color: var(--warnText);
 			font-size: 12px;
 			line-height: 18px;
 		}
@@ -2518,9 +2558,9 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 			color: var(--44);
 			box-shadow: 0 6px 16px hwb(var(--primaryColor) / 0.06);
 			&.warning {
-				background: rgba(217, 119, 6, 0.11);
-				border-color: rgba(217, 119, 6, 0.38);
-				color: #9a3412;
+				background: var(--warnBg);
+				border-color: var(--warnBorder);
+				color: var(--warnText);
 				box-shadow: 0 6px 16px rgba(217, 119, 6, 0.10);
 			}
 		}
@@ -2531,9 +2571,9 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 		border-radius: 6px;
 		font-size: 12px;
 		line-height: 18px;
-		background: rgba(217, 119, 6, 0.09);
-		border: 1px solid rgba(217, 119, 6, 0.28);
-		color: #b45309;
+		background: var(--warnBg);
+		border: 1px solid var(--warnBorder);
+		color: var(--warnText);
 	}
 	.scene-hint {
 		margin: -6px 0 12px;
@@ -2562,7 +2602,7 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 			align-items: center;
 			justify-content: space-between;
 			font-weight: 600;
-			color: #0369a1;
+			color: var(--tipText);
 			margin-bottom: 4px;
 		}
 		.correction-close {
@@ -2721,16 +2761,16 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 		flex-wrap: wrap;
 		.live-sync-status {
 			font-size: 12px;
-			color: hwb(145deg 15% 42%);
+			color: var(--okText);
 			font-weight: 500;
 		}
 		.live-sync-all-btn {
 			height: 26px;
 			padding: 0 12px;
 			border-radius: 6px;
-			border: 1px solid hwb(var(--primaryColor) / 0.35);
-			background: hwb(var(--primaryColor) / 0.1);
-			color: hwb(var(--primaryColor));
+			border: 1px solid var(--tipBorder);
+			background: var(--tipBg);
+			color: var(--primaryText);
 			font-size: 12px;
 			font-weight: 600;
 			cursor: pointer;
@@ -2772,15 +2812,15 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 		flex-wrap: wrap;
 	}
 	.scene-why-toggle {
-		border: 1px solid hwb(var(--primaryColor) / 0.3);
-		background: hwb(var(--primaryColor) / 0.08);
-		color: hwb(var(--primaryColor));
+		border: 1px solid var(--tipBorder);
+		background: var(--tipBg);
+		color: var(--primaryText);
 		border-radius: 999px;
 		padding: 2px 10px;
 		font-size: 11.5px;
 		cursor: pointer;
 		&:hover {
-			background: hwb(var(--primaryColor) / 0.16);
+			filter: brightness(1.08);
 		}
 	}
 	.scene-why-card {
@@ -2876,12 +2916,12 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 			font-size: 12px;
 			font-weight: 600;
 			cursor: pointer;
-			em { font-style: normal; color: hwb(var(--primaryColor)); margin-left: 2px; }
-			&:hover { border-color: hwb(var(--primaryColor)); color: hwb(var(--primaryColor)); }
+			em { font-style: normal; color: var(--primaryText); margin-left: 2px; }
+			&:hover { border-color: var(--primaryText); color: var(--primaryText); }
 			&.accent {
-				background: hwb(var(--primaryColor) / 0.12);
-				border-color: hwb(var(--primaryColor) / 0.45);
-				color: hwb(var(--primaryColor));
+				background: var(--tipBg);
+				border-color: var(--tipBorder);
+				color: var(--primaryText);
 			}
 		}
 		.sv-pro-badge {
@@ -2889,8 +2929,8 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 			font-size: 11px;
 			padding: 2px 8px;
 			border-radius: 999px;
-			background: hwb(280deg 88% 0%);
-			color: hwb(280deg 15% 35%);
+			background: var(--badgePurpleBg);
+			color: var(--badgePurpleText);
 			font-weight: 600;
 		}
 	}

@@ -327,15 +327,16 @@ export function sanitizeExtraFfmpegArgs(raw?: string): KomorebiExtraArgsSanitize
 			blockedTokens.push(tok);
 			continue;
 		}
-		if (BLOCKED_EXTRA_FLAGS_WITH_VALUE.has(lower)) {
+		if (BLOCKED_EXTRA_FLAGS_WITH_VALUE.has(lower) || /^-(?:c|codec|f|filter|filter_complex|vf|af|map|i|o|ss|t|to|hwaccel|hwaccel_output_format)(?::|$)/i.test(lower)) {
 			blockedTokens.push(tok);
 			if (i + 1 < rawTokens.length && !rawTokens[i + 1].startsWith('-')) {
 				blockedTokens.push(rawTokens[++i]);
 			}
 			continue;
 		}
-		// Reject bare positional output path tokens (must start with '-' or follow an accepted option flag)
-		if (!tok.startsWith('-') && tokens.length === 0) {
+		// Reject bare positional output path tokens (must start with '-' or immediately follow an accepted option flag)
+		const prevAccepted = tokens.length > 0 ? tokens[tokens.length - 1] : '';
+		if (!tok.startsWith('-') && (!prevAccepted || !prevAccepted.startsWith('-'))) {
 			blockedTokens.push(tok);
 			continue;
 		}
@@ -445,6 +446,12 @@ export function validateAndFixKomorebiVideoPreset(
 	if (!VIDEO_CONTAINERS.includes(out.container)) {
 		out.container = 'mp4';
 	}
+	if (!['h264', 'hevc', 'av1', 'vp9', 'mpeg4', 'gif', 'amv'].includes(out.codec)) {
+		out.codec = out.container === 'gif' ? 'gif' : out.container === 'amv' ? 'amv' : out.container === 'webm' ? 'av1' : 'h264';
+	}
+	if (!['source', 'external', 'none'].includes(out.audioSource || 'source')) {
+		out.audioSource = 'source';
+	}
 	if (!VIDEO_ASPECT_RATIOS.includes(out.aspectRatio || 'source')) {
 		out.aspectRatio = 'source';
 	}
@@ -504,7 +511,7 @@ export function validateAndFixKomorebiVideoPreset(
 			out.playbackSpeed = clampedSpeed;
 		}
 	}
-	if (out.audioStreamIndex !== undefined && out.audioStreamIndex !== 'auto') {
+	if (out.audioStreamIndex !== undefined && out.audioStreamIndex !== 'auto' && out.audioStreamIndex !== 'all') {
 		const idx = Math.floor(Number(out.audioStreamIndex));
 		out.audioStreamIndex = Number.isFinite(idx) && idx >= 0 ? idx : 'auto';
 	}
@@ -624,25 +631,44 @@ export function validateAndFixKomorebiVideoPreset(
 		});
 	}
 
-	// 3. 10-bit pixel format compatibility
+	// 3. 10-bit pixel format compatibility (covers both simple pixelFormat and Pro proPixelFormat)
 	const resolvedEnc = (context?.resolvedEncoder || '').toLowerCase();
 	const isHwEncoder = /_(?:nvenc|qsv|amf|videotoolbox)$/i.test(resolvedEnc)
 		|| (out.hardwareEncoder !== 'cpu' && ['h264', 'hevc', 'av1'].includes(out.codec) && !resolvedEnc && (context?.availableEncoders?.some((e) => e.startsWith(`${out.codec}_`)) ?? false));
-	if (out.pixelFormat === '10bit') {
-		const tenBitBlocked = out.codec === 'mpeg4'
-			|| out.codec === 'amv'
-			|| out.codec === 'gif'
-			|| out.container === 'flv'
-			|| out.container === 'avi'
-			|| (out.codec === 'h264' && (isHwEncoder || out.scene === 'social' || out.container === 'mp4'));
-		if (tenBitBlocked) {
-			out.pixelFormat = '8bit';
+	const tenBitBlocked = out.codec === 'mpeg4'
+		|| out.codec === 'amv'
+		|| out.codec === 'gif'
+		|| out.container === 'flv'
+		|| out.container === 'avi'
+		|| (out.codec === 'h264' && (isHwEncoder || out.scene === 'social' || out.container === 'mp4'));
+	if (out.pixelFormat === '10bit' && tenBitBlocked) {
+		out.pixelFormat = '8bit';
+		pushCorrection(corrections, {
+			code: 'PIXEL_FORMAT_10BIT_FALLBACK',
+			field: 'pixelFormat',
+			severity: 'auto-fixed',
+			from: '10bit',
+			to: '8bit',
+			messageKey: 'pixelFormat10BitFallback',
+			params: { codec: out.codec.toUpperCase(), container: out.container.toUpperCase() },
+		});
+	}
+	const isProHighChroma = Boolean(out.proPixelFormat && ['yuv422p10le', 'yuv444p', 'yuv444p10le'].includes(out.proPixelFormat));
+	const isPro10Bit = Boolean(out.proPixelFormat && /10le$/i.test(out.proPixelFormat));
+	if (out.proPixelFormat && out.proPixelFormat !== 'auto') {
+		const proFmtBlockedHard = ['mpeg4', 'amv', 'gif'].includes(out.codec)
+			|| (isPro10Bit && (out.pixelFormat === '8bit' || out.container === 'flv' || out.container === 'avi' || (out.codec === 'h264' && out.scene === 'social')));
+		// For 4:2:2 / 4:4:4 Pro chroma formats (not blocked by social/8bit/flv/avi), prefer CPU fallback (handled below) instead of stripping chroma
+		const pro420TenBitBlocked = (out.proPixelFormat === 'yuv420p10le' || out.proPixelFormat === 'p010le') && !isProHighChroma && tenBitBlocked;
+		if (proFmtBlockedHard || pro420TenBitBlocked) {
+			const prevFmt = out.proPixelFormat;
+			out.proPixelFormat = 'auto';
 			pushCorrection(corrections, {
-				code: 'PIXEL_FORMAT_10BIT_FALLBACK',
-				field: 'pixelFormat',
+				code: 'PRO_PIXFMT_10BIT_FALLBACK',
+				field: 'proPixelFormat',
 				severity: 'auto-fixed',
-				from: '10bit',
-				to: '8bit',
+				from: prevFmt,
+				to: '8-bit (yuv420p)',
 				messageKey: 'pixelFormat10BitFallback',
 				params: { codec: out.codec.toUpperCase(), container: out.container.toUpperCase() },
 			});
@@ -735,7 +761,7 @@ export function validateAndFixKomorebiVideoPreset(
 
 	// 4b. Burn-in subtitle validation
 	if (out.burnSubtitleMode && out.burnSubtitleMode !== 'none') {
-		if (out.container === 'amv') {
+		if (out.container === 'amv' || out.container === 'gif') {
 			out.burnSubtitleMode = 'none';
 			pushCorrection(corrections, {
 				code: 'HARDSUB_UNSUPPORTED_CONTAINER',
@@ -744,7 +770,7 @@ export function validateAndFixKomorebiVideoPreset(
 				from: preset.burnSubtitleMode,
 				to: 'none',
 				messageKey: 'hardsubUnsupported',
-				params: { container: 'AMV' },
+				params: { container: out.container.toUpperCase() },
 			});
 		} else if (out.burnSubtitleMode === 'external' && out.externalSubtitlePath?.trim()) {
 			const cleanedSub = out.externalSubtitlePath.trim().replace(/^["']|["']$/g, '');
@@ -789,14 +815,13 @@ export function validateAndFixKomorebiVideoPreset(
 				severity: 'auto-fixed',
 				from: 'on',
 				to: 'off',
-				messageKey: 'targetSizeClamped',
-				params: { value: '2-Pass OFF' },
+				messageKey: 'twoPassDisabled',
 			});
 		}
 	}
 
 	// Pro Codec & Color auto-corrections
-	if (out.rateControlMode === 'cbr') {
+	if (out.rateControlMode === 'cbr' && out.container !== 'gif' && out.container !== 'amv') {
 		const rawBr = Number(out.targetVideoBitrateKbps);
 		if (!Number.isFinite(rawBr) || rawBr < 100) {
 			out.targetVideoBitrateKbps = 4000;
@@ -808,6 +833,17 @@ export function validateAndFixKomorebiVideoPreset(
 				to: '4000k',
 				messageKey: 'videoBitrateClamped',
 				params: { value: 4000 },
+			});
+		} else if (rawBr > 150000) {
+			out.targetVideoBitrateKbps = 150000;
+			pushCorrection(corrections, {
+				code: 'CBR_BITRATE_CLAMPED',
+				field: 'targetVideoBitrateKbps',
+				severity: 'auto-fixed',
+				from: `${rawBr}k`,
+				to: '150000k',
+				messageKey: 'videoBitrateClamped',
+				params: { value: 150000 },
 			});
 		}
 	}
@@ -844,8 +880,7 @@ export function validateAndFixKomorebiVideoPreset(
 				severity: 'auto-fixed',
 				from: String(out.proCodec.bframes),
 				to: '0',
-				messageKey: 'crfClamped',
-				params: { value: 0 },
+				messageKey: 'baselineNoBframes',
 			});
 		}
 		if (typeof pc.maxrateKbps === 'number' && Number.isFinite(pc.maxrateKbps) && typeof out.targetVideoBitrateKbps === 'number' && pc.maxrateKbps > 0 && pc.maxrateKbps < out.targetVideoBitrateKbps) {
@@ -878,7 +913,7 @@ export function validateAndFixKomorebiVideoPreset(
 		out.proCodec = pc;
 	}
 
-	// Pro pixel format vs HW encoder guard (4:2:2 / 4:4:4 are not supported by standard H.264/HEVC consumer HW encoders)
+	// Pro pixel format vs HW encoder & Profile bit-depth consistency guard
 	if (out.proPixelFormat && ['yuv422p10le', 'yuv444p', 'yuv444p10le'].includes(out.proPixelFormat) && (isHwEncoder || (out.hardwareEncoder && out.hardwareEncoder !== 'cpu'))) {
 		out.hardwareEncoder = 'cpu';
 		pushCorrection(corrections, {
@@ -887,9 +922,44 @@ export function validateAndFixKomorebiVideoPreset(
 			severity: 'auto-fixed',
 			from: preset.hardwareEncoder || 'auto',
 			to: 'cpu',
-			messageKey: 'pixelFormat10BitFallback',
-			params: { encoder: out.proPixelFormat },
+			messageKey: 'proPixFmtCpuFallback',
+			params: { format: out.proPixelFormat },
 		});
+	}
+	if (out.proCodec?.profile && out.proCodec.profile !== 'auto') {
+		const effFmt = out.proPixelFormat && out.proPixelFormat !== 'auto'
+			? out.proPixelFormat
+			: (out.pixelFormat === '10bit' ? 'yuv420p10le' : (out.codec === 'hevc' && out.pixelFormat !== '8bit' && !isHwEncoder ? 'yuv420p10le' : 'yuv420p'));
+		if (out.codec === 'h264') {
+			let neededProfile: string | null = null;
+			if (/444/i.test(effFmt) && out.proCodec.profile !== 'high444') neededProfile = 'high444';
+			else if (/422/i.test(effFmt) && !['high422', 'high444'].includes(out.proCodec.profile)) neededProfile = 'high422';
+			else if (/10le$/i.test(effFmt) && ['baseline', 'main', 'high'].includes(out.proCodec.profile)) neededProfile = 'high10';
+			if (neededProfile) {
+				const prevProf = out.proCodec.profile;
+				out.proCodec = { ...out.proCodec, profile: neededProfile as any };
+				pushCorrection(corrections, {
+					code: 'H264_PROFILE_BITDEPTH_ALIGN',
+					field: 'profile',
+					severity: 'auto-fixed',
+					from: prevProf,
+					to: neededProfile,
+					messageKey: 'containerVideoCodec',
+					params: { container: effFmt, from: prevProf, to: neededProfile },
+				});
+			}
+		} else if (out.codec === 'hevc' && /10le$/i.test(effFmt) && out.proCodec.profile === 'main') {
+			out.proCodec = { ...out.proCodec, profile: 'main10' };
+			pushCorrection(corrections, {
+				code: 'HEVC_PROFILE_BITDEPTH_ALIGN',
+				field: 'profile',
+				severity: 'auto-fixed',
+				from: 'main',
+				to: 'main10',
+				messageKey: 'containerVideoCodec',
+				params: { container: effFmt, from: 'main', to: 'main10' },
+			});
+		}
 	}
 
 	// HDR -> SDR color tag consistency guard
@@ -907,28 +977,28 @@ export function validateAndFixKomorebiVideoPreset(
 			severity: 'auto-fixed',
 			from: 'BT.2020/HDR',
 			to: 'BT.709 SDR',
-			messageKey: 'pixelFormat10BitFallback',
-			params: { encoder: 'BT.709' },
+			messageKey: 'hdrToSdrColorTags',
 		});
 	}
 
-	// Privacy boxes clamping (max 8 boxes, even dimensions >= 16, within source bounds)
+	// Privacy boxes clamping (max 8 boxes, even dimensions >= 16, strictly within source bounds using floorEven)
+	const floorEven = (v: number) => Math.max(16, Math.floor(v / 2) * 2);
 	if (Array.isArray(out.privacyBoxes) && out.privacyBoxes.length) {
 		const ctxW = context?.sourceWidth || context?.mediaHints?.videoWidth || 7680;
 		const ctxH = context?.sourceHeight || context?.mediaHints?.videoHeight || 4320;
 		out.privacyBoxes = out.privacyBoxes
 			.slice(0, 8)
 			.map((box) => {
-				const x = Math.max(0, Math.min(ctxW - 16, Math.floor(Number(box.x) || 0)));
-				const y = Math.max(0, Math.min(ctxH - 16, Math.floor(Number(box.y) || 0)));
+				const x = Math.max(0, Math.min(Math.max(0, ctxW - 16), Math.floor(Number(box.x) || 0)));
+				const y = Math.max(0, Math.min(Math.max(0, ctxH - 16), Math.floor(Number(box.y) || 0)));
 				const maxW = Math.max(16, ctxW - x);
 				const maxH = Math.max(16, ctxH - y);
 				return {
 					...box,
 					x,
 					y,
-					width: roundEven(clamp(Number(box.width) || 64, 16, maxW)),
-					height: roundEven(clamp(Number(box.height) || 64, 16, maxH)),
+					width: floorEven(clamp(Number(box.width) || 64, 16, maxW)),
+					height: floorEven(clamp(Number(box.height) || 64, 16, maxH)),
 					style: (['blur', 'mosaic', 'solid'].includes(box.style) ? box.style : 'blur') as 'blur' | 'mosaic' | 'solid',
 					strength: clamp(Math.round(Number(box.strength) || 5), 1, 10),
 				};
@@ -941,21 +1011,21 @@ export function validateAndFixKomorebiVideoPreset(
 		}
 	}
 
-	// 5. Custom width/height & cropRect validation (must be even & within safe bounds)
+	// 5. Custom width/height & cropRect validation (must be even & strictly within safe bounds)
 	if (out.cropRect) {
 		const rawW = Number(out.cropRect.width);
 		const rawH = Number(out.cropRect.height);
-		const rawX = Math.max(0, Math.floor(Number(out.cropRect.x) || 0));
-		const rawY = Math.max(0, Math.floor(Number(out.cropRect.y) || 0));
+		const ctxW = context?.sourceWidth || context?.mediaHints?.videoWidth;
+		const ctxH = context?.sourceHeight || context?.mediaHints?.videoHeight;
+		const rawX = Math.max(0, Math.min(ctxW && ctxW >= 16 ? ctxW - 16 : 7664, Math.floor(Number(out.cropRect.x) || 0)));
+		const rawY = Math.max(0, Math.min(ctxH && ctxH >= 16 ? ctxH - 16 : 4304, Math.floor(Number(out.cropRect.y) || 0)));
 		if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW < 16 || rawH < 16) {
 			out.cropRect = undefined;
 		} else {
-			const ctxW = context?.sourceWidth || context?.mediaHints?.videoWidth;
-			const ctxH = context?.sourceHeight || context?.mediaHints?.videoHeight;
 			const maxW = ctxW && ctxW >= 16 ? Math.max(16, ctxW - rawX) : 7680;
 			const maxH = ctxH && ctxH >= 16 ? Math.max(16, ctxH - rawY) : 4320;
-			const safeW = roundEven(clamp(rawW, 16, maxW));
-			const safeH = roundEven(clamp(rawH, 16, maxH));
+			const safeW = floorEven(clamp(rawW, 16, maxW));
+			const safeH = floorEven(clamp(rawH, 16, maxH));
 			out.cropRect = { width: safeW, height: safeH, x: rawX, y: rawY };
 		}
 	}
@@ -1038,6 +1108,32 @@ export function validateAndFixKomorebiVideoPreset(
 			});
 		}
 
+		if (out.audioCodec === 'copy' && context?.mediaHints?.audioCodec) {
+			const srcAudio = context.mediaHints.audioCodec.toLowerCase();
+			const copyCompatible = out.container === 'webm'
+				? ['opus', 'vorbis'].includes(srcAudio)
+				: out.container === 'mp4'
+					? ['aac', 'mp3', 'ac3', 'eac3', 'alac', 'opus', 'flac', 'mp2'].includes(srcAudio)
+					: out.container === 'flv'
+						? ['aac', 'mp3'].includes(srcAudio)
+						: out.container === 'm4v'
+							? ['aac', 'ac3', 'eac3', 'alac'].includes(srcAudio)
+							: true;
+			if (!copyCompatible) {
+				const fallbackAudio: KomorebiVideoAudioCodec = out.container === 'webm' ? 'opus' : 'aac';
+				out.audioCodec = fallbackAudio;
+				pushCorrection(corrections, {
+					code: 'CONTAINER_AUDIO_CODEC',
+					field: 'audioCodec',
+					severity: 'auto-fixed',
+					from: `copy (${srcAudio.toUpperCase()})`,
+					to: fallbackAudio.toUpperCase(),
+					messageKey: 'containerAudioCodec',
+					params: { container: out.container.toUpperCase(), from: srcAudio.toUpperCase(), to: fallbackAudio.toUpperCase() },
+				});
+			}
+		}
+
 		if (out.audioStreamIndex === 'all' && ['flv', 'amv', '3gp'].includes(out.container)) {
 			out.audioStreamIndex = 'auto';
 			pushCorrection(corrections, {
@@ -1046,8 +1142,8 @@ export function validateAndFixKomorebiVideoPreset(
 				severity: 'auto-fixed',
 				from: 'all',
 				to: 'auto',
-				messageKey: 'audioChannelsClamped',
-				params: { codec: out.container.toUpperCase(), channels: 1 },
+				messageKey: 'multiAudioContainerCap',
+				params: { container: out.container.toUpperCase() },
 			});
 		}
 
@@ -1057,12 +1153,15 @@ export function validateAndFixKomorebiVideoPreset(
 		if (typeof out.audioFadeSec === 'number' && Number.isFinite(out.audioFadeSec)) {
 			out.audioFadeSec = clamp(Math.round(out.audioFadeSec * 10) / 10, 0, 15);
 		}
+		if (typeof out.audioFadeOutSec === 'number' && Number.isFinite(out.audioFadeOutSec)) {
+			out.audioFadeOutSec = clamp(Math.round(out.audioFadeOutSec * 10) / 10, 0, 15);
+		}
 
 		const effectiveAudioCodec: string = out.audioCodec && out.audioCodec !== 'auto'
 			? out.audioCodec
 			: (['av1', 'vp9'].includes(out.codec) || out.container === 'webm' ? 'opus' : 'aac');
 
-		// Opus valid sample rates
+		// Opus / MP3 / AC3 valid sample rates
 		if (effectiveAudioCodec === 'opus' && typeof out.audioSampleRate === 'number') {
 			const nearest = getNearestOpusSampleRate(out.audioSampleRate);
 			if (nearest !== out.audioSampleRate) {
@@ -1077,6 +1176,28 @@ export function validateAndFixKomorebiVideoPreset(
 				});
 				out.audioSampleRate = nearest as 22050 | 44100 | 48000;
 			}
+		} else if (effectiveAudioCodec === 'mp3' && typeof out.audioSampleRate === 'number' && out.audioSampleRate > 48000) {
+			pushCorrection(corrections, {
+				code: 'AUDIO_SAMPLE_RATE_CAP',
+				field: 'audioSampleRate',
+				severity: 'auto-fixed',
+				from: `${out.audioSampleRate} Hz`,
+				to: '48000 Hz',
+				messageKey: 'audioSampleRateClamped',
+				params: { codec: 'MP3', rate: 48000 },
+			});
+			out.audioSampleRate = 48000;
+		} else if (effectiveAudioCodec === 'ac3' && typeof out.audioSampleRate === 'number' && ![32000, 44100, 48000].includes(out.audioSampleRate)) {
+			pushCorrection(corrections, {
+				code: 'AUDIO_SAMPLE_RATE_CAP',
+				field: 'audioSampleRate',
+				severity: 'auto-fixed',
+				from: `${out.audioSampleRate} Hz`,
+				to: '48000 Hz',
+				messageKey: 'audioSampleRateClamped',
+				params: { codec: 'AC3', rate: 48000 },
+			});
+			out.audioSampleRate = 48000;
 		}
 
 		// MP3 / AC3 bitrate & channel caps
@@ -1117,16 +1238,27 @@ export function validateAndFixKomorebiVideoPreset(
 			}
 		}
 
-		if (effectiveAudioCodec === 'mp3' && out.audioChannels === 6) {
+		if (effectiveAudioCodec === 'mp3' && typeof out.audioChannels === 'number' && out.audioChannels > 2) {
 			out.audioChannels = 2;
 			pushCorrection(corrections, {
 				code: 'MP3_MAX_STEREO',
 				field: 'audioChannels',
 				severity: 'auto-fixed',
-				from: '5.1',
+				from: `${preset.audioChannels}ch`,
 				to: '2.0',
 				messageKey: 'audioChannelsClamped',
 				params: { codec: 'MP3', channels: 2 },
+			});
+		} else if (effectiveAudioCodec === 'ac3' && typeof out.audioChannels === 'number' && out.audioChannels > 6) {
+			out.audioChannels = 6;
+			pushCorrection(corrections, {
+				code: 'AC3_MAX_51',
+				field: 'audioChannels',
+				severity: 'auto-fixed',
+				from: `${preset.audioChannels}ch`,
+				to: '5.1',
+				messageKey: 'audioChannelsClamped',
+				params: { codec: 'AC3', channels: 6 },
 			});
 		}
 	}
@@ -1146,7 +1278,7 @@ export function validateAndFixKomorebiVideoPreset(
 	}
 
 	// 8. Trim range validation
-	const trimResult = parseAndValidateTrimRange(out.trimStart, out.trimEnd, context?.sourceDurationSec);
+	const trimResult = parseAndValidateTrimRange(out.trimStart, out.trimEnd, context?.sourceDurationSec || context?.mediaHints?.durationSec);
 	corrections.push(...trimResult.corrections);
 	if (trimResult.corrections.some((c) => c.field === 'trimStart')) {
 		out.trimStart = trimResult.startText || '';
@@ -1257,7 +1389,18 @@ export function validateAndFixKomorebiAudioPreset(
 				});
 				out.sampleRate = nearest as 22050 | 44100 | 48000 | 96000;
 			}
-		} else if (['mp3', 'wma', 'ac3', 'mp2'].includes(out.format) && out.sampleRate > 48000) {
+		} else if (out.format === 'ac3' && ![32000, 44100, 48000].includes(out.sampleRate)) {
+			pushCorrection(corrections, {
+				code: 'AUDIO_SAMPLE_RATE_CAP',
+				field: 'sampleRate',
+				severity: 'auto-fixed',
+				from: `${out.sampleRate} Hz`,
+				to: '48000 Hz',
+				messageKey: 'audioSampleRateClamped',
+				params: { codec: 'AC3', rate: 48000 },
+			});
+			out.sampleRate = 48000;
+		} else if (['mp3', 'wma', 'mp2'].includes(out.format) && out.sampleRate > 48000) {
 			pushCorrection(corrections, {
 				code: 'AUDIO_SAMPLE_RATE_CAP',
 				field: 'sampleRate',
@@ -1271,13 +1414,38 @@ export function validateAndFixKomorebiAudioPreset(
 		}
 	}
 
-	if (['mp3', 'wma', 'mp2'].includes(out.format) && out.channels === 6) {
+	if (out.format === 'mp2' && typeof out.customBitrateKbps === 'number' && Number.isFinite(out.customBitrateKbps) && out.customBitrateKbps > 0) {
+		const isLowRate = out.sampleRate === 22050;
+		const legalMp2 = isLowRate
+			? [32, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+			: [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
+		let nearest = legalMp2[0];
+		for (const b of legalMp2) {
+			if (Math.abs(b - out.customBitrateKbps) < Math.abs(nearest - out.customBitrateKbps)) {
+				nearest = b;
+			}
+		}
+		if (nearest !== out.customBitrateKbps) {
+			out.customBitrateKbps = nearest;
+			pushCorrection(corrections, {
+				code: 'AUDIO_BITRATE_CLAMPED',
+				field: 'customBitrateKbps',
+				severity: 'auto-fixed',
+				from: `${preset.customBitrateKbps}k`,
+				to: `${nearest}k`,
+				messageKey: 'audioBitrateClamped',
+				params: { codec: 'MP2', value: nearest },
+			});
+		}
+	}
+
+	if (['mp3', 'wma', 'mp2'].includes(out.format) && typeof out.channels === 'number' && out.channels > 2) {
 		out.channels = 2;
 		pushCorrection(corrections, {
 			code: 'AUDIO_CHANNELS_CAP',
 			field: 'channels',
 			severity: 'auto-fixed',
-			from: '5.1',
+			from: `${preset.channels}ch`,
 			to: '2.0',
 			messageKey: 'audioChannelsClamped',
 			params: { codec: out.format.toUpperCase(), channels: 2 },

@@ -6,6 +6,7 @@ import i11n from '@common/i11n/i11n';
 import { formatSize } from '@common/utils';
 import { TaskStatus } from '@common/types';
 import Msgbox from '@renderer/components/Msgbox/Msgbox';
+import { ButtonType } from '@renderer/components/Button/Button';
 
 const appStore = useAppStore();
 
@@ -43,14 +44,22 @@ const busyTaskCount = computed(() => {
 const speedText = computed(() => {
 	const bps = updater.value.bytesPerSecond;
 	if (!bps || bps <= 0) return '';
-	return `${formatSize(bps, undefined, appStore.frontendSettings.useIEC)}/s`;
+	return `${formatSize(bps, appStore.frontendSettings.useIEC)}/s`;
 });
 
 const progressText = computed(() => {
-	const d = formatSize(updater.value.downloadedBytes, undefined, appStore.frontendSettings.useIEC);
-	const t = updater.value.totalBytes > 0 ? formatSize(updater.value.totalBytes, undefined, appStore.frontendSettings.useIEC) : '?';
+	const d = formatSize(updater.value.downloadedBytes, appStore.frontendSettings.useIEC);
+	const t = updater.value.totalBytes > 0 ? formatSize(updater.value.totalBytes, appStore.frontendSettings.useIEC) : '?';
 	return `${d} / ${t}${speedText.value ? ` · ${speedText.value}` : ''}`;
 });
+
+const handlePrimaryAction = () => {
+	if (updater.value.status === 'error' && !updater.value.assetName) {
+		void appStore.checkForUpdates(true);
+		return;
+	}
+	void appStore.downloadAppUpdate();
+};
 
 const close = () => {
 	appStore.showUpdateDialog = false;
@@ -65,7 +74,8 @@ const handleInstall = async () => {
 			buttons: [
 				{
 					text: tr.value.installNow,
-					role: 'danger',
+					type: ButtonType.Danger,
+					role: 'confirm',
 					callback: async () => {
 						await appStore.installAppUpdate();
 					},
@@ -148,8 +158,8 @@ const handleInstall = async () => {
 							<button
 								v-if="updater.status === 'available' || updater.status === 'error'"
 								class="primary"
-								@click="appStore.downloadAppUpdate()"
-							>{{ tr.downloadBtn }}</button>
+								@click="handlePrimaryAction"
+							>{{ updater.status === 'error' && !updater.assetName ? tr.checkNow : tr.downloadBtn }}</button>
 						</template>
 					</div>
 				</footer>
@@ -278,15 +288,17 @@ const handleInstall = async () => {
 	font-size: 13px;
 	padding: 8px 10px;
 	border-radius: 8px;
-	background: rgba(16, 185, 129, 0.12);
-	color: #047857;
+	background: var(--okBg);
+	border: 1px solid var(--okBorder);
+	color: var(--okText);
 }
 .status-err {
 	font-size: 13px;
 	padding: 8px 10px;
 	border-radius: 8px;
-	background: rgba(239, 68, 68, 0.11);
-	color: #b91c1c;
+	background: var(--dangerBg);
+	border: 1px solid var(--dangerBorder);
+	color: var(--dangerText);
 	display: flex;
 	flex-direction: column;
 	gap: 8px;
@@ -299,7 +311,7 @@ const handleInstall = async () => {
 		height: 30px;
 		padding: 0 10px;
 		border-radius: 6px;
-		border: 1px solid rgba(185, 28, 28, 0.35);
+		border: 1px solid var(--dangerBorder);
 		background: hwb(var(--bg100));
 		color: var(--22);
 		font-size: 12.5px;

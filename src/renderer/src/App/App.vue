@@ -46,21 +46,12 @@ onMounted(async () => {
 	if (nodeBridge.env === 'electron') {
 		// electron 环境自动连接 localhost
 		if (location.href.startsWith('file')) {
-			// 打包后的 electron 环境首先启动 service 再连接
-			let servicePort = 33269;
-			Promise.race([
-				nodeBridge.startService().then((port) => {
-					if (Number.isFinite(port)) {
-						servicePort = port;
-					}
-				}).catch((error) => {
-					console.warn('Start local service failed', error);
-				}),
-				wait(5000),
-			]).finally(() => {
-				appStore.initializeServer(firstServerId, 'localhost', servicePort, '', '', 10).catch((error) => {
-					console.warn('Initialize local server failed', error);
-				});
+			// 打包后的 electron 环境先等待本地 service 启动并拿到真实端口再连接，避免 5s 竞态误连被占用的 33269
+			nodeBridge.startService().then((port) => {
+				const resolvedPort = Number.isFinite(port) && port > 0 ? port : 33269;
+				return appStore.initializeServer(firstServerId, 'localhost', resolvedPort, '', '', 10);
+			}).catch((error) => {
+				console.warn('Start or initialize local service failed', error);
 			});
 		} else {
 			appStore.initializeServer(firstServerId, 'localhost', 33269, '', '');
@@ -159,7 +150,7 @@ onMounted(async () => {
 			}
 		}
 		await appStore.hydrateKomorebiGlobalPresets();
-		appStore.hydrateKomorebiProfiles();
+		await appStore.hydrateKomorebiProfiles();
 		void appStore.hydrateServiceSettings();
 		const storedFrontendSettings = await nodeBridge.localStorage.get('frontendSettings') || {};
 		if (!storedFrontendSettings.colorThemeMode && storedFrontendSettings.colorTheme) {
@@ -300,7 +291,7 @@ onUnmounted(() => {
 		h3 {
 			margin: 0 0 8px;
 			font-size: 16px;
-			color: #b45309;
+			color: var(--warnText);
 		}
 		p {
 			margin: 0 0 16px;

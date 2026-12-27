@@ -1,5 +1,6 @@
 import type { KomorebiVideoCodec, KomorebiVideoContainer, KomorebiVideoPreset } from './komorebiPresets';
-import { sanitizeExtraFfmpegArgs } from './komorebiValidator';
+import { formatTrimSeconds, sanitizeExtraFfmpegArgs } from './komorebiValidator';
+import { parseTimeString } from './utils';
 
 export interface KomorebiCliImportResult {
 	patch: Partial<KomorebiVideoPreset>;
@@ -78,6 +79,7 @@ export function parseFfmpegCliToPreset(rawCommand: string): KomorebiCliImportRes
 	}
 
 	const mark = (field: string) => recognized.add(field);
+	let parsedDurationArg = '';
 
 	for (; i < tokens.length; i++) {
 		const tok = tokens[i];
@@ -158,8 +160,12 @@ export function parseFfmpegCliToPreset(rawCommand: string): KomorebiCliImportRes
 			patch.trimStart = next;
 			mark('trimStart');
 			i++;
-		} else if ((tok === '-to' || tok === '-t') && next) {
+		} else if (tok === '-to' && next) {
 			patch.trimEnd = next;
+			mark('trimEnd');
+			i++;
+		} else if (tok === '-t' && next) {
+			parsedDurationArg = next;
 			mark('trimEnd');
 			i++;
 		} else if ((tok === '-c:a' || tok === '-acodec') && next) {
@@ -184,15 +190,15 @@ export function parseFfmpegCliToPreset(rawCommand: string): KomorebiCliImportRes
 			i++;
 		} else if (tok === '-ac' && next) {
 			const ch = Number(next);
-			if (ch === 1 || ch === 2 || ch === 6) {
-				patch.audioChannels = ch;
+			if (ch === 1 || ch === 2 || ch === 3 || ch === 6 || ch === 8) {
+				patch.audioChannels = ch as any;
 				mark('audioChannels');
 			}
 			i++;
 		} else if (tok === '-ar' && next) {
 			const sr = Number(next);
-			if (sr === 22050 || sr === 44100 || sr === 48000) {
-				patch.audioSampleRate = sr;
+			if (sr === 22050 || sr === 44100 || sr === 48000 || sr === 96000) {
+				patch.audioSampleRate = sr as any;
 				mark('audioSampleRate');
 			}
 			i++;
@@ -217,7 +223,7 @@ export function parseFfmpegCliToPreset(rawCommand: string): KomorebiCliImportRes
 			i++;
 		} else if (tok === '-vf' && next) {
 			const vf = next;
-			if (/transpose=2,transpose=2/.test(vf)) { patch.rotate = '180'; mark('rotate'); }
+			if (/transpose=2,transpose=2|transpose=1,transpose=1/.test(vf)) { patch.rotate = '180'; mark('rotate'); }
 			else if (/transpose=1/.test(vf)) { patch.rotate = '90'; mark('rotate'); }
 			else if (/transpose=2/.test(vf)) { patch.rotate = '270'; mark('rotate'); }
 			if (/\bhflip\b/.test(vf)) { patch.flip = 'hflip'; mark('flip'); }
@@ -238,8 +244,12 @@ export function parseFfmpegCliToPreset(rawCommand: string): KomorebiCliImportRes
 				mark('cropRect');
 			}
 			const speedMatch = vf.match(/setpts=PTS\/(\d+(?:\.\d+)?)/i);
+			const mulSpeedMatch = vf.match(/setpts=(\d+(?:\.\d+)?)\*PTS/i);
 			if (speedMatch) {
 				patch.playbackSpeed = Number(speedMatch[1]);
+				mark('playbackSpeed');
+			} else if (mulSpeedMatch && Number(mulSpeedMatch[1]) > 0) {
+				patch.playbackSpeed = Math.round((1 / Number(mulSpeedMatch[1])) * 100) / 100;
 				mark('playbackSpeed');
 			}
 			const scaleHeightMatch = vf.match(/scale=-?\d+:(\d+)/);
@@ -273,9 +283,12 @@ export function parseFfmpegCliToPreset(rawCommand: string): KomorebiCliImportRes
 			}
 		} else if (tok === '-preset' && next) {
 			const p = next.toLowerCase();
-			if (['ultrafast', 'superfast', 'veryfast', 'faster', 'p1', 'p2'].includes(p)) patch.encodeSpeed = 'fast';
-			else if (['slow', 'slower', 'veryslow', 'p6', 'p7'].includes(p)) patch.encodeSpeed = 'low';
-			else patch.encodeSpeed = 'balanced';
+			if (['ultrafast', 'superfast', 'veryfast', 'faster', 'p1', 'p2'].includes(p)) {
+				patch.encodeSpeed = 'fast';
+			} else {
+				patch.encodeSpeed = 'balanced';
+			}
+			patch.proCodec = { ...(patch.proCodec || {}), nativePreset: p };
 			mark('encodeSpeed');
 			i++;
 		} else {
@@ -283,7 +296,22 @@ export function parseFfmpegCliToPreset(rawCommand: string): KomorebiCliImportRes
 		}
 	}
 
-	const sanitized = sanitizeExtraFfmpegArgs(leftover.join(' '));
+	// Resolve -t duration relative to -ss start time so trimEnd >= trimStart
+	if (parsedDurationArg && !patch.trimEnd) {
+		const durSec = parseTimeString(parsedDurationArg);
+		const startSec = patch.trimStart ? parseTimeString(patch.trimStart) : 0;
+		if (Number.isFinite(durSec) && durSec > 0) {
+			const safeStart = Number.isFinite(startSec) && startSec >= 0 ? startSec : 0;
+			patch.trimEnd = formatTrimSeconds(safeStart + durSec);
+		} else {
+			patch.trimEnd = parsedDurationArg;
+		}
+	}
+
+	const requotedLeftover = leftover
+		.map((t) => (/\s/.test(t) ? `"${t.replace(/"/g, '\\"')}"` : t))
+		.join(' ');
+	const sanitized = sanitizeExtraFfmpegArgs(requotedLeftover);
 	if (sanitized.sanitizedText) {
 		patch.extraFfmpegArgs = sanitized.sanitizedText;
 	}

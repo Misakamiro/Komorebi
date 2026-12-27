@@ -80,31 +80,49 @@ interface UiWatchRule {
 	workflow: 'video-compress';
 	profileName?: string;
 	videoPreset?: Record<string, any>;
+	recursive?: boolean;
 	stableSeconds?: number;
+	_origProfileName?: string;
 }
 
 const wfText = computed(() => getKomorebiStudioText(appStore.frontendSettings.language).watchFolder);
 const watchRules = ref<UiWatchRule[]>([]);
+const watchLoaded = ref(false);
 const watchSaving = ref(false);
+
+const stripPerFilePresetEdits = (preset?: Record<string, any>) => {
+	if (!preset) return undefined;
+	const cloned = JSON.parse(JSON.stringify(preset));
+	delete cloned.cropRect;
+	delete cloned.privacyBoxes;
+	return cloned;
+};
 
 const loadWatchFolders = async () => {
 	try {
 		const res = await appStore.currentServer?.entity.getWatchFolders();
 		if (Array.isArray(res?.rules)) {
-			watchRules.value = res.rules;
+			watchRules.value = res.rules.map((r: any) => ({ ...r, _origProfileName: r.profileName }));
+			watchLoaded.value = true;
 		}
-	} catch {}
+	} catch {
+		watchLoaded.value = false;
+	}
 };
 
 const addWatchRule = () => {
 	if (watchRules.value.length >= 5) return;
+	watchLoaded.value = true;
 	watchRules.value.push({
 		id: `wf-${Date.now()}`,
 		enabled: false,
 		watchDir: '',
 		outputDir: '',
 		workflow: 'video-compress',
+		recursive: false,
 		stableSeconds: 3,
+		videoPreset: stripPerFilePresetEdits(appStore.komorebi.video),
+		_origProfileName: undefined,
 	});
 };
 
@@ -115,31 +133,47 @@ const pickWatchDir = async (rule: UiWatchRule, field: 'watchDir' | 'outputDir') 
 	}
 };
 
-const saveWatchRules = async () => {
+const saveWatchRules = async (): Promise<boolean> => {
 	const server = appStore.currentServer;
-	if (!server?.entity || watchSaving.value) return;
+	if (!server?.entity || watchSaving.value || !watchLoaded.value) return false;
 	watchSaving.value = true;
 	try {
 		const payload = watchRules.value.map((r) => {
-			const matchedProfile = appStore.komorebiProfiles.find((p) => p.name === r.profileName && p.workflow === 'video-compress');
+			const { _origProfileName, ...cleanRule } = r;
+			const matchedProfile = r.profileName
+				? appStore.komorebiProfiles.find((p) => p.name === r.profileName && p.workflow === 'video-compress')
+				: undefined;
+			// Preserve an existing rule's own videoPreset unless user explicitly changed its profileName or it has no preset yet
+			const nextPreset = matchedProfile
+				? stripPerFilePresetEdits(matchedProfile.preset)
+				: (r.videoPreset && r.profileName === _origProfileName)
+					? stripPerFilePresetEdits(r.videoPreset)
+					: stripPerFilePresetEdits(appStore.komorebi.video);
 			return {
-				...r,
-				videoPreset: matchedProfile ? matchedProfile.preset : appStore.komorebi.video,
+				...cleanRule,
+				recursive: Boolean(r.recursive),
+				videoPreset: nextPreset,
 			};
 		});
 		const res = await server.entity.setWatchFolders(payload);
-		watchRules.value = res.rules || payload;
+		watchRules.value = (res.rules || payload).map((r: any) => ({ ...r, _origProfileName: r.profileName }));
 		Popup({ message: wfText.value.saved, level: 1 });
+		return true;
 	} catch (err: any) {
 		Popup({ message: err?.message || wfText.value.sameDirError, level: 3 });
+		return false;
 	} finally {
 		watchSaving.value = false;
 	}
 };
 
 const removeWatchRule = async (idx: number) => {
+	const snapshot = watchRules.value.map((r) => ({ ...r }));
 	watchRules.value.splice(idx, 1);
-	await saveWatchRules();
+	const ok = await saveWatchRules();
+	if (!ok) {
+		watchRules.value = snapshot;
+	}
 };
 
 onMounted(() => {
@@ -220,6 +254,10 @@ onMounted(() => {
 							<input type="checkbox" v-model="rule.enabled" />
 							<span>{{ wfText.enabled }}</span>
 						</label>
+						<label class="wfCheck">
+							<input type="checkbox" v-model="rule.recursive" />
+							<span>{{ i11n.frontend.komorebi.options.recursive }}</span>
+						</label>
 						<select class="settingSelect wfProfile" v-model="rule.profileName">
 							<option :value="undefined">{{ wfText.defaultProfile }}</option>
 							<option
@@ -243,7 +281,7 @@ onMounted(() => {
 				</div>
 				<div class="updateRow">
 					<button type="button" class="updateBtn" :disabled="watchRules.length >= 5" @click="addWatchRule">{{ wfText.addRule }}</button>
-					<button v-if="watchRules.length" type="button" class="updateBtn" :disabled="watchSaving" @click="saveWatchRules">{{ wfText.saveRules }}</button>
+					<button v-if="watchRules.length" type="button" class="updateBtn" :disabled="watchSaving || !watchLoaded" @click="saveWatchRules">{{ wfText.saveRules }}</button>
 				</div>
 			</div>
 		</div>

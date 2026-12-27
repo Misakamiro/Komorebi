@@ -248,12 +248,19 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 	);
 	const overhead = containerOverhead(preset.container);
 
+	const croppedSourceW = preset.cropRect && preset.cropRect.width >= 16
+		? Math.min(safeSourceDims.width, preset.cropRect.width)
+		: safeSourceDims.width;
+	const croppedSourceH = preset.cropRect && preset.cropRect.height >= 16
+		? Math.min(safeSourceDims.height, preset.cropRect.height)
+		: safeSourceDims.height;
+
 	if (preset.container === 'gif') {
 		const profile = getKomorebiGifEncodeProfile(preset.quality, preset.frameRate || preset.gifFps, input.sourceFps);
-		const dims = getKomorebiOutputDimensions(safeSourceDims.width, safeSourceDims.height, preset, 'gif');
+		const dims = getKomorebiOutputDimensions(croppedSourceW, croppedSourceH, preset, 'gif');
 		const targetPixels = Math.max(1, dims.width * dims.height);
 		const estimatedBytes = estimateKomorebiGifBytes(
-			durationSec,
+			effectiveDurationSec,
 			sourceBytes,
 			sourceVideoKbps,
 			targetPixels,
@@ -261,7 +268,7 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 			preset.scene,
 			profile.fps,
 		);
-		const videoKbps = (estimatedBytes * 8) / 1000 / durationSec;
+		const videoKbps = (estimatedBytes * 8) / 1000 / Math.max(0.5, effectiveDurationSec);
 		const growthRatio = estimatedBytes / sourceBytes;
 		return {
 			estimatedBytes,
@@ -274,7 +281,7 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 		};
 	}
 
-	const dims = getKomorebiOutputDimensions(safeSourceDims.width, safeSourceDims.height, preset, 'video');
+	const dims = getKomorebiOutputDimensions(croppedSourceW, croppedSourceH, preset, 'video');
 	const targetPixels = Math.max(1, dims.width * dims.height);
 	const effectiveSourceFps = Number.isFinite(input.sourceFps) && input.sourceFps! > 0 ? input.sourceFps! : 30;
 	const targetFps = preset.container === 'amv'
@@ -291,7 +298,7 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 		const expectedSourceH264Kbps = 4000 * Math.pow(sourcePixels / (1920 * 1080), 0.8) * Math.pow(effectiveSourceFps / 30, 0.55);
 		const sourceComplexity = (sourceVideoKbps * sourceCodecEfficiency(input.sourceVideoCodec || '')) / Math.max(200, expectedSourceH264Kbps);
 		const videoKbps = estimateAmvVideoKbps(targetPixels, targetFps, qscale, preset.scene, sourceComplexity);
-		const estimatedBytes = Math.max(scaledFloorBytes(sourceBytes), ((videoKbps + audioKbps) * overhead * durationSec * 1000) / 8);
+		const estimatedBytes = Math.max(scaledFloorBytes(sourceBytes), ((videoKbps + audioKbps) * overhead * effectiveDurationSec * 1000) / 8);
 		const growthRatio = estimatedBytes / sourceBytes;
 		return {
 			estimatedBytes,
@@ -310,14 +317,17 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 	const dstEff = targetEncoderEfficiency(preset.codec, resolvedEncoder);
 	const effRatio = srcEff / Math.max(0.1, dstEff);
 
+	const isCustomCrfOrCqp = (preset.rateControlMode === 'crf' && typeof preset.customCrf === 'number' && Number.isFinite(preset.customCrf))
+		|| (preset.rateControlMode === 'cqp' && typeof preset.proCodec?.cqpValue === 'number' && Number.isFinite(preset.proCodec.cqpValue));
+	const baselineQuality = isCustomCrfOrCqp ? 2 : preset.quality;
 	const sourceGuidedKbps = sourceVideoKbps
 		* effRatio
 		* Math.pow(pixelRatio, 0.78)
 		* Math.pow(fpsRatio, 0.55)
-		* qualitySourceScale(preset.codec, resolvedEncoder, preset.quality)
+		* qualitySourceScale(preset.codec, resolvedEncoder, baselineQuality)
 		* sceneBitrateFactor(preset.scene);
 
-	const referenceKbps = targetReferenceKbps1080p30(preset.codec, resolvedEncoder, preset.quality)
+	const referenceKbps = targetReferenceKbps1080p30(preset.codec, resolvedEncoder, baselineQuality)
 		* Math.pow(targetPixels / (1920 * 1080), 0.80)
 		* Math.pow(targetFps / 30, 0.52)
 		* sceneBitrateFactor(preset.scene);
@@ -328,7 +338,7 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 
 	if (preset.rateControlMode === 'target-size' && typeof preset.targetSizeMB === 'number' && preset.targetSizeMB > 0) {
 		rawVideoKbps = computeTargetSizeVideoBitrateKbps(preset.targetSizeMB, effectiveDurationSec, audioKbps).videoKbps;
-	} else if (preset.rateControlMode === 'vbr' && typeof preset.targetVideoBitrateKbps === 'number' && preset.targetVideoBitrateKbps > 0) {
+	} else if ((preset.rateControlMode === 'vbr' || preset.rateControlMode === 'cbr') && typeof preset.targetVideoBitrateKbps === 'number' && preset.targetVideoBitrateKbps > 0) {
 		rawVideoKbps = preset.targetVideoBitrateKbps;
 	} else if (preset.rateControlMode === 'crf' && typeof preset.customCrf === 'number' && Number.isFinite(preset.customCrf)) {
 		const is63Scale = !isKomorebiHardwareEncoderName(resolvedEncoder) && (preset.codec === 'av1' || preset.codec === 'vp9');
@@ -336,9 +346,12 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 		const crfDelta = baselineCrf - preset.customCrf;
 		// Empirically ~6 CRF steps ≈ 2x bitrate
 		rawVideoKbps = rawVideoKbps * Math.pow(2, clamp(crfDelta / 6, -3.5, 3.5));
+	} else if (preset.rateControlMode === 'cqp' && typeof preset.proCodec?.cqpValue === 'number' && Number.isFinite(preset.proCodec.cqpValue)) {
+		const crfDelta = 23 - preset.proCodec.cqpValue;
+		rawVideoKbps = rawVideoKbps * Math.pow(2, clamp(crfDelta / 6, -3.5, 3.5));
 	}
 
-	const isFixedBitrateMode = preset.rateControlMode === 'vbr' || preset.rateControlMode === 'target-size';
+	const isFixedBitrateMode = preset.rateControlMode === 'vbr' || preset.rateControlMode === 'cbr' || preset.rateControlMode === 'target-size';
 	const lowerBound = isFixedBitrateMode ? 100 : Math.max(12, referenceKbps * 0.20);
 	const maxEfficiencyMultiplier = Math.max(1.25, effRatio * 1.35);
 	const upperBound = isFixedBitrateMode

@@ -133,6 +133,7 @@ interface StoreState {
 	latestVersion?: string;
 	functionLevel: number;
 	queueTogglePending: boolean;
+	suppressLiveSync: boolean;
 }
 
 // useStore 鍙互鏄?useUser銆乽seCart 涔嬬被鐨勪换浣曚笢瑗?// 绗竴涓弬鏁版槸搴旂敤绋嬪簭涓?store 鐨勫敮涓€ id
@@ -241,6 +242,7 @@ export const useAppStore = defineStore('app', {
 			latestVersion: undefined,
 			functionLevel: 100,
 			queueTogglePending: false,
+			suppressLiveSync: false,
 		};
 	},
 	getters: {
@@ -601,7 +603,8 @@ export const useAppStore = defineStore('app', {
 				return;
 			}
 			if (target === 'global') {
-				store.globalParams = params;
+				const cleanGlobal = store.buildKomorebiParamsForInputs([], { stripPerFileEdits: true, silent }) || params;
+				store.globalParams = cleanGlobal;
 				store.taskSelectionModified = false;
 				await Promise.all([
 					nodeBridge.localStorage.set('globalParams', store.globalParams),
@@ -614,13 +617,14 @@ export const useAppStore = defineStore('app', {
 				}
 				return;
 			}
-			if (store.currentServer?.data) {
+			const targetServer = store.currentServer;
+			if (targetServer?.data) {
 				const editableStatuses = new Set([TaskStatus.idle, TaskStatus.idle_queued, TaskStatus.finished, TaskStatus.error]);
 				const rawIds = target === 'all'
-					? Object.keys(store.currentServer.data.tasks).map(Number).filter((id) => id >= 0)
+					? Object.keys(targetServer.data.tasks).map(Number).filter((id) => id >= 0)
 					: selectedIds;
 				const ids = rawIds.filter((id) => {
-					const task = store.currentServer?.data.tasks[id];
+					const task = targetServer.data.tasks[id];
 					if (!task || task.kind === 'ncm') return false;
 					if (!editableStatuses.has(task.status)) return false;
 					const primaryInput = task.after?.input?.files?.[0]?.filePath || '';
@@ -635,12 +639,28 @@ export const useAppStore = defineStore('app', {
 					}
 					return;
 				}
+				const isMultiTarget = target === 'all' || ids.length > 1;
 				const paramsList = ids.map((id) => {
-					const originalFiles = store.currentServer.data.tasks[id]?.after.input.files || [];
+					const existingTask = targetServer.data.tasks[id];
+					const originalFiles = existingTask?.after.input.files || [];
 					const inputs = originalFiles
 						.map((file) => file.filePath)
 						.filter(Boolean) as string[];
-					const taskParams = store.buildKomorebiParamsForInputs(inputs, { silent });
+					let taskParams: OutputParams | undefined;
+					if (isMultiTarget && store.komorebi.workflow === 'video-compress') {
+						// 批量/全量应用时保留每个目标任务各自的单文件裁切与打码，防止串片污染
+						const existingPreset = existingTask?.after?.extra?.komorebiWorkflow === 'video-compress'
+							? (existingTask.after.extra.komorebiPreset as KomorebiVideoPreset | undefined)
+							: undefined;
+						const mergedForTask: KomorebiVideoPreset = {
+							...store.komorebi.video,
+							cropRect: existingPreset?.cropRect ? JSON.parse(JSON.stringify(existingPreset.cropRect)) : undefined,
+							privacyBoxes: existingPreset?.privacyBoxes ? JSON.parse(JSON.stringify(existingPreset.privacyBoxes)) : undefined,
+						};
+						taskParams = buildKomorebiVideoParams(inputs, mergedForTask);
+					} else {
+						taskParams = store.buildKomorebiParamsForInputs(inputs, { silent });
+					}
 					if (taskParams) {
 						clearKomorebiCpuFallbackState(taskParams);
 						clearKomorebiRemuxFallbackState(taskParams);
@@ -649,7 +669,7 @@ export const useAppStore = defineStore('app', {
 				}).filter(Boolean) as OutputParams[];
 				if (paramsList.length === ids.length) {
 					try {
-						await store.currentServer.entity.setParameters(ids, paramsList);
+						await targetServer.entity.setParameters(ids, paramsList);
 					} catch (error) {
 						if (!silent) {
 							Popup({ message: `应用参数失败：${error instanceof Error ? error.message : String(error)}`, level: NotificationLevel.error });
@@ -657,7 +677,7 @@ export const useAppStore = defineStore('app', {
 						return;
 					}
 					ids.forEach((id, index) => {
-						const task = store.currentServer?.data.tasks[id];
+						const task = targetServer.data.tasks[id];
 						if (task) {
 							task.after = paramsList[index];
 							if (task.status === TaskStatus.finished || task.status === TaskStatus.error) {
@@ -727,11 +747,12 @@ export const useAppStore = defineStore('app', {
 				}
 				return;
 			}
+			const targetServer = store.currentServer;
 			const candidateIds = target === 'all'
-				? Object.keys(store.currentServer?.data.tasks || {}).map(Number).filter((id) => id >= 0)
+				? Object.keys(targetServer?.data.tasks || {}).map(Number).filter((id) => id >= 0)
 				: [...store.selectedTask];
 			const ids = candidateIds.filter((id) => {
-				const t = store.currentServer?.data.tasks[id];
+				const t = targetServer?.data.tasks[id];
 				return t?.kind === 'ncm' && t.status !== TaskStatus.running;
 			});
 			if (!ids.length) {
@@ -740,8 +761,8 @@ export const useAppStore = defineStore('app', {
 				}
 				return;
 			}
-			const bridge = store.currentServer?.entity;
-			if (!bridge) {
+			const bridge = targetServer?.entity;
+			if (!bridge || !targetServer) {
 				if (!silent) {
 					Popup({ message: '请先连接本地服务。', level: NotificationLevel.warning });
 				}
@@ -757,7 +778,7 @@ export const useAppStore = defineStore('app', {
 				return;
 			}
 			ids.forEach((id) => {
-				const task = store.currentServer?.data.tasks[id];
+				const task = targetServer.data.tasks[id];
 				if (task?.ncm) {
 					task.ncm = { ...task.ncm, ...params, inputs: task.ncm.inputs };
 					if (task.status === TaskStatus.finished || task.status === TaskStatus.error) {
@@ -1070,7 +1091,7 @@ export const useAppStore = defineStore('app', {
 				video: 0,
 				audio: 0,
 			};
-			for (const [index, task] of Object.entries(这.currentServer?.data.tasks) || []) {
+			for (const [index, task] of Object.entries(这.currentServer?.data.tasks || {})) {
 				if (index === '-1' || task.after.input.files.length !== 1 || task.after.outputs.length !== 1) {
 					continue;
 				}
@@ -1511,10 +1532,10 @@ export const useAppStore = defineStore('app', {
 		},
 
 		// #region 自定义方案与场景推荐
-		hydrateKomorebiProfiles() {
+		async hydrateKomorebiProfiles() {
 			const 这 = useAppStore();
 			try {
-				const raw = nodeBridge.localStorage.get('komorebiCustomProfiles_v1');
+				const raw = await nodeBridge.localStorage.get('komorebiCustomProfiles_v1');
 				if (Array.isArray(raw)) {
 					const valid: KomorebiCustomProfile[] = [];
 					for (const item of raw) {
@@ -1542,7 +1563,7 @@ export const useAppStore = defineStore('app', {
 		getCurrentWorkflowProfilePayload(workflow: KomorebiWorkflow) {
 			const 这 = useAppStore();
 			if (workflow === 'video-compress') {
-				return normalizeKomorebiVideoPreset({ ...这.komorebi.video });
+				return normalizeKomorebiVideoPreset({ ...这.komorebi.video, cropRect: undefined, privacyBoxes: undefined });
 			}
 			if (workflow === 'audio-convert') {
 				return normalizeKomorebiAudioPreset({ ...这.komorebi.audio });
@@ -1720,7 +1741,7 @@ export const useAppStore = defineStore('app', {
 				}
 				return;
 			}
-			const state = await nodeBridge.updaterCheck();
+			const state = await nodeBridge.updaterCheck(这.frontendSettings.updateMirrorPrefix);
 			if (state) {
 				这.syncUpdaterState(state);
 				if (manual) {

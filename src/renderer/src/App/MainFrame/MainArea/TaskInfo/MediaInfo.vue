@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Task, TaskStatus } from '@common/types';
 import { formatTimeToFFmpegStyle, getOutputFileTime, getTimeString } from '@common/utils';
 import { getOutputFileBaseName } from '@common/params/formats';
@@ -55,28 +55,41 @@ const getOutputFileTimeString = (task: Task, index: number, type: 'createTime' |
 	}
 }
 
+let activeDragCleanup: (() => void) | null = null;
+
 const handleCenterDraggerDragStart = (event: MouseEvent | TouchEvent) => {
-	const draggerRect = event.target.getBoundingClientRect();
-	const mainAreaRect = event.target.parentElement.getBoundingClientRect();
+	activeDragCleanup?.();
+	const targetEl = event.target as HTMLElement | null;
+	if (!targetEl?.parentElement) return;
+	const draggerRect = targetEl.getBoundingClientRect();
+	const mainAreaRect = targetEl.parentElement.getBoundingClientRect();
 	const inElementX = ((event as MouseEvent).pageX ?? (event as TouchEvent).touches[0].pageX) - draggerRect.x;	// 鼠标在元素内的 X
 	// 添加鼠标事件捕获
-	let handleMouseMove = (event: Partial<MouseEvent | TouchEvent>) => {
+	const handleMouseMove = (event: Partial<MouseEvent | TouchEvent>) => {
 		const mouseX = (event as MouseEvent).pageX ?? (event as TouchEvent).touches[0].pageX;	// 鼠标在窗口内的 X
 		let listPercent = (mouseX - inElementX + 8) / mainAreaRect.width;
 		listPercent = Math.min(Math.max(listPercent, 0.2), 0.8);
 		centerDraggerPos.value = listPercent * 100;
-	}
-	let handleMouseUp = () => {
+	};
+	const handleMouseUp = () => {
 		window.removeEventListener('mousemove', handleMouseMove);
 		window.removeEventListener('touchmove', handleMouseMove);
 		window.removeEventListener('mouseup', handleMouseUp);
 		window.removeEventListener('touchend', handleMouseUp);
-	}
+		if (activeDragCleanup === handleMouseUp) {
+			activeDragCleanup = null;
+		}
+	};
+	activeDragCleanup = handleMouseUp;
 	window.addEventListener('mousemove', handleMouseMove);
 	window.addEventListener('touchmove', handleMouseMove);
 	window.addEventListener('mouseup', handleMouseUp);
 	window.addEventListener('touchend', handleMouseUp);
 };
+
+onBeforeUnmount(() => {
+	activeDragCleanup?.();
+});
 
 </script>
 

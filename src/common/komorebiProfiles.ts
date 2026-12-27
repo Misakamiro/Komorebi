@@ -1,8 +1,12 @@
-import type {
-	KomorebiAudioPreset,
-	KomorebiRemuxPreset,
-	KomorebiVideoPreset,
-	KomorebiWorkflow,
+import {
+	defaultKomorebiAudioPreset,
+	defaultKomorebiRemuxPreset,
+	defaultKomorebiVideoPreset,
+	komorebiNcmFormats,
+	type KomorebiAudioPreset,
+	type KomorebiRemuxPreset,
+	type KomorebiVideoPreset,
+	type KomorebiWorkflow,
 } from './komorebiPresets';
 import type { NcmTaskParams } from './types';
 import {
@@ -64,20 +68,29 @@ export function sanitizeProfilePreset(
 ): KomorebiProfilePresetPayload {
 	const base = (rawPreset && typeof rawPreset === 'object' ? JSON.parse(JSON.stringify(rawPreset)) : {}) as Record<string, any>;
 	if (workflow === 'video-compress') {
-		return validateAndFixKomorebiVideoPreset(base as KomorebiVideoPreset).preset;
+		const merged: KomorebiVideoPreset = {
+			...defaultKomorebiVideoPreset,
+			...base,
+			// Never persist per-file pixel geometry into reusable profiles
+			cropRect: undefined,
+			privacyBoxes: undefined,
+		};
+		return validateAndFixKomorebiVideoPreset(merged).preset;
 	}
 	if (workflow === 'audio-convert') {
-		return validateAndFixKomorebiAudioPreset(base as KomorebiAudioPreset).preset;
+		return validateAndFixKomorebiAudioPreset({ ...defaultKomorebiAudioPreset, ...base } as KomorebiAudioPreset).preset;
 	}
 	if (workflow === 'remux') {
-		return validateAndFixKomorebiRemuxPreset(base as KomorebiRemuxPreset).preset;
+		return validateAndFixKomorebiRemuxPreset({ ...defaultKomorebiRemuxPreset, ...base } as KomorebiRemuxPreset).preset;
 	}
+	const validNcmFormats = new Set(komorebiNcmFormats.map((f) => f.value));
+	const rawTarget = typeof base.targetFormat === 'string' ? base.targetFormat : 'auto';
 	return {
 		outputDir: typeof base.outputDir === 'string' ? base.outputDir : '',
 		outputNameTemplate: typeof base.outputNameTemplate === 'string' ? base.outputNameTemplate : '',
 		recursive: typeof base.recursive === 'boolean' ? base.recursive : true,
 		deleteSource: typeof base.deleteSource === 'boolean' ? base.deleteSource : false,
-		targetFormat: typeof base.targetFormat === 'string' ? base.targetFormat as NcmTaskParams['targetFormat'] : 'auto',
+		targetFormat: (validNcmFormats.has(rawTarget as any) ? rawTarget : 'auto') as NcmTaskParams['targetFormat'],
 		qualityMode: (['copy', 'standard', 'small'] as const).includes(base.qualityMode) ? base.qualityMode : 'copy',
 	};
 }

@@ -485,6 +485,11 @@ const lang: I11n = {
 				hardsubUnsupported: (p) => `${p.container} はハード字幕焼き込み非対応のため無効にしました`,
 				externalSubtitleInvalidExt: (p) => `非対応の字幕拡張子 (${p.ext}) です。.srt/.ass/.ssa/.vtt/.sub を指定してください`,
 				hardsubDisablesSoftsub: () => 'ハード字幕焼き込みを有効にしたため、重複防止のためソフト字幕を無効にしました',
+				twoPassDisabled: () => '選択されたコーデック/レート制御は 2-Pass 非対応のため無効にしました',
+				baselineNoBframes: () => 'H.264 Baseline プロファイルは B フレーム非対応のため 0 に設定しました',
+				proPixFmtCpuFallback: (p) => `ピクセル形式 ${p.format} は GPU エンコード非対応のため CPU に切り替えました`,
+				hdrToSdrColorTags: () => 'HDR→SDR トーンマップ有効化に合わせ、色メタデータを BT.709 SDR に補正しました',
+				multiAudioContainerCap: (p) => `${p.container} は単一音声トラックのみ対応のためデフォルトに切り替えました`,
 			},
 		},
 		applicationMenu: {

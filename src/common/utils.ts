@@ -403,9 +403,23 @@ export function getOutputDuration(task: Task): number {
 		return NaN;
 	}
 	const firstInput = task.after.input.files[0];
-	const firstOutput = task.after.outputs[0].mux;
+	const firstOutput = task.after.outputs[0]?.mux;
 	if (!firstInput || !firstOutput) {
 		return NaN;
+	}
+	// Respect Komorebi trimStart / trimEnd / playbackSpeed when present
+	const kPreset = task.after.extra?.komorebiPreset;
+	if (kPreset && (kPreset.trimStart || kPreset.trimEnd || (typeof kPreset.playbackSpeed === 'number' && Math.abs(kPreset.playbackSpeed - 1) >= 0.01))) {
+		const rawStart = typeof kPreset.trimStart === 'string' && kPreset.trimStart.trim() ? parseTimeString(kPreset.trimStart.trim()) : 0;
+		const rawEnd = typeof kPreset.trimEnd === 'string' && kPreset.trimEnd.trim() ? parseTimeString(kPreset.trimEnd.trim()) : duration;
+		const safeStart = Number.isFinite(rawStart) && rawStart >= 0 && rawStart < duration ? rawStart : 0;
+		const safeEnd = Number.isFinite(rawEnd) && rawEnd > safeStart ? Math.min(rawEnd, duration) : duration;
+		let trimmed = Math.max(0.1, safeEnd - safeStart);
+		if (task.after.extra?.komorebiWorkflow === 'video-compress' && kPreset.container !== 'amv' && typeof kPreset.playbackSpeed === 'number' && Number.isFinite(kPreset.playbackSpeed) && kPreset.playbackSpeed > 0) {
+			const speed = Math.max(0.25, Math.min(4, kPreset.playbackSpeed));
+			trimmed = Math.max(0.1, trimmed / speed);
+		}
+		return trimmed;
 	}
 	if (firstInput.begin || firstInput.end) {
 		const begin = firstInput.begin ? parseTimeString(firstInput.begin) : 0;
@@ -468,7 +482,7 @@ export function getOutputFileTime(task: Task, index: number) {
 			const regExp2 = /(\d\d\d\d) ?年? ?([01]?\d) ?月? ?([0123]?\d) ?日? ?([012]?\d) ?时? ?([0-5]?\d) ?分? ?([0-5]?\d)? ?秒? ?/;
 			const r = fileBaseName.match(regExp1) || fileBaseName.match(regExp2);
 			if (r) {
-				const oldCreateTime = new Date(`${r[1]}-${r[2]}-${r[3]} ${r[4]}:${r[5]}:${r[6] || 0}`);
+				const oldCreateTime = new Date(`${r[1]}-${r[2]}-${r[3]} ${r[4]}:${r[5]}:${r[6] || '00'}`);
 				if (!isNaN(oldCreateTime.getTime())) {
 					const newCreateTime = oldCreateTime.getTime() + startTime;
 					const newModifyTime = oldCreateTime.getTime() + startTime + duration;
@@ -549,8 +563,30 @@ export function replaceOutputParams(from: OutputParams, to: OutputParams, fullyR
 		}
 	}
 
-	// extra 部分完整覆盖
-	ret.extra = JSON.parse(JSON.stringify(from.extra));
+	// extra 部分覆盖，但在部分覆盖（批量应用到其他任务）时剥离瞬态运行状态与单文件几何坐标
+	const nextExtra = from.extra ? JSON.parse(JSON.stringify(from.extra)) : undefined;
+	if (nextExtra) {
+		for (const transientKey of [
+			'komorebiCpuFallbackTried',
+			'komorebiHwDecodeFallbackTried',
+			'komorebiDisableNvencBFrames',
+			'komorebiExcludedEncoders',
+			'komorebiActiveEncoder',
+			'komorebiFallbackTried',
+			'komorebiTwoPassStage',
+			'komorebiTwoPassDir',
+			'komorebiTwoPassPrefix',
+			'komorebiAmvSilentAudioFallback',
+		]) {
+			delete nextExtra[transientKey];
+		}
+		if (nextExtra.komorebiPreset && to.extra?.komorebiPreset) {
+			// Preserve target task's own per-file cropRect / privacyBoxes instead of clobbering them from source task
+			nextExtra.komorebiPreset.cropRect = to.extra.komorebiPreset.cropRect;
+			nextExtra.komorebiPreset.privacyBoxes = to.extra.komorebiPreset.privacyBoxes;
+		}
+	}
+	ret.extra = nextExtra;
 
 	return ret;
 }

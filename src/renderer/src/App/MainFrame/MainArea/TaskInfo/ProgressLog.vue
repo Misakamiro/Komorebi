@@ -263,6 +263,9 @@ const render = () => {
 	}
 	const canvasWidth = canvas.width / window.devicePixelRatio;
 	const canvasHeight = canvas.height / window.devicePixelRatio;
+	if (!Number.isFinite(canvasWidth) || !Number.isFinite(canvasHeight) || canvasWidth < 10 || canvasHeight < 10) {
+		return;
+	}
 	const context = canvas.getContext('2d');
 	if (!context) {
 		return;
@@ -453,6 +456,20 @@ const syncRefreshTimer = () => {
 		refreshTimer = 0;
 	}
 };
+
+watch(
+	() => selectedTasks.value.task,
+	(nextTask) => {
+		if (nextTask && nextTask.progressLog.frame.length >= 5 && nextTask.progressLog.size.length >= 2) {
+			const latest = getEstimatedMaxTimeSize();
+			totalTime_smooth.value = latest.time;
+			totalSize_smooth.value = latest.size;
+		} else {
+			totalTime_smooth.value = 10;
+			totalSize_smooth.value = 1000;
+		}
+	},
+);
 
 watch(
 	() => [

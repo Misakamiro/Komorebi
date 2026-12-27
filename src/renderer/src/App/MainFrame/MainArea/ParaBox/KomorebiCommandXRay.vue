@@ -139,12 +139,12 @@ const selectToken = (tok: KomorebiXRayToken) => {
 		transform: translateY(-1px);
 		box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
 	}
-	&.cat-input { background: hwb(210deg 88% 0%); color: hwb(210deg 10% 35%); border-color: hwb(210deg 65% 10%); }
-	&.cat-hw { background: hwb(280deg 88% 0%); color: hwb(280deg 15% 35%); border-color: hwb(280deg 65% 10%); }
-	&.cat-video { background: hwb(150deg 86% 2%); color: hwb(150deg 10% 42%); border-color: hwb(150deg 58% 15%); }
-	&.cat-filter { background: hwb(35deg 86% 0%); color: hwb(35deg 12% 45%); border-color: hwb(35deg 58% 10%); }
-	&.cat-audio { background: hwb(335deg 88% 0%); color: hwb(335deg 15% 38%); border-color: hwb(335deg 65% 10%); }
-	&.cat-mux { background: hwb(190deg 86% 2%); color: hwb(190deg 12% 40%); border-color: hwb(190deg 58% 12%); }
+	&.cat-input { background: var(--tipBg); color: var(--tipText); border-color: var(--tipBorder); }
+	&.cat-hw { background: var(--badgePurpleBg); color: var(--badgePurpleText); border-color: rgba(168, 85, 247, 0.38); }
+	&.cat-video { background: var(--okBg); color: var(--okText); border-color: var(--okBorder); }
+	&.cat-filter { background: var(--warnBg); color: var(--warnText); border-color: var(--warnBorder); }
+	&.cat-audio { background: var(--dangerBg); color: var(--dangerText); border-color: var(--dangerBorder); }
+	&.cat-mux { background: rgba(6, 182, 212, 0.14); color: var(--tipText); border-color: rgba(6, 182, 212, 0.36); }
 	&.cat-extra { background: hwb(var(--bg90) / 0.8); color: var(--33); border-color: hwb(var(--bg80) / 0.8); }
 }
 .xray-explain {
@@ -164,8 +164,8 @@ const selectToken = (tok: KomorebiXRayToken) => {
 	font-weight: 700;
 	padding: 1px 6px;
 	border-radius: 4px;
-	background: hwb(var(--primaryColor) / 0.14);
-	color: hwb(var(--primaryColor));
+	background: var(--tipBg);
+	color: var(--primaryText);
 }
 .xray-code {
 	font-family: Consolas, monospace;

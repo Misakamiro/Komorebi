@@ -13,12 +13,18 @@
     --bg92: 0 92% 8%;
     --bg91: 0 91% 9%;
     --bg90: 0 90% 10%;
+    --bg88: 0 88% 12%;
+    --bg85: 0 85% 15%;
+    --bg80: 0 80% 20%;
     /* 反向色系（ff f7 e7：Inputbox 等组件的激活与非激活状态　66 33：两个级别的浅色文字） */
     --ff: #FFFFFF;
     --f7: #F7F7F7;
     --e7: #E7E7E7;
     --66: #666;
+    --55: #555;
+    --44: #444;
     --33: #333;
+    --22: #222;
     /* 组件的上高光 */
     --highlight: 0 100% 0%;
     /* hoverLightBg/hoverShadow：组件的亮部和暗部 */
@@ -38,9 +44,24 @@
     --menuItemHovered: 210 80% 0%;
     --menuItemSelected: 210 60% 0%;
     --primaryColor: 220 25% 10%;
+    --primaryText: #2563eb;
     --titleText: #25e;
     --articleBorder: hwb(30 70% 10%);
     --articleLightBg: hwb(30 85% 2% / 0.6);
+    --warnBg: rgba(245, 158, 11, 0.14);
+    --warnBorder: rgba(217, 119, 6, 0.42);
+    --warnText: #92400e;
+    --okBg: rgba(16, 185, 129, 0.14);
+    --okBorder: rgba(5, 150, 105, 0.38);
+    --okText: #065f46;
+    --tipBg: rgba(59, 130, 246, 0.11);
+    --tipBorder: rgba(37, 99, 235, 0.34);
+    --tipText: #1e40af;
+    --dangerBg: rgba(239, 68, 68, 0.12);
+    --dangerBorder: rgba(220, 38, 38, 0.38);
+    --dangerText: #b91c1c;
+    --badgePurpleBg: rgba(147, 51, 234, 0.12);
+    --badgePurpleText: #6b21a8;
 }
 
 .themeDark {
@@ -58,12 +79,18 @@
     --bg92: 0 8.0% 92.0%;
     --bg91: 0 6.5% 93.5%;
     --bg90: 0 5.0% 95.0%;
+    --bg88: 0 25.0% 75.0%;
+    --bg85: 0 29.0% 71.0%;
+    --bg80: 0 34.0% 66.0%;
     /* 反向色系（ff f7 e7：Inputbox 等组件的激活与非激活状态　66 33：两个级别的浅色文字） */
     --ff: black;
     --f7: #222;
     --e7: #333;
-    --66: #B7B7B7;
-    --33: #DDD;
+    --66: #b7b7b7;
+    --55: #cbd5e1;
+    --44: #d4dce7;
+    --33: #e5eaf1;
+    --22: #f8fafc;
     /* 组件的上高光 */
     --highlight: 0 25% 75%;
     /* hoverLightBg/hoverShadow：组件的亮部和暗部　opposite：搭配透明度使用，简单的黑白反转 */
@@ -83,9 +110,24 @@
     --menuItemHovered: 210 20% 60%;
     --menuItemSelected: 210 10% 30%;
     --primaryColor: 220 15% 20%;
-    --titleText: #37f;
+    --primaryText: #60a5fa;
+    --titleText: #60a5fa;
     --articleBorder: hwb(30 30% 40%);
     --articleLightBg: hwb(30 5% 40% / 0.6);
+    --warnBg: rgba(245, 158, 11, 0.16);
+    --warnBorder: rgba(251, 191, 36, 0.45);
+    --warnText: #fcd34d;
+    --okBg: rgba(16, 185, 129, 0.16);
+    --okBorder: rgba(52, 211, 153, 0.42);
+    --okText: #6ee7b7;
+    --tipBg: rgba(59, 130, 246, 0.16);
+    --tipBorder: rgba(96, 165, 250, 0.45);
+    --tipText: #93c5fd;
+    --dangerBg: rgba(239, 68, 68, 0.18);
+    --dangerBorder: rgba(248, 113, 113, 0.48);
+    --dangerText: #fca5a5;
+    --badgePurpleBg: rgba(168, 85, 247, 0.22);
+    --badgePurpleText: #d8b4fe;
 }
 
 @media (prefers-reduced-motion: reduce) {

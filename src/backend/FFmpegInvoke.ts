@@ -1092,23 +1092,17 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 				}
 			}
 		};
-		if (this.paused) {
-			const pid = currentProcess.pid;
-			this.paused = false;
-			this.pauseRequested = false;
-			if (process.platform === 'win32' && pid) {
-				osBridge.pauseNresumeProcess(false, pid)
-					.catch((error) => {
-						log.warn(`ffmpeg resume before exit failed: ${error}`);
-					})
-					.finally(sendQuit);
-				return;
-			}
-			void this.resume().catch(() => {}).finally(sendQuit);
+		if (this.paused || this.pauseRequested) {
+			void this.resume()
+				.catch((error) => {
+					log.warn(`ffmpeg resume before exit failed: ${error}`);
+				})
+				.finally(sendQuit);
 			return;
 		}
 		sendQuit();
 	}
+	private pauseInFlight: Promise<void> | null = null;
 	async pause(): Promise<void> {
 		if (this.isClosed || this.paused) {
 			return;
@@ -1121,28 +1115,47 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 		if (!pid) {
 			throw new Error('ffmpeg process pid missing');
 		}
-		switch (process.platform) {
-			case 'win32':
-				await osBridge.pauseNresumeProcess(true, pid);
-				break;
-			case 'linux':
-			case 'darwin':
-				await new Promise<void>((resolve, reject) => {
-					const proc = spawn('kill', ['-STOP', String(pid)], {
-						detached: false,
-						shell: false,
+		const doSuspend = async () => {
+			switch (process.platform) {
+				case 'win32':
+					await osBridge.pauseNresumeProcess(true, pid);
+					break;
+				case 'linux':
+				case 'darwin':
+					await new Promise<void>((resolve, reject) => {
+						const proc = spawn('kill', ['-STOP', String(pid)], {
+							detached: false,
+							shell: false,
+						});
+						proc.on('error', reject);
+						proc.on('close', (code) => code === 0 ? resolve() : reject(new Error(`kill -STOP exited ${code}`)));
 					});
-					proc.on('error', reject);
-					proc.on('close', (code) => code === 0 ? resolve() : reject(new Error(`kill -STOP exited ${code}`)));
-				});
-				break;
-			default:
+					break;
+				default:
+			}
+		};
+		const op = doSuspend();
+		this.pauseInFlight = op;
+		try {
+			await op;
+		} finally {
+			if (this.pauseInFlight === op) this.pauseInFlight = null;
+		}
+		if (!this.pauseRequested || this.isClosed) {
+			// resume() or exit() was requested while suspend was in-flight -> immediately unsuspend so process never freezes
+			this.paused = true;
+			await this.resume().catch(() => {});
+			return;
 		}
 		this.paused = true;
 	}
 	async resume(): Promise<void> {
 		this.pauseRequested = false;
+		if (this.pauseInFlight) {
+			await this.pauseInFlight.catch(() => {});
+		}
 		if (this.isClosed || !this.paused || !this.process) {
+			this.paused = false;
 			return;
 		}
 		const pid = this.process.pid;

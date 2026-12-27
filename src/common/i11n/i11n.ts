@@ -484,6 +484,11 @@ export interface I11n {
 				hardsubUnsupported: (p: Record<string, any>) => string;
 				externalSubtitleInvalidExt: (p: Record<string, any>) => string;
 				hardsubDisablesSoftsub: () => string;
+				twoPassDisabled: () => string;
+				baselineNoBframes: () => string;
+				proPixFmtCpuFallback: (p: Record<string, any>) => string;
+				hdrToSdrColorTags: () => string;
+				multiAudioContainerCap: (p: Record<string, any>) => string;
 			};
 		},
 		applicationMenu: {

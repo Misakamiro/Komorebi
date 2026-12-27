@@ -11,6 +11,7 @@ import { version as currentAppVersion } from '@common/constants';
 import type { UpdaterInstallMode, UpdaterState } from '@common/updaterTypes';
 
 export const GITHUB_RELEASE_API_URL = 'https://api.github.com/repos/Misakamiro/Komorebi/releases/latest';
+export const STATIC_UPDATE_MANIFEST_URL = 'https://github.com/Misakamiro/Komorebi/releases/latest/download/update.json';
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 15000;
 const DOWNLOAD_TIMEOUT_MS = 60000;
@@ -58,7 +59,30 @@ export function compareSemver(left: string, right: string): number {
 	if (!a.prerelease && b.prerelease) return 1;
 	if (a.prerelease && !b.prerelease) return -1;
 	if (a.prerelease === b.prerelease) return 0;
-	return a.prerelease > b.prerelease ? 1 : -1;
+	const partsA = a.prerelease.split('.');
+	const partsB = b.prerelease.split('.');
+	const len = Math.max(partsA.length, partsB.length);
+	for (let i = 0; i < len; i++) {
+		const idA = partsA[i];
+		const idB = partsB[i];
+		if (idA === undefined) return -1;
+		if (idB === undefined) return 1;
+		if (idA === idB) continue;
+		const numA = /^\d+$/.test(idA);
+		const numB = /^\d+$/.test(idB);
+		if (numA && numB) {
+			const nA = Number(idA);
+			const nB = Number(idB);
+			if (nA !== nB) return nA > nB ? 1 : -1;
+		} else if (numA && !numB) {
+			return -1;
+		} else if (!numA && numB) {
+			return 1;
+		} else {
+			return idA > idB ? 1 : -1;
+		}
+	}
+	return 0;
 }
 
 export function normalizeMirrorPrefix(rawPrefix?: string, allowLoopbackForTest = false): string {
@@ -68,7 +92,10 @@ export function normalizeMirrorPrefix(rawPrefix?: string, allowLoopbackForTest =
 	}
 	try {
 		const parsed = new URL(cleaned);
-		const host = parsed.hostname.toLowerCase();
+		if (parsed.username || parsed.password) {
+			return '';
+		}
+		const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
 		const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
 		if (isLoopback) {
 			if (!allowLoopbackForTest || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
@@ -158,9 +185,21 @@ export async function verifyFileDigest(
 		stream.on('data', (chunk) => hash.update(chunk));
 		stream.on('error', reject);
 		stream.on('end', () => {
-			const actual = hash.digest(expected.encoding);
-			const bufA = Buffer.from(actual.toLowerCase(), 'utf8');
-			const bufB = Buffer.from(expected.digest.trim().toLowerCase(), 'utf8');
+			if (expected.encoding === 'base64') {
+				const actualBuf = hash.digest();
+				const expectedRaw = expected.digest.trim();
+				if (!/^[A-Za-z0-9+/]+={0,2}$/.test(expectedRaw)) {
+					resolve(false);
+					return;
+				}
+				const expectedBuf = Buffer.from(expectedRaw, 'base64');
+				resolve(actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf));
+				return;
+			}
+			const actual = hash.digest('hex').toLowerCase();
+			const expectedHex = expected.digest.trim().toLowerCase();
+			const bufA = Buffer.from(actual, 'utf8');
+			const bufB = Buffer.from(expectedHex, 'utf8');
 			resolve(bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB));
 		});
 	});
@@ -179,7 +218,43 @@ interface UpdateResponseStream {
 	onData: (cb: (chunk: Buffer) => void) => void;
 	onEnd: (cb: () => void) => void;
 	onError: (cb: (err: Error) => void) => void;
+	pause?: () => void;
+	resume?: () => void;
 	destroy: () => void;
+}
+
+export class UpdateHttpError extends Error {
+	public readonly status: number;
+	public readonly host: string;
+	public readonly rateLimitRemaining?: string;
+	public readonly rateLimitReset?: number;
+
+	constructor(status: number, host: string, headers?: Record<string, string | string[] | undefined>) {
+		const readHeader = (name: string): string | undefined => {
+			if (!headers) return undefined;
+			const raw = headers[name] ?? headers[name.toLowerCase()];
+			if (Array.isArray(raw)) return raw[0];
+			return raw !== undefined ? String(raw) : undefined;
+		};
+		const remaining = readHeader('x-ratelimit-remaining');
+		const resetRaw = readHeader('x-ratelimit-reset');
+		const resetSec = resetRaw && /^\d+$/.test(resetRaw.trim()) ? Number(resetRaw.trim()) : undefined;
+		super(`HTTP ${status} (${host})`);
+		this.name = 'UpdateHttpError';
+		this.status = status;
+		this.host = host;
+		this.rateLimitRemaining = remaining;
+		this.rateLimitReset = resetSec;
+	}
+}
+
+function formatResetLocalTime(epochSec?: number): string {
+	if (!epochSec || !Number.isFinite(epochSec)) return '';
+	const d = new Date(epochSec * 1000);
+	const hh = String(d.getHours()).padStart(2, '0');
+	const mm = String(d.getMinutes()).padStart(2, '0');
+	const ss = String(d.getSeconds()).padStart(2, '0');
+	return `${hh}:${mm}:${ss}`;
 }
 
 function getElectronNet(): any | null {
@@ -268,8 +343,39 @@ function openHttpProxyTunnel(proxyUrl: URL, targetHost: string, targetPort: numb
 				socket,
 				servername: targetHost,
 			});
-			tlsSocket.once('error', reject);
-			tlsSocket.once('secureConnect', () => resolve(tlsSocket));
+			let tlsSettled = false;
+			const tlsTimer = setTimeout(() => {
+				if (!tlsSettled) {
+					tlsSettled = true;
+					tlsSocket.destroy();
+					reject(new Error('Proxy TLS handshake timed out'));
+				}
+			}, timeoutMs);
+			const onTlsAbort = () => {
+				if (!tlsSettled) {
+					tlsSettled = true;
+					clearTimeout(tlsTimer);
+					tlsSocket.destroy();
+					reject(new Error('ABORTED'));
+				}
+			};
+			signal?.addEventListener('abort', onTlsAbort, { once: true });
+			tlsSocket.once('error', (err) => {
+				if (!tlsSettled) {
+					tlsSettled = true;
+					clearTimeout(tlsTimer);
+					signal?.removeEventListener('abort', onTlsAbort);
+					reject(err);
+				}
+			});
+			tlsSocket.once('secureConnect', () => {
+				if (!tlsSettled) {
+					tlsSettled = true;
+					clearTimeout(tlsTimer);
+					signal?.removeEventListener('abort', onTlsAbort);
+					resolve(tlsSocket);
+				}
+			});
 		});
 		connectReq.end();
 	});
@@ -278,7 +384,7 @@ function openHttpProxyTunnel(proxyUrl: URL, targetHost: string, targetPort: numb
 function requestWithElectronNet(
 	electronNet: any,
 	rawUrl: string,
-	options: { headers?: Record<string, string>; timeoutMs?: number; allowLoopbackForTest?: boolean; extraAllowedHosts?: Set<string>; signal?: AbortSignal },
+	options: { headers?: Record<string, string>; timeoutMs?: number; allowLoopbackForTest?: boolean; extraAllowedHosts?: Set<string>; signal?: AbortSignal; allowNotModified?: boolean },
 	maxRedirects = MAX_REDIRECTS,
 ): Promise<UpdateResponseStream> {
 	return new Promise((resolve, reject) => {
@@ -305,6 +411,7 @@ function requestWithElectronNet(
 			req.setHeader(k, v);
 		}
 
+		let activeEmitErr: ((err: Error) => void) | null = null;
 		let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
 		const resetTimer = () => {
 			if (inactivityTimer) clearTimeout(inactivityTimer);
@@ -324,6 +431,8 @@ function requestWithElectronNet(
 			if (!settled) {
 				settled = true;
 				reject(err);
+			} else if (activeEmitErr) {
+				activeEmitErr(err);
 			}
 		};
 
@@ -335,7 +444,14 @@ function requestWithElectronNet(
 
 		req.on('redirect', (_statusCode: number, _method: string, redirectUrl: string) => {
 			resetTimer();
-			const nextUrl = new URL(redirectUrl, currentUrl).href;
+			let nextUrl = '';
+			try {
+				nextUrl = new URL(redirectUrl, currentUrl).href;
+			} catch {
+				try { req.abort(); } catch {}
+				fail(new Error(`Invalid redirect URL: ${redirectUrl}`));
+				return;
+			}
 			if (redirectsLeft <= 0) {
 				try { req.abort(); } catch {}
 				fail(new Error('Too many redirects while fetching update'));
@@ -359,10 +475,28 @@ function requestWithElectronNet(
 		req.on('response', (res: any) => {
 			resetTimer();
 			const status = res.statusCode || 0;
+			if (status === 304 && options.allowNotModified) {
+				try { req.abort(); } catch {}
+				clearTimer();
+				options.signal?.removeEventListener('abort', onAbort);
+				if (!settled) {
+					settled = true;
+					resolve({
+						statusCode: 304,
+						headers: res.headers || {},
+						onData: () => {},
+						onEnd: (cb) => queueMicrotask(cb),
+						onError: () => {},
+						destroy: () => {},
+					});
+				}
+				return;
+			}
 			if (status < 200 || status >= 300) {
+				const host = (() => { try { return new URL(currentUrl).hostname; } catch { return 'unknown'; } })();
 				try { req.abort(); } catch {}
 				options.signal?.removeEventListener('abort', onAbort);
-				fail(new Error(`HTTP ${status}`));
+				fail(new UpdateHttpError(status, host, res.headers || {}));
 				return;
 			}
 			if (settled) return;
@@ -371,23 +505,22 @@ function requestWithElectronNet(
 			const dataListeners: Array<(chunk: Buffer) => void> = [];
 			const endListeners: Array<() => void> = [];
 			const errListeners: Array<(err: Error) => void> = [];
+			const bufferedChunks: Buffer[] = [];
 			let ended = false;
-			let errored = false;
+			let lastError: Error | null = null;
 
 			const emitErr = (err: Error) => {
-				if (errored || ended) return;
-				errored = true;
+				if (lastError || ended) return;
+				lastError = err;
 				clearTimer();
 				options.signal?.removeEventListener('abort', onAbort);
 				for (const cb of errListeners) cb(err);
 			};
+			activeEmitErr = emitErr;
 
-			res.on('data', (chunk: Buffer) => {
-				resetTimer();
-				for (const cb of dataListeners) cb(chunk);
-			});
+			// Attach end/aborted/error BEFORE data to prevent dropping early chunks or end events
 			res.on('end', () => {
-				if (ended) return;
+				if (ended || lastError) return;
 				ended = true;
 				clearTimer();
 				options.signal?.removeEventListener('abort', onAbort);
@@ -395,13 +528,48 @@ function requestWithElectronNet(
 			});
 			res.on('aborted', () => emitErr(new Error(options.signal?.aborted ? 'ABORTED' : 'Connection aborted unexpectedly')));
 			res.on('error', (err: Error) => emitErr(err));
+			res.on('data', (chunk: Buffer) => {
+				resetTimer();
+				if (dataListeners.length === 0) {
+					bufferedChunks.push(chunk);
+					return;
+				}
+				for (const cb of dataListeners) cb(chunk);
+			});
 
 			resolve({
 				statusCode: status,
 				headers: res.headers || {},
-				onData: (cb) => dataListeners.push(cb),
-				onEnd: (cb) => endListeners.push(cb),
-				onError: (cb) => errListeners.push(cb),
+				onData: (cb) => {
+					dataListeners.push(cb);
+					if (bufferedChunks.length > 0) {
+						const pending = bufferedChunks.splice(0, bufferedChunks.length);
+						for (const chunk of pending) {
+							cb(chunk);
+						}
+					}
+				},
+				onEnd: (cb) => {
+					if (ended) {
+						queueMicrotask(cb);
+					} else {
+						endListeners.push(cb);
+					}
+				},
+				onError: (cb) => {
+					if (lastError) {
+						const err = lastError;
+						queueMicrotask(() => cb(err));
+					} else {
+						errListeners.push(cb);
+					}
+				},
+				pause: () => {
+					try { res.pause?.(); } catch {}
+				},
+				resume: () => {
+					try { res.resume?.(); } catch {}
+				},
 				destroy: () => {
 					clearTimer();
 					options.signal?.removeEventListener('abort', onAbort);
@@ -417,7 +585,7 @@ function requestWithElectronNet(
 
 async function requestWithNodeHttp(
 	rawUrl: string,
-	options: { headers?: Record<string, string>; timeoutMs?: number; allowLoopbackForTest?: boolean; extraAllowedHosts?: Set<string>; signal?: AbortSignal },
+	options: { headers?: Record<string, string>; timeoutMs?: number; allowLoopbackForTest?: boolean; extraAllowedHosts?: Set<string>; signal?: AbortSignal; allowNotModified?: boolean },
 	redirectsLeft = MAX_REDIRECTS,
 ): Promise<UpdateResponseStream> {
 	if (!isAllowedUpdateUrl(rawUrl, options.allowLoopbackForTest, options.extraAllowedHosts)) {
@@ -465,6 +633,7 @@ async function requestWithNodeHttp(
 				timeout: timeoutMs,
 			};
 
+		let activeEmitErr: ((err: Error) => void) | null = null;
 		const req = transport.request(reqOptions, (res) => {
 			const status = res.statusCode || 0;
 			if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
@@ -473,23 +642,42 @@ async function requestWithNodeHttp(
 					reject(new Error('Too many redirects while fetching update'));
 					return;
 				}
-				const nextUrl = new URL(res.headers.location, rawUrl).href;
+				let nextUrl = '';
+				try {
+					nextUrl = new URL(res.headers.location, rawUrl).href;
+				} catch {
+					reject(new Error(`Invalid redirect URL: ${res.headers.location}`));
+					return;
+				}
 				requestWithNodeHttp(nextUrl, options, redirectsLeft - 1).then(resolve, reject);
+				return;
+			}
+			if (status === 304 && options.allowNotModified) {
+				res.resume();
+				resolve({
+					statusCode: 304,
+					headers: res.headers,
+					onData: () => {},
+					onEnd: (cb) => queueMicrotask(cb),
+					onError: () => {},
+					destroy: () => {},
+				});
 				return;
 			}
 			if (status < 200 || status >= 300) {
 				res.resume();
-				reject(new Error(`HTTP ${status}`));
+				reject(new UpdateHttpError(status, parsed.hostname, res.headers));
 				return;
 			}
 			let ended = false;
-			let errored = false;
+			let lastError: Error | null = null;
 			const errListeners: Array<(err: Error) => void> = [];
 			const emitErr = (err: Error) => {
-				if (errored || ended) return;
-				errored = true;
+				if (lastError || ended) return;
+				lastError = err;
 				for (const cb of errListeners) cb(err);
 			};
+			activeEmitErr = emitErr;
 			res.on('end', () => { ended = true; });
 			res.on('aborted', () => emitErr(new Error(options.signal?.aborted ? 'ABORTED' : 'Connection aborted unexpectedly')));
 			res.on('close', () => {
@@ -501,30 +689,52 @@ async function requestWithNodeHttp(
 				statusCode: status,
 				headers: res.headers,
 				onData: (cb) => res.on('data', cb),
-				onEnd: (cb) => res.on('end', cb),
-				onError: (cb) => errListeners.push(cb),
+				onEnd: (cb) => {
+					if (ended) {
+						queueMicrotask(cb);
+					} else {
+						res.on('end', cb);
+					}
+				},
+				onError: (cb) => {
+					if (lastError) {
+						const err = lastError;
+						queueMicrotask(() => cb(err));
+					} else {
+						errListeners.push(cb);
+					}
+				},
+				pause: () => res.pause(),
+				resume: () => res.resume(),
 				destroy: () => res.destroy(),
 			});
 		});
 
 		const onAbort = () => {
-			req.destroy(new Error('ABORTED'));
+			const err = new Error('ABORTED');
+			activeEmitErr?.(err);
+			req.destroy(err);
 		};
 		options.signal?.addEventListener('abort', onAbort, { once: true });
 		req.on('close', () => {
 			options.signal?.removeEventListener('abort', onAbort);
 		});
 		req.on('timeout', () => {
-			req.destroy(new Error('Request timed out'));
+			const err = new Error('Request timed out');
+			activeEmitErr?.(err);
+			req.destroy(err);
 		});
-		req.on('error', reject);
+		req.on('error', (err) => {
+			activeEmitErr?.(err);
+			reject(err);
+		});
 		req.end();
 	});
 }
 
 function requestWithSafeRedirects(
 	rawUrl: string,
-	options: { headers?: Record<string, string>; timeoutMs?: number; allowLoopbackForTest?: boolean; extraAllowedHosts?: Set<string>; signal?: AbortSignal },
+	options: { headers?: Record<string, string>; timeoutMs?: number; allowLoopbackForTest?: boolean; extraAllowedHosts?: Set<string>; signal?: AbortSignal; allowNotModified?: boolean },
 	redirectsLeft = MAX_REDIRECTS,
 ): Promise<UpdateResponseStream> {
 	const electronNet = !options.allowLoopbackForTest ? getElectronNet() : null;
@@ -534,17 +744,43 @@ function requestWithSafeRedirects(
 	return requestWithNodeHttp(rawUrl, options, redirectsLeft);
 }
 
-export function formatFriendlyUpdateError(rawMessage: string): string {
-	const msg = String(rawMessage || '').trim();
-	if (/ECONNREFUSED\s+127\.0\.0\.1:443|ERR_CONNECTION_REFUSED/i.test(msg)) {
-		return `${msg} — GitHub 下载域名（release-assets.githubusercontent.com）被本地 DNS 解析到了 127.0.0.1。请开启系统代理，或在下方填入 HTTPS 镜像加速地址后重试。`;
+export function formatFriendlyUpdateError(rawError: unknown, phase: 'check' | 'download' = 'download'): string {
+	const phasePrefix = phase === 'check' ? '检查版本失败：' : '下载更新包失败：';
+	if (rawError instanceof UpdateHttpError) {
+		if (rawError.status === 403 && rawError.rateLimitRemaining === '0') {
+			const resetTime = formatResetLocalTime(rawError.rateLimitReset);
+			const resetHint = resetTime ? `，预计 ${resetTime} 恢复` : '';
+			return `${phasePrefix}GitHub 接口匿名限流（HTTP 403，${rawError.host}${resetHint}）。已暂缓自动重试，可直接点击下方「查看 Release 页面」手动获取更新。`;
+		}
+		return `${phasePrefix}HTTP ${rawError.status}（${rawError.host}）`;
 	}
-	return msg;
+	const msg = String(rawError instanceof Error ? rawError.message : rawError || '').trim();
+	if (/ECONNREFUSED\s+127\.0\.0\.1:443|ERR_CONNECTION_REFUSED/i.test(msg)) {
+		return `${phasePrefix}${msg} — GitHub 域名（release-assets.githubusercontent.com）被本地 DNS 解析到了 127.0.0.1。请开启系统代理，或在下方填入 HTTPS 镜像加速地址后重试。`;
+	}
+	if (msg.startsWith('检查版本失败：') || msg.startsWith('下载更新包失败：')) {
+		return msg;
+	}
+	return `${phasePrefix}${msg}`;
 }
 
-async function fetchText(rawUrl: string, headers: Record<string, string>, allowLoopbackForTest = false): Promise<string> {
-	const res = await requestWithSafeRedirects(rawUrl, { headers, timeoutMs: REQUEST_TIMEOUT_MS, allowLoopbackForTest });
-	return new Promise((resolve, reject) => {
+async function fetchTextWithMeta(
+	rawUrl: string,
+	headers: Record<string, string>,
+	options?: { allowLoopbackForTest?: boolean; allowNotModified?: boolean; extraAllowedHosts?: Set<string>; signal?: AbortSignal },
+): Promise<{ statusCode: number; headers: Record<string, string | string[] | undefined>; text: string }> {
+	const res = await requestWithSafeRedirects(rawUrl, {
+		headers,
+		timeoutMs: REQUEST_TIMEOUT_MS,
+		allowLoopbackForTest: options?.allowLoopbackForTest,
+		allowNotModified: options?.allowNotModified,
+		extraAllowedHosts: options?.extraAllowedHosts,
+		signal: options?.signal,
+	});
+	if (res.statusCode === 304) {
+		return { statusCode: 304, headers: res.headers, text: '' };
+	}
+	const text = await new Promise<string>((resolve, reject) => {
 		const chunks: Buffer[] = [];
 		let total = 0;
 		res.onData((chunk: Buffer) => {
@@ -559,6 +795,12 @@ async function fetchText(rawUrl: string, headers: Record<string, string>, allowL
 		res.onError(reject);
 		res.onEnd(() => resolve(Buffer.concat(chunks).toString('utf8')));
 	});
+	return { statusCode: res.statusCode, headers: res.headers, text };
+}
+
+async function fetchText(rawUrl: string, headers: Record<string, string>, allowLoopbackForTest = false, signal?: AbortSignal): Promise<string> {
+	const res = await fetchTextWithMeta(rawUrl, headers, { allowLoopbackForTest, signal });
+	return res.text;
 }
 
 export function detectWindowsInstallMode(execPath = process.execPath): UpdaterInstallMode {
@@ -579,6 +821,7 @@ export function detectWindowsInstallMode(execPath = process.execPath): UpdaterIn
 
 export interface KomorebiUpdaterOptions {
 	apiUrl?: string;
+	manifestUrl?: string;
 	currentVersion?: string;
 	installMode?: UpdaterInstallMode;
 	downloadDir?: string;
@@ -588,6 +831,7 @@ export interface KomorebiUpdaterOptions {
 
 export class KomorebiUpdater {
 	private apiUrl: string;
+	private manifestUrl: string;
 	private allowLoopbackForTest: boolean;
 	private downloadDir: string;
 	private onStateChange?: (state: UpdaterState) => void;
@@ -597,9 +841,17 @@ export class KomorebiUpdater {
 	private expectedSha256 = '';
 	private abortController: AbortController | null = null;
 	private verifiedDownloadedPath = '';
+	private installing = false;
+	private cachedApiEtag = '';
+	private cachedReleasePayload: GitHubReleasePayload | null = null;
+	private rateLimitedUntilMs = 0;
 
 	constructor(options?: KomorebiUpdaterOptions) {
 		this.apiUrl = options?.apiUrl || GITHUB_RELEASE_API_URL;
+		// Default to static update.json (zero GitHub API rate-limit) unless caller explicitly injected a custom test apiUrl without manifestUrl
+		this.manifestUrl = options?.manifestUrl !== undefined
+			? options.manifestUrl
+			: (options?.apiUrl ? '' : STATIC_UPDATE_MANIFEST_URL);
 		this.allowLoopbackForTest = !!options?.allowLoopbackForTest;
 		this.downloadDir = options?.downloadDir || path.join(os.tmpdir(), 'KomorebiUpdates');
 		this.onStateChange = options?.onStateChange;
@@ -635,9 +887,91 @@ export class KomorebiUpdater {
 		return this.getState();
 	}
 
-	async checkForUpdates(): Promise<UpdaterState> {
+	private async fetchReleasePayload(mirrorPrefix = ''): Promise<GitHubReleasePayload> {
+		// 1. Primary: static update.json from GitHub Release assets (no GitHub REST API 60/hr rate limit)
+		if (this.manifestUrl) {
+			const candidates: Array<{ url: string; extraAllowedHosts?: Set<string> }> = [];
+			if (mirrorPrefix) {
+				const mirrorHost = new URL(mirrorPrefix).hostname.toLowerCase();
+				candidates.push({
+					url: `${mirrorPrefix}${this.manifestUrl}`,
+					extraAllowedHosts: new Set([mirrorHost]),
+				});
+			}
+			candidates.push({ url: this.manifestUrl });
+			for (const candidate of candidates) {
+				try {
+					const manifestRes = await fetchTextWithMeta(
+						candidate.url,
+						{ Accept: 'application/json' },
+						{
+							allowLoopbackForTest: this.allowLoopbackForTest,
+							extraAllowedHosts: candidate.extraAllowedHosts,
+						},
+					);
+					const parsed = JSON.parse(manifestRes.text) as GitHubReleasePayload;
+					if (parsed && parsed.tag_name) {
+						return parsed;
+					}
+				} catch {
+					// Continue to next candidate / GitHub REST API fallback
+				}
+			}
+		}
+
+		// 2. Fallback: GitHub REST API with ETag caching & explicit rate-limit backoff guard
+		if (this.rateLimitedUntilMs > Date.now()) {
+			const resetEpochSec = Math.ceil(this.rateLimitedUntilMs / 1000);
+			throw new UpdateHttpError(403, (() => { try { return new URL(this.apiUrl).hostname; } catch { return 'api.github.com'; } })(), {
+				'x-ratelimit-remaining': '0',
+				'x-ratelimit-reset': String(resetEpochSec),
+			});
+		}
+
+		const headers: Record<string, string> = { Accept: 'application/vnd.github+json' };
+		if (this.cachedApiEtag && this.cachedReleasePayload) {
+			headers['If-None-Match'] = this.cachedApiEtag;
+		}
+		try {
+			const apiRes = await fetchTextWithMeta(this.apiUrl, headers, {
+				allowLoopbackForTest: this.allowLoopbackForTest,
+				allowNotModified: Boolean(this.cachedReleasePayload),
+			});
+			if (apiRes.statusCode === 304 && this.cachedReleasePayload) {
+				return this.cachedReleasePayload;
+			}
+			const parsed = JSON.parse(apiRes.text) as GitHubReleasePayload;
+			if (!parsed || !parsed.tag_name) {
+				throw new Error('Invalid GitHub Release response');
+			}
+			const etagRaw = apiRes.headers.etag ?? apiRes.headers.ETag;
+			const etag = Array.isArray(etagRaw) ? etagRaw[0] : etagRaw;
+			if (etag) {
+				this.cachedApiEtag = etag;
+				this.cachedReleasePayload = parsed;
+			}
+			return parsed;
+		} catch (err) {
+			if (err instanceof UpdateHttpError && err.status === 403 && err.rateLimitRemaining === '0') {
+				const resetMs = err.rateLimitReset ? err.rateLimitReset * 1000 : (Date.now() + 15 * 60 * 1000);
+				this.rateLimitedUntilMs = Math.max(Date.now() + 60_000, Math.min(resetMs, Date.now() + 2 * 60 * 60 * 1000));
+			}
+			throw err;
+		}
+	}
+
+	async checkForUpdates(rawMirrorPrefix?: string): Promise<UpdaterState> {
 		if (this.state.status === 'checking' || this.state.status === 'downloading') {
 			return this.getState();
+		}
+		const trimmedMirror = String(rawMirrorPrefix || '').trim();
+		const mirrorPrefix = trimmedMirror ? normalizeMirrorPrefix(trimmedMirror, this.allowLoopbackForTest) : '';
+		if (trimmedMirror && !mirrorPrefix) {
+			return this.setState({
+				status: 'error',
+				errorMessage: '检查版本失败：无效的镜像加速地址（必须为有效的 HTTPS 地址）',
+				checkedAt: Date.now(),
+			});
 		}
 		const prevDownloadedVersion = this.state.status === 'downloaded' ? this.state.latestVersion : '';
 		const prevDownloadedPath = this.state.status === 'downloaded' ? this.state.downloadedFilePath : '';
@@ -645,12 +979,7 @@ export class KomorebiUpdater {
 		const prevVerifiedPath = this.verifiedDownloadedPath;
 		this.setState({ status: 'checking', errorMessage: '' });
 		try {
-			const rawJson = await fetchText(
-				this.apiUrl,
-				{ Accept: 'application/vnd.github+json' },
-				this.allowLoopbackForTest,
-			);
-			const release = JSON.parse(rawJson) as GitHubReleasePayload;
+			const release = await this.fetchReleasePayload(mirrorPrefix);
 			if (!release || !release.tag_name) {
 				throw new Error('Invalid GitHub Release response');
 			}
@@ -663,6 +992,7 @@ export class KomorebiUpdater {
 			this.expectedSha256 = primary?.digest?.startsWith('sha256:') ? primary.digest.slice(7).trim() : '';
 
 			if (!hasUpdate) {
+				this.verifiedDownloadedPath = '';
 				return this.setState({
 					status: 'up-to-date',
 					latestVersion,
@@ -672,6 +1002,7 @@ export class KomorebiUpdater {
 					publishedAt: release.published_at || '',
 					assetName: primary?.name || '',
 					assetSize: primary?.size || 0,
+					downloadedFilePath: '',
 					checkedAt: Date.now(),
 					errorMessage: '',
 				});
@@ -707,6 +1038,7 @@ export class KomorebiUpdater {
 				});
 			}
 
+			this.verifiedDownloadedPath = '';
 			return this.setState({
 				status: 'available',
 				latestVersion,
@@ -727,18 +1059,26 @@ export class KomorebiUpdater {
 		} catch (error) {
 			return this.setState({
 				status: 'error',
-				errorMessage: error instanceof Error ? error.message : String(error),
+				errorMessage: formatFriendlyUpdateError(error, 'check'),
 				checkedAt: Date.now(),
 			});
 		}
 	}
 
 	async downloadUpdate(rawMirrorPrefix?: string): Promise<UpdaterState> {
-		if (this.state.status === 'downloading') {
+		if (this.state.status === 'downloading' || this.state.status === 'checking') {
 			return this.getState();
 		}
 		if (!this.selectedAssetUrl || !this.state.assetName) {
 			return this.setState({ status: 'error', errorMessage: 'No downloadable release asset found' });
+		}
+		const trimmedMirror = String(rawMirrorPrefix || '').trim();
+		const mirrorPrefix = trimmedMirror ? normalizeMirrorPrefix(trimmedMirror, this.allowLoopbackForTest) : '';
+		if (trimmedMirror && !mirrorPrefix) {
+			return this.setState({
+				status: 'error',
+				errorMessage: '下载更新包失败：无效的镜像加速地址（必须为有效的 HTTPS 地址）',
+			});
 		}
 		this.verifiedDownloadedPath = '';
 		this.abortController = new AbortController();
@@ -757,6 +1097,15 @@ export class KomorebiUpdater {
 			errorMessage: '',
 		});
 
+		let writeStream: fs.WriteStream | null = null;
+		const closeWriteStream = async (ws: fs.WriteStream | null) => {
+			if (!ws || ws.closed) return;
+			await new Promise<void>((resolve) => {
+				ws.once('close', () => resolve());
+				ws.destroy();
+			});
+		};
+
 		try {
 			await fsPromises.mkdir(this.downloadDir, { recursive: true });
 			let expectedCheck: { algorithm: 'sha256' | 'sha512'; encoding: 'hex' | 'base64'; digest: string } | null = null;
@@ -764,7 +1113,7 @@ export class KomorebiUpdater {
 				expectedCheck = { algorithm: 'sha256', encoding: 'hex', digest: this.expectedSha256 };
 			} else if (this.latestYmlUrl && this.state.assetName.toLowerCase().endsWith('.exe')) {
 				try {
-					const ymlText = await fetchText(this.latestYmlUrl, {}, this.allowLoopbackForTest);
+					const ymlText = await fetchText(this.latestYmlUrl, {}, this.allowLoopbackForTest, signal);
 					const sha512 = parseLatestYmlSha512(ymlText, this.state.assetName);
 					if (sha512) {
 						expectedCheck = { algorithm: 'sha512', encoding: 'base64', digest: sha512 };
@@ -774,7 +1123,6 @@ export class KomorebiUpdater {
 				}
 			}
 
-			const mirrorPrefix = normalizeMirrorPrefix(rawMirrorPrefix, this.allowLoopbackForTest);
 			let targetDownloadUrl = this.selectedAssetUrl;
 			let extraAllowedHosts: Set<string> | undefined;
 			if (mirrorPrefix) {
@@ -799,7 +1147,8 @@ export class KomorebiUpdater {
 				throw new Error('Update package exceeds maximum allowed size');
 			}
 
-			const writeStream = fs.createWriteStream(partPath);
+			writeStream = fs.createWriteStream(partPath);
+			const activeStream = writeStream;
 			let downloadedBytes = 0;
 			let lastEmitAt = 0;
 			const startedAt = Date.now();
@@ -810,7 +1159,7 @@ export class KomorebiUpdater {
 					if (failed) return;
 					failed = true;
 					res.destroy();
-					writeStream.destroy();
+					activeStream.destroy();
 					reject(err);
 				};
 				res.onData((chunk: Buffer) => {
@@ -820,7 +1169,13 @@ export class KomorebiUpdater {
 						cleanupOnError(new Error('Update package exceeds maximum allowed size'));
 						return;
 					}
-					writeStream.write(chunk);
+					const canContinue = activeStream.write(chunk);
+					if (!canContinue && res.pause && res.resume) {
+						res.pause();
+						activeStream.once('drain', () => {
+							if (!failed) res.resume?.();
+						});
+					}
 					const now = Date.now();
 					if (now - lastEmitAt >= 150) {
 						lastEmitAt = now;
@@ -837,14 +1192,16 @@ export class KomorebiUpdater {
 				res.onError(cleanupOnError);
 				res.onEnd(() => {
 					if (!failed) {
-						writeStream.end();
+						activeStream.end();
 					}
 				});
-				writeStream.on('error', cleanupOnError);
-				writeStream.on('finish', () => {
+				activeStream.on('error', cleanupOnError);
+				activeStream.on('finish', () => {
 					if (!failed) resolve();
 				});
 			});
+			await closeWriteStream(writeStream);
+			writeStream = null;
 
 			if (expectedCheck) {
 				const valid = await verifyFileDigest(partPath, expectedCheck);
@@ -868,6 +1225,7 @@ export class KomorebiUpdater {
 				errorMessage: '',
 			});
 		} catch (error) {
+			await closeWriteStream(writeStream);
 			await fsPromises.unlink(partPath).catch(() => {});
 			const aborted = signal.aborted || (error instanceof Error && error.message === 'ABORTED');
 			if (aborted) {
@@ -881,7 +1239,7 @@ export class KomorebiUpdater {
 			}
 			return this.setState({
 				status: 'error',
-				errorMessage: formatFriendlyUpdateError(error instanceof Error ? error.message : String(error)),
+				errorMessage: formatFriendlyUpdateError(error, 'download'),
 			});
 		} finally {
 			this.abortController = null;
@@ -897,25 +1255,49 @@ export class KomorebiUpdater {
 
 	async installUpdate(hooks: {
 		onBeforeInstallerLaunch: () => Promise<void>;
+		onLaunchInstaller?: (filePath: string) => Promise<string | void>;
 		onRevealPortableFile: (filePath: string) => void;
 		onRequestAppExit: () => void;
 	}): Promise<{ ok: boolean; action?: 'installer' | 'revealed'; error?: string }> {
+		if (this.installing) {
+			return { ok: false, error: 'Installer launch already in progress' };
+		}
 		const targetPath = this.verifiedDownloadedPath;
-		if (!targetPath || !fs.existsSync(targetPath)) {
+		if (this.state.status !== 'downloaded' || !targetPath || !fs.existsSync(targetPath)) {
 			return { ok: false, error: 'Verified update package is not available' };
 		}
 		if (this.state.installMode === 'portable' || targetPath.toLowerCase().endsWith('.zip')) {
 			hooks.onRevealPortableFile(targetPath);
 			return { ok: true, action: 'revealed' };
 		}
-		await hooks.onBeforeInstallerLaunch();
-		const child = spawn(targetPath, [], {
-			detached: true,
-			stdio: 'ignore',
-			windowsHide: false,
-		});
-		child.unref();
-		hooks.onRequestAppExit();
-		return { ok: true, action: 'installer' };
+		this.installing = true;
+		try {
+			await hooks.onBeforeInstallerLaunch();
+			if (hooks.onLaunchInstaller) {
+				const openErr = await hooks.onLaunchInstaller(targetPath);
+				if (typeof openErr === 'string' && openErr.trim()) {
+					this.installing = false;
+					return { ok: false, error: openErr.trim() };
+				}
+			} else {
+				await new Promise<void>((resolve, reject) => {
+					const child = spawn(targetPath, [], {
+						detached: true,
+						stdio: 'ignore',
+						windowsHide: false,
+					});
+					child.once('error', reject);
+					child.once('spawn', () => {
+						child.unref();
+						resolve();
+					});
+				});
+			}
+			hooks.onRequestAppExit();
+			return { ok: true, action: 'installer' };
+		} catch (err) {
+			this.installing = false;
+			return { ok: false, error: err instanceof Error ? err.message : String(err) };
+		}
 	}
 }

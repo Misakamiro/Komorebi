@@ -485,6 +485,11 @@ const lang: I11n = {
 				hardsubUnsupported: (p) => `${p.container} does not support hardsub burn-in; disabled`,
 				externalSubtitleInvalidExt: (p) => `Unsupported subtitle extension (${p.ext}); use .srt/.ass/.ssa/.vtt/.sub`,
 				hardsubDisablesSoftsub: () => 'Hardsub burn-in enabled; disabled soft subtitle muxing to avoid duplicates',
+				twoPassDisabled: () => '2-Pass encoding is unsupported for the selected codec/rate control; disabled',
+				baselineNoBframes: () => 'H.264 Baseline profile does not support B-frames; set B-frames to 0',
+				proPixFmtCpuFallback: (p) => `Pixel format ${p.format} is unsupported on consumer GPU encoders; switched to CPU`,
+				hdrToSdrColorTags: () => 'HDR→SDR tone mapping enabled; aligned color tags to BT.709 SDR',
+				multiAudioContainerCap: (p) => `${p.container} supports only a single audio track; switched to default track`,
 			},
 		},
 		applicationMenu: {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
 import {
@@ -37,6 +37,7 @@ const props = defineProps<{
 	resolutionOptions: Array<{ value: string; label: string; disabled?: boolean }>;
 	aspectRatioOptions?: Array<{ value: string; label: string }>;
 	frameRateOptions?: Array<{ value: string | number; label: string; disabled?: boolean }>;
+	powerToolBusy?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -341,12 +342,14 @@ const applyProRecipe = (recipeId: 'anime' | 'master' | 'stream' | 'av1', label: 
 const applyColorStandard = (std: 'sdr' | 'hdr10' | 'hlg') => {
 	const c = ensureColor();
 	if (std === 'sdr') {
+		appStore.komorebi.video.pixelFormat = '8bit';
 		c.primaries = 'bt709';
 		c.transfer = 'bt709';
 		c.matrix = 'bt709';
 		c.range = 'tv';
 	} else if (std === 'hdr10') {
 		appStore.komorebi.video.hdrToSdr = false;
+		appStore.komorebi.video.pixelFormat = '10bit';
 		appStore.komorebi.video.proPixelFormat = 'yuv420p10le';
 		c.primaries = 'bt2020';
 		c.transfer = 'smpte2084';
@@ -354,6 +357,7 @@ const applyColorStandard = (std: 'sdr' | 'hdr10' | 'hlg') => {
 		c.range = 'tv';
 	} else {
 		appStore.komorebi.video.hdrToSdr = false;
+		appStore.komorebi.video.pixelFormat = '10bit';
 		appStore.komorebi.video.proPixelFormat = 'yuv420p10le';
 		c.primaries = 'bt2020';
 		c.transfer = 'arib-std-b67';
@@ -362,6 +366,25 @@ const applyColorStandard = (std: 'sdr' | 'hdr10' | 'hlg') => {
 	}
 	emit('validate');
 };
+
+const onProPixelFormatChange = () => {
+	const pf = appStore.komorebi.video.proPixelFormat;
+	if (pf === 'yuv420p10le' || pf === 'yuv422p10le' || pf === 'yuv444p10le' || pf === 'p010le') {
+		appStore.komorebi.video.pixelFormat = '10bit';
+	} else if (pf === 'yuv420p' || pf === 'yuv444p' || pf === 'nv12') {
+		appStore.komorebi.video.pixelFormat = '8bit';
+	} else {
+		appStore.komorebi.video.pixelFormat = 'auto';
+	}
+	emit('validate');
+};
+
+onBeforeUnmount(() => {
+	if (focusTimer) {
+		clearTimeout(focusTimer);
+		focusTimer = null;
+	}
+});
 
 const applyLufsPreset = (targetI: number, truePeak: number) => {
 	appStore.komorebi.video.audioLoudnorm = true;
@@ -628,7 +651,7 @@ watch(() => [activeTab.value, props.filePath, props.taskId] as const, async ([ta
 				<div class="pro-grid">
 					<label>
 						<span>{{ pw.proPixFmt }} <KomorebiParamCoach param-key="pixelFormat" /></span>
-						<select v-model="appStore.komorebi.video.proPixelFormat" @change="emit('validate')">
+						<select v-model="appStore.komorebi.video.proPixelFormat" @change="onProPixelFormatChange">
 							<option value="auto">Auto</option>
 							<option value="yuv420p">yuv420p (8-bit 4:2:0 通用)</option>
 							<option value="yuv420p10le">yuv420p10le (10-bit 4:2:0 抗色带)</option>
@@ -967,9 +990,9 @@ watch(() => [activeTab.value, props.filePath, props.taskId] as const, async ([ta
 			</div>
 
 			<div class="pro-chips-row">
-				<button v-if="selectedLocalVideoPaths.length >= 2" type="button" class="rec-chip" @click="emit('concat')">{{ st.powerTools.concatBtn(selectedLocalVideoPaths.length) }}</button>
-				<button v-if="filePath" type="button" class="rec-chip" @click="emit('extractSubs')">{{ st.powerTools.extractSubsBtn }}</button>
-				<button v-if="filePath" type="button" class="rec-chip" @click="emit('contactSheet')">{{ st.powerTools.contactSheetBtn }}</button>
+				<button v-if="selectedLocalVideoPaths.length >= 2" type="button" class="rec-chip" :disabled="powerToolBusy" @click="emit('concat')">{{ st.powerTools.concatBtn(selectedLocalVideoPaths.length) }}</button>
+				<button v-if="filePath" type="button" class="rec-chip" :disabled="powerToolBusy" @click="emit('extractSubs')">{{ st.powerTools.extractSubsBtn }}</button>
+				<button v-if="filePath" type="button" class="rec-chip" :disabled="powerToolBusy" @click="emit('contactSheet')">{{ st.powerTools.contactSheetBtn }}</button>
 			</div>
 		</div>
 
@@ -1292,6 +1315,7 @@ watch(() => [activeTab.value, props.filePath, props.taskId] as const, async ([ta
 		border-radius: 7px;
 		border: 1px solid hwb(var(--bg85));
 		background: hwb(var(--bg96));
+		color: var(--22);
 		cursor: pointer;
 		font-size: 11.5px;
 	}
@@ -1322,6 +1346,7 @@ watch(() => [activeTab.value, props.filePath, props.taskId] as const, async ([ta
 		border-radius: 7px;
 		border: 1px solid hwb(var(--bg85));
 		background: hwb(var(--bg100));
+		color: var(--22);
 		font-family: Consolas, monospace;
 		font-size: 12px;
 	}

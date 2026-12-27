@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
 import { formatSize } from '@common/utils';
-import Popup from '@renderer/components/Popup/Popup';
 
 const props = defineProps<{
 	taskId?: number;
@@ -27,6 +26,25 @@ const splitPercent = ref(50);
 const zoomLevel = ref<1 | 2 | 4>(1);
 const loading = ref(false);
 const errorText = ref('');
+
+// Transform viewport divider % into scaled inner container coordinates (transform-origin: center)
+const innerSplitPercent = computed(() => {
+	const mapped = 50 + (splitPercent.value - 50) / zoomLevel.value;
+	return Math.max(0, Math.min(100, mapped));
+});
+
+const supportsCrfTweak = computed(() => {
+	const c = appStore.komorebi.video.container;
+	const codec = appStore.komorebi.video.codec;
+	return c !== 'gif' && c !== 'amv' && codec !== 'mpeg4';
+});
+
+watch([clipLen, safeDuration], () => {
+	const maxStart = Math.max(0, Math.floor(safeDuration.value - clipLen.value));
+	if (startSec.value > maxStart) {
+		startSec.value = maxStart;
+	}
+});
 
 const result = ref<{
 	beforeDataUrl: string;
@@ -57,6 +75,17 @@ const savingsPercent = computed(() => {
 	return Math.round((1 - result.value.projectedRatio) * 100);
 });
 
+const formatPreviewBytes = (bytes?: number) => {
+	if (!Number.isFinite(bytes) || bytes === undefined || bytes < 0) return '-';
+	const useIEC = appStore.frontendSettings.useIEC;
+	const unit = useIEC ? 1024 : 1000;
+	if (bytes < unit * unit) {
+		const kb = bytes / unit;
+		return `${kb >= 100 ? kb.toFixed(0) : kb.toFixed(1)} ${useIEC ? 'KiB' : 'KB'}`;
+	}
+	return formatSize(bytes, useIEC);
+};
+
 const runPreview = async () => {
 	const server = appStore.currentServer;
 	if (!server?.entity || (!props.filePath && props.taskId === undefined)) {
@@ -77,7 +106,6 @@ const runPreview = async () => {
 		result.value = res;
 	} catch (err: any) {
 		errorText.value = err?.message || String(err);
-		Popup({ message: errorText.value, level: 3 });
 	} finally {
 		loading.value = false;
 	}
@@ -94,6 +122,7 @@ onMounted(() => {
 </script>
 
 <template>
+	<Teleport to="body">
 	<div class="preview-lab-backdrop" @click.self="emit('close')">
 		<div class="preview-lab-modal">
 			<div class="lab-head">
@@ -140,7 +169,7 @@ onMounted(() => {
 					<div class="compare-viewport">
 						<div class="compare-inner" :style="{ transform: `scale(${zoomLevel})` }">
 							<img :src="result.afterDataUrl" class="cmp-img after" alt="After" />
-							<div class="cmp-before-clip" :style="{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }">
+							<div class="cmp-before-clip" :style="{ clipPath: `inset(0 ${100 - innerSplitPercent}% 0 0)` }">
 								<img :src="result.beforeDataUrl" class="cmp-img before" alt="Before" />
 							</div>
 						</div>
@@ -169,39 +198,40 @@ onMounted(() => {
 				<div class="metric-card">
 					<div class="m-label">{{ t.projectedSize }}</div>
 					<div class="m-val">
-						{{ formatSize(result.projectedFullBytes / 1024, false) }}
+						{{ formatPreviewBytes(result.projectedFullBytes) }}
 						<span class="m-delta" :class="{ good: savingsPercent > 0, warn: savingsPercent < 0 }">
 							{{ savingsPercent >= 0 ? `-${savingsPercent}%` : `+${Math.abs(savingsPercent)}%` }}
 						</span>
 					</div>
-					<div class="m-sub">{{ t.sourceSize }}: {{ formatSize(result.sourceBytes / 1024, false) }} · {{ t.encodeSpeedMs(result.encodeMs) }}</div>
+					<div class="m-sub">{{ t.sourceSize }}: {{ formatPreviewBytes(result.sourceBytes) }} · {{ t.encodeSpeedMs(result.encodeMs) }}</div>
 				</div>
-				<div v-if="result.ssim !== undefined" class="metric-card">
+				<div v-if="result.ssim !== undefined || result.psnr !== undefined || result.vmaf !== undefined" class="metric-card">
 					<div class="m-label">SSIM / PSNR {{ result.vmaf !== undefined ? '/ VMAF' : '' }}</div>
 					<div class="m-val">
-						SSIM {{ result.ssim.toFixed(4) }}
-						<span v-if="result.psnr !== undefined" class="m-psnr">· {{ result.psnr.toFixed(1) }} dB</span>
-						<span v-if="result.vmaf !== undefined" class="m-psnr">· VMAF {{ result.vmaf.toFixed(1) }}</span>
+						<template v-if="result.ssim !== undefined">SSIM {{ result.ssim.toFixed(4) }}</template>
+						<span v-if="result.psnr !== undefined" class="m-psnr">{{ result.ssim !== undefined ? '· ' : '' }}{{ result.psnr.toFixed(1) }} dB</span>
+						<span v-if="result.vmaf !== undefined" class="m-psnr">{{ (result.ssim !== undefined || result.psnr !== undefined) ? '· ' : '' }}VMAF {{ result.vmaf.toFixed(1) }}</span>
 					</div>
 					<div class="m-sub">{{ qualityVerdict }}</div>
 				</div>
 			</div>
 
 			<div class="lab-footer">
-				<button type="button" class="lab-btn" :disabled="loading" @click="tweakAndRetry(-2)">{{ t.sharperBtn }}</button>
-				<button type="button" class="lab-btn" :disabled="loading" @click="tweakAndRetry(2)">{{ t.smallerBtn }}</button>
+				<button type="button" class="lab-btn" :disabled="loading || !supportsCrfTweak" @click="tweakAndRetry(-2)">{{ t.sharperBtn }}</button>
+				<button type="button" class="lab-btn" :disabled="loading || !supportsCrfTweak" @click="tweakAndRetry(2)">{{ t.smallerBtn }}</button>
 				<button type="button" class="lab-btn primary" @click="emit('close')">{{ t.closeBtn }}</button>
 			</div>
 		</div>
 	</div>
+	</Teleport>
 </template>
 
 <style lang="less" scoped>
 .preview-lab-backdrop {
 	position: fixed;
 	inset: 0;
-	z-index: 95;
-	background: rgba(15, 23, 42, 0.56);
+	z-index: 1200;
+	background: rgba(15, 23, 42, 0.66);
 	backdrop-filter: blur(6px);
 	display: flex;
 	align-items: center;
@@ -255,6 +285,15 @@ onMounted(() => {
 		align-items: center;
 		gap: 6px;
 	}
+	select {
+		height: 26px;
+		padding: 0 6px;
+		border-radius: 6px;
+		border: 1px solid hwb(var(--bg82));
+		background: hwb(var(--bg99));
+		color: var(--22);
+		font-size: 12px;
+	}
 	.vmaf-check { cursor: pointer; }
 }
 .lab-run-btn {
@@ -271,18 +310,26 @@ onMounted(() => {
 	&:disabled { opacity: 0.6; cursor: wait; }
 }
 .lab-error {
-	padding: 8px 10px;
+	padding: 9px 12px;
 	border-radius: 8px;
-	background: hwb(358deg 90% 0%);
-	color: hwb(358deg 15% 30%);
+	background: var(--dangerBg);
+	border: 1px solid var(--dangerBorder);
+	color: var(--dangerText);
 	font-size: 12px;
+	line-height: 1.5;
+	white-space: pre-wrap;
+	word-break: break-word;
+	text-align: left;
+	max-height: 130px;
+	overflow: auto;
 }
 .lab-stage {
-	min-height: 280px;
+	min-height: 260px;
 	border-radius: 10px;
-	background: #111827;
+	background: #0f172a;
 	display: flex;
-	align-items: center;
+	flex-direction: column;
+	align-items: stretch;
 	justify-content: center;
 	overflow: hidden;
 	position: relative;
@@ -290,6 +337,8 @@ onMounted(() => {
 .lab-loading {
 	color: #e5e7eb;
 	font-size: 13px;
+	text-align: center;
+	padding: 40px 16px;
 }
 .compare-wrap {
 	width: 100%;
@@ -299,8 +348,7 @@ onMounted(() => {
 .compare-viewport {
 	position: relative;
 	width: 100%;
-	max-height: 430px;
-	aspect-ratio: 16 / 9;
+	height: min(370px, 46vh);
 	overflow: hidden;
 	background: #0b0f19;
 }
@@ -394,10 +442,10 @@ onMounted(() => {
 	.m-delta {
 		margin-left: 6px;
 		font-size: 12px;
-		padding: 1px 6px;
+		padding: 1px 7px;
 		border-radius: 999px;
-		&.good { background: hwb(145deg 84% 2%); color: hwb(145deg 10% 42%); }
-		&.warn { background: hwb(358deg 88% 0%); color: hwb(358deg 12% 35%); }
+		&.good { background: var(--okBg); color: var(--okText); border: 1px solid var(--okBorder); }
+		&.warn { background: var(--dangerBg); color: var(--dangerText); border: 1px solid var(--dangerBorder); }
 	}
 	.m-psnr { font-size: 12.5px; font-weight: 500; color: var(--44); margin-left: 4px; }
 }

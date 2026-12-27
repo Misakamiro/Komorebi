@@ -90,9 +90,12 @@ export function diagnoseKomorebiFailure(
 		};
 	}
 
-	// 4. Hardware encoder / device / dimension / 10-bit limit failure
-	if (/nvenc|qsv|amf|cuda|d3d11|OpenEncodeSessionEx failed|MFX|AMFQueryVersion|exceeds 4096|not supported by hardware/i.test(tail)
-		&& /error|failed|incompatible|unsupported|invalid/i.test(tail)) {
+	// 4. Hardware encoder / device / dimension / 10-bit limit failure (require HW + error keyword on the same line to avoid false-positives)
+	const hwErrorLine = tail
+		.split(/\r?\n/)
+		.find((line) => /nvenc|qsv|amf|cuda|d3d11|OpenEncodeSessionEx|MFX|AMFQueryVersion|not supported by hardware/i.test(line)
+			&& /error|failed|incompatible|unsupported|invalid|exceeds 4096|cannot load|no capable/i.test(line));
+	if (hwErrorLine) {
 		return {
 			code: 'HARDWARE_ENCODER_FAILED',
 			titleKey: 'hwFailedTitle',
@@ -101,7 +104,7 @@ export function diagnoseKomorebiFailure(
 			actionKind: 'retry-cpu',
 			actionLabelKey: 'switchCpuAndRetry',
 			videoPatch: { hardwareEncoder: 'cpu' },
-			matchedLine: findMatchingLine(tail, /nvenc|qsv|amf|cuda|d3d11|OpenEncodeSessionEx|MFX|AMFQueryVersion|4096/i),
+			matchedLine: hwErrorLine.trim().slice(0, 220),
 		};
 	}
 
@@ -114,7 +117,7 @@ export function diagnoseKomorebiFailure(
 			suggestionKey: 'pixelDimSuggestion',
 			actionKind: 'retry-safe-8bit',
 			actionLabelKey: 'fixSafe8bitAndRetry',
-			videoPatch: { pixelFormat: '8bit', hardwareEncoder: 'cpu' },
+			videoPatch: { pixelFormat: '8bit', proPixelFormat: 'auto', hardwareEncoder: 'cpu' },
 			matchedLine: findMatchingLine(tail, /not divisible by 2|pixel format/i),
 		};
 	}
@@ -135,6 +138,10 @@ export function diagnoseKomorebiFailure(
 
 	// 7. Corrupt timestamps / broken moov / non-monotonous DTS
 	if (/Non-monotonous DTS|Application provided invalid, non monotonically increasing dts|moov atom not found|Invalid data found when processing input/i.test(tail)) {
+		const existingExtra = (activePreset?.extraFfmpegArgs || '').trim();
+		const additions: string[] = [];
+		if (!/-max_muxing_queue_size\b/i.test(existingExtra)) additions.push('-max_muxing_queue_size 4096');
+		if (!/-fflags\b/i.test(existingExtra)) additions.push('-fflags +genpts+discardcorrupt');
 		return {
 			code: 'CORRUPT_TIMESTAMPS',
 			titleKey: 'corruptTimestampsTitle',
@@ -143,7 +150,8 @@ export function diagnoseKomorebiFailure(
 			actionKind: 'retry-tolerant-timestamps',
 			actionLabelKey: 'enableTolerantAndRetry',
 			videoPatch: {
-				extraFfmpegArgs: `${(activePreset?.extraFfmpegArgs || '').trim()} -err_detect ignore_err -max_muxing_queue_size 4096`.trim(),
+				maxMuxingQueueSize: 4096,
+				extraFfmpegArgs: [existingExtra, ...additions].filter(Boolean).join(' ').trim(),
 			},
 			matchedLine: findMatchingLine(tail, /Non-monotonous|moov atom|Invalid data found/i),
 		};

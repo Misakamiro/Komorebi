@@ -36,8 +36,14 @@ const appStore = useAppStore();
 const t = computed(() => getKomorebiStudioText(appStore.frontendSettings.language).visualEditor);
 
 const activeTab = ref<VisualEditorTab>(props.initialTab || 'mask');
-const srcW = computed(() => (props.sourceWidth && props.sourceWidth >= 32 ? props.sourceWidth : 1920));
-const srcH = computed(() => (props.sourceHeight && props.sourceHeight >= 32 ? props.sourceHeight : 1080));
+const decodedW = ref<number | undefined>(undefined);
+const decodedH = ref<number | undefined>(undefined);
+const frameIsHdr = ref(false);
+const frameToneMapped = ref(false);
+const hdrPreviewMode = ref<'auto' | 'raw'>('auto');
+const userModifiedOverlays = ref(false);
+const srcW = computed(() => decodedW.value || (props.sourceWidth && props.sourceWidth >= 32 ? props.sourceWidth : 1920));
+const srcH = computed(() => decodedH.value || (props.sourceHeight && props.sourceHeight >= 32 ? props.sourceHeight : 1080));
 const totalDur = computed(() => (props.durationSec && props.durationSec > 0.5 ? props.durationSec : 30));
 
 const frameDataUrl = ref('');
@@ -45,8 +51,25 @@ const loadingFrame = ref(false);
 const frameError = ref('');
 const lastFrameTs = ref(0);
 const scanningCrop = ref(false);
+const canvasWrapRef = ref<HTMLDivElement | null>(null);
+const wrapSize = ref({ w: 720, h: 400 });
+const windowHeight = ref(typeof window !== 'undefined' ? window.innerHeight : 800);
 const stageRef = ref<HTMLDivElement | null>(null);
 const hasVideoSource = computed(() => Boolean(props.filePath || props.taskId !== undefined));
+
+// Exact 1:1 stage box fitted to true decoded display aspect ratio (eliminates internal letterbox/pillarbox offset on portrait/4:3/21:9 videos)
+const stageBox = computed(() => {
+	const maxW = Math.max(200, Math.min(820, wrapSize.value.w - 20));
+	const maxH = Math.max(240, Math.min(410, Math.round(windowHeight.value * 0.46)));
+	const aspect = srcW.value / Math.max(1, srcH.value);
+	let w = maxW;
+	let h = w / aspect;
+	if (h > maxH) {
+		h = maxH;
+		w = h * aspect;
+	}
+	return { w: Math.max(80, Math.round(w)), h: Math.max(80, Math.round(h)) };
+});
 
 // Working local copies so Cancel never pollutes preset
 interface PctBox {
@@ -100,15 +123,26 @@ const cropState = ref(initCrop());
 const cropAspectLock = ref<number | null>(null);
 
 // Watermark state
+const positionToPercent = (pos?: string): { x: number; y: number } => {
+	switch (pos) {
+		case 'top-left': return { x: 14, y: 12 };
+		case 'top-right': return { x: 86, y: 12 };
+		case 'bottom-left': return { x: 14, y: 88 };
+		case 'center': return { x: 50, y: 50 };
+		case 'bottom-right':
+		default: return { x: 86, y: 88 };
+	}
+};
 const initWm = (): KomorebiWatermarkConfig => {
 	const w = appStore.komorebi.video.watermark;
+	const fallbackPos = positionToPercent(w?.position);
 	return {
 		mode: w && (w.mode === 'text' || w.mode === 'image') ? w.mode : 'none',
 		text: w?.text || 'Komorebi',
 		imagePath: w?.imagePath || '',
 		position: w?.position || 'bottom-right',
-		xPercent: typeof w?.xPercent === 'number' ? w.xPercent : 82,
-		yPercent: typeof w?.yPercent === 'number' ? w.yPercent : 88,
+		xPercent: typeof w?.xPercent === 'number' ? w.xPercent : fallbackPos.x,
+		yPercent: typeof w?.yPercent === 'number' ? w.yPercent : fallbackPos.y,
 		color: w?.color || '#ffffff',
 		opacity: typeof w?.opacity === 'number' ? w.opacity : 0.82,
 		fontSize: typeof w?.fontSize === 'number' ? w.fontSize : 28,
@@ -122,8 +156,18 @@ const parseInitSec = (raw?: string, fallback = 0) => {
 	const parsed = parseTimeString(raw.trim());
 	return Number.isFinite(parsed) && parsed >= 0 ? Math.min(totalDur.value, parsed) : fallback;
 };
+const userModifiedTrim = ref(false);
 const trimStartSec = ref(parseInitSec(appStore.komorebi.video.trimStart, 0));
 const trimEndSec = ref(parseInitSec(appStore.komorebi.video.trimEnd, totalDur.value));
+
+watch(totalDur, (nextDur) => {
+	if (!userModifiedTrim.value && !appStore.komorebi.video.trimEnd?.trim()) {
+		trimEndSec.value = nextDur;
+	} else {
+		trimEndSec.value = Math.min(nextDur, trimEndSec.value);
+	}
+	trimStartSec.value = Math.min(Math.max(0, trimEndSec.value - 0.5), trimStartSec.value);
+});
 
 // Rotate / Flip / Color state
 const rotateState = ref<KomorebiRotateMode>(appStore.komorebi.video.rotate || 'none');
@@ -136,6 +180,8 @@ const colorState = ref<Required<Pick<KomorebiColorConfig, 'brightness' | 'contra
 });
 
 const previewCssTransform = computed(() => {
+	// Only apply CSS rotation/flip preview on the Color/Rotate tab; Mask/Crop tabs strictly stay in FFmpeg's pre-rotate source coordinate space
+	if (activeTab.value !== 'color') return '';
 	const parts: string[] = [];
 	if (rotateState.value !== 'none') parts.push(`rotate(${rotateState.value}deg)`);
 	if (flipState.value === 'hflip') parts.push('scaleX(-1)');
@@ -175,9 +221,25 @@ const loadFrameAt = async (ts: number) => {
 			taskId: props.taskId,
 			filePath: props.filePath,
 			timestampSec: ts,
+			hdrPreview: hdrPreviewMode.value,
+			tonemapAlgorithm: appStore.komorebi.video.color?.tonemapAlgorithm,
+			tonemapPeakNits: appStore.komorebi.video.color?.tonemapPeakNits,
 		});
 		if (reqSeq !== frameRequestSeq) return;
 		if (res?.dataUrl) {
+			const prevW = srcW.value;
+			const prevH = srcH.value;
+			if (res.sourceWidth && res.sourceWidth >= 32 && res.sourceHeight && res.sourceHeight >= 32) {
+				decodedW.value = res.sourceWidth;
+				decodedH.value = res.sourceHeight;
+				// If initial props had coded (unrotated) dimensions and user hasn't dragged yet, re-project stored pixel overlays onto true display dimensions
+				if (!userModifiedOverlays.value && (res.sourceWidth !== prevW || res.sourceHeight !== prevH)) {
+					masks.value = initMasks();
+					cropState.value = initCrop();
+				}
+			}
+			frameIsHdr.value = Boolean(res.isHdr);
+			frameToneMapped.value = Boolean(res.hdrToneMapped);
 			frameDataUrl.value = res.dataUrl;
 		} else {
 			frameError.value = t.value.frameError;
@@ -224,6 +286,7 @@ const getRelPct = (e: MouseEvent) => {
 const onStageMouseDown = (e: MouseEvent) => {
 	if (activeTab.value !== 'mask') return;
 	if (masks.value.length >= 8) return;
+	userModifiedOverlays.value = true;
 	const pt = getRelPct(e);
 	const id = `mask-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
 	const box: PctBox = {
@@ -242,6 +305,7 @@ const onStageMouseDown = (e: MouseEvent) => {
 
 const startMaskMove = (e: MouseEvent, box: PctBox) => {
 	e.stopPropagation();
+	userModifiedOverlays.value = true;
 	selectedMaskId.value = box.id;
 	const pt = getRelPct(e);
 	drag = { kind: 'move-mask', startX: pt.x, startY: pt.y, origX: box.xPct, origY: box.yPct, origW: box.wPct, origH: box.hPct, targetId: box.id };
@@ -249,6 +313,7 @@ const startMaskMove = (e: MouseEvent, box: PctBox) => {
 
 const startMaskResize = (e: MouseEvent, box: PctBox) => {
 	e.stopPropagation();
+	userModifiedOverlays.value = true;
 	selectedMaskId.value = box.id;
 	const pt = getRelPct(e);
 	drag = { kind: 'resize-mask', startX: pt.x, startY: pt.y, origX: box.xPct, origY: box.yPct, origW: box.wPct, origH: box.hPct, targetId: box.id };
@@ -256,6 +321,7 @@ const startMaskResize = (e: MouseEvent, box: PctBox) => {
 
 const startCropDrag = (e: MouseEvent, kind: 'move-crop' | 'resize-crop-br' | 'resize-crop-tl') => {
 	e.stopPropagation();
+	userModifiedOverlays.value = true;
 	cropState.value.enabled = true;
 	const pt = getRelPct(e);
 	drag = { kind, startX: pt.x, startY: pt.y, origX: cropState.value.x, origY: cropState.value.y, origW: cropState.value.w, origH: cropState.value.h };
@@ -302,15 +368,24 @@ const onWindowMouseMove = (e: MouseEvent) => {
 		cropState.value.x = Math.max(0, Math.min(100 - cropState.value.w, drag.origX + dx));
 		cropState.value.y = Math.max(0, Math.min(100 - cropState.value.h, drag.origY + dy));
 	} else if (drag.kind === 'resize-crop-br') {
-		let nextW = Math.max(10, Math.min(100 - cropState.value.x, drag.origW + dx));
-		let nextH = Math.max(10, Math.min(100 - cropState.value.y, drag.origH + dy));
+		const maxW = Math.max(10, 100 - cropState.value.x);
+		const maxH = Math.max(10, 100 - cropState.value.y);
+		let nextW = Math.max(10, Math.min(maxW, drag.origW + dx));
+		let nextH = Math.max(10, Math.min(maxH, drag.origH + dy));
 		if (cropAspectLock.value) {
 			const srcRatio = srcW.value / srcH.value;
-			nextH = Math.min(100 - cropState.value.y, (nextW * srcRatio) / cropAspectLock.value);
-			nextW = (nextH * cropAspectLock.value) / srcRatio;
+			nextH = (nextW * srcRatio) / cropAspectLock.value;
+			if (nextH > maxH) {
+				nextH = maxH;
+				nextW = (nextH * cropAspectLock.value) / srcRatio;
+			}
+			if (nextW > maxW) {
+				nextW = maxW;
+				nextH = (nextW * srcRatio) / cropAspectLock.value;
+			}
 		}
-		cropState.value.w = Math.max(10, nextW);
-		cropState.value.h = Math.max(10, nextH);
+		cropState.value.w = Math.max(10, Math.min(maxW, nextW));
+		cropState.value.h = Math.max(10, Math.min(maxH, nextH));
 	} else if (drag.kind === 'resize-crop-tl') {
 		const anchorRight = drag.origX + drag.origW;
 		const anchorBottom = drag.origY + drag.origH;
@@ -384,10 +459,15 @@ const autoSnapBlackBars = async () => {
 			taskId: props.taskId,
 			filePath: props.filePath,
 			durationSec: props.durationSec,
-			sourceWidth: props.sourceWidth,
-			sourceHeight: props.sourceHeight,
+			sourceWidth: srcW.value,
+			sourceHeight: srcH.value,
 		});
 		if (res.detected && res.cropRect) {
+			if (res.sourceWidth && res.sourceWidth >= 32 && res.sourceHeight && res.sourceHeight >= 32) {
+				decodedW.value = res.sourceWidth;
+				decodedH.value = res.sourceHeight;
+			}
+			userModifiedOverlays.value = true;
 			cropAspectLock.value = null;
 			cropState.value = {
 				x: (res.cropRect.x / srcW.value) * 100,
@@ -429,26 +509,36 @@ const computedCropPixels = computed<KomorebiCropRect | undefined>(() => {
 	if (cropState.value.x <= 0.5 && cropState.value.y <= 0.5 && cropState.value.w >= 99 && cropState.value.h >= 99) {
 		return undefined;
 	}
-	const even = (n: number) => Math.max(16, Math.round(n / 2) * 2);
+	const floorEven = (n: number) => Math.max(16, Math.floor(n / 2) * 2);
+	const x = Math.max(0, Math.min(Math.max(0, srcW.value - 16), Math.floor(((cropState.value.x / 100) * srcW.value) / 2) * 2));
+	const y = Math.max(0, Math.min(Math.max(0, srcH.value - 16), Math.floor(((cropState.value.y / 100) * srcH.value) / 2) * 2));
+	const maxW = Math.max(16, srcW.value - x);
+	const maxH = Math.max(16, srcH.value - y);
 	return {
-		x: Math.max(0, Math.round((cropState.value.x / 100) * srcW.value / 2) * 2),
-		y: Math.max(0, Math.round((cropState.value.y / 100) * srcH.value / 2) * 2),
-		width: even((cropState.value.w / 100) * srcW.value),
-		height: even((cropState.value.h / 100) * srcH.value),
+		x,
+		y,
+		width: floorEven(Math.min(maxW, (cropState.value.w / 100) * srcW.value)),
+		height: floorEven(Math.min(maxH, (cropState.value.h / 100) * srcH.value)),
 	};
 });
 
 const applyAndClose = () => {
-	const even = (n: number) => Math.max(16, Math.round(n / 2) * 2);
-	const boxes: KomorebiPrivacyBox[] = masks.value.map((m) => ({
-		id: m.id,
-		x: Math.max(0, Math.round((m.xPct / 100) * srcW.value / 2) * 2),
-		y: Math.max(0, Math.round((m.yPct / 100) * srcH.value / 2) * 2),
-		width: even((m.wPct / 100) * srcW.value),
-		height: even((m.hPct / 100) * srcH.value),
-		style: m.style,
-		strength: m.strength,
-	}));
+	const floorEven = (n: number) => Math.max(16, Math.floor(n / 2) * 2);
+	const boxes: KomorebiPrivacyBox[] = masks.value.map((m) => {
+		const x = Math.max(0, Math.min(Math.max(0, srcW.value - 16), Math.floor(((m.xPct / 100) * srcW.value) / 2) * 2));
+		const y = Math.max(0, Math.min(Math.max(0, srcH.value - 16), Math.floor(((m.yPct / 100) * srcH.value) / 2) * 2));
+		const maxW = Math.max(16, srcW.value - x);
+		const maxH = Math.max(16, srcH.value - y);
+		return {
+			id: m.id,
+			x,
+			y,
+			width: floorEven(Math.min(maxW, (m.wPct / 100) * srcW.value)),
+			height: floorEven(Math.min(maxH, (m.hPct / 100) * srcH.value)),
+			style: m.style,
+			strength: m.strength,
+		};
+	});
 	appStore.komorebi.video.privacyBoxes = boxes.length ? boxes : undefined;
 	appStore.komorebi.video.cropRect = computedCropPixels.value;
 	appStore.komorebi.video.watermark = wmState.value.mode === 'none'
@@ -466,29 +556,58 @@ const applyAndClose = () => {
 	emit('close');
 };
 
+const toggleHdrPreview = () => {
+	hdrPreviewMode.value = hdrPreviewMode.value === 'auto' ? 'raw' : 'auto';
+	void loadFrameAt(lastFrameTs.value);
+};
+
 watch(() => [props.filePath, props.taskId] as const, () => {
 	frameDataUrl.value = '';
 	frameError.value = '';
+	decodedW.value = undefined;
+	decodedH.value = undefined;
+	frameIsHdr.value = false;
+	frameToneMapped.value = false;
+	userModifiedOverlays.value = false;
 	if (hasVideoSource.value) {
 		void loadFrameAt(trimStartSec.value > 0 ? trimStartSec.value : (totalDur.value > 4 ? Math.round(totalDur.value * 0.3 * 10) / 10 : 0));
 	}
 });
 
+const onWindowResize = () => {
+	windowHeight.value = window.innerHeight;
+};
+
+let wrapResizeObserver: ResizeObserver | null = null;
 onMounted(() => {
 	window.addEventListener('mousemove', onWindowMouseMove);
 	window.addEventListener('mouseup', onWindowMouseUp);
+	window.addEventListener('resize', onWindowResize);
+	if (canvasWrapRef.value && typeof ResizeObserver !== 'undefined') {
+		wrapResizeObserver = new ResizeObserver((entries) => {
+			const rect = entries[0]?.contentRect;
+			if (rect && rect.width > 0) {
+				wrapSize.value = { w: rect.width, h: rect.height };
+			}
+		});
+		wrapResizeObserver.observe(canvasWrapRef.value);
+	}
 	void loadFrameAt(trimStartSec.value > 0 ? trimStartSec.value : (totalDur.value > 4 ? Math.round(totalDur.value * 0.3 * 10) / 10 : 0));
 });
 
 onBeforeUnmount(() => {
 	window.removeEventListener('mousemove', onWindowMouseMove);
 	window.removeEventListener('mouseup', onWindowMouseUp);
+	window.removeEventListener('resize', onWindowResize);
+	wrapResizeObserver?.disconnect();
+	wrapResizeObserver = null;
 	if (frameDebounce) clearTimeout(frameDebounce);
 });
 </script>
 
 <template>
-	<div class="ve-backdrop" @click.self="emit('close')">
+	<Teleport to="body">
+		<div class="ve-backdrop" @click.self="emit('close')">
 		<svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
 			<defs>
 				<filter :id="gammaFilterId" color-interpolation-filters="sRGB">
@@ -504,9 +623,20 @@ onBeforeUnmount(() => {
 			<header class="ve-head">
 				<div>
 					<h3>{{ t.title }}</h3>
-					<p>{{ t.subtitle }}</p>
+					<p>{{ t.subtitle }} · {{ srcW }}×{{ srcH }}</p>
 				</div>
-				<button type="button" class="ve-close" @click="emit('close')">×</button>
+				<div class="ve-head-right">
+					<button
+						v-if="frameIsHdr"
+						type="button"
+						class="ve-hdr-badge"
+						:class="{ active: frameToneMapped }"
+						@click="toggleHdrPreview"
+					>
+						HDR {{ frameToneMapped ? '色彩映射: 开' : '原始画面' }}
+					</button>
+					<button type="button" class="ve-close" @click="emit('close')">×</button>
+				</div>
 			</header>
 
 			<div class="ve-tabs">
@@ -593,7 +723,7 @@ onBeforeUnmount(() => {
 						<span>{{ t.trimStartLabel }}: <strong>{{ formatTrimSeconds(trimStartSec) }}</strong></span>
 						<span>→</span>
 						<span>{{ t.trimEndLabel }}: <strong>{{ formatTrimSeconds(trimEndSec) }}</strong></span>
-						<button type="button" class="ve-chip" @click="() => { trimStartSec = 0; trimEndSec = totalDur; }">{{ t.trimReset }}</button>
+						<button type="button" class="ve-chip" @click="() => { userModifiedTrim = false; trimStartSec = 0; trimEndSec = totalDur; }">{{ t.trimReset }}</button>
 					</div>
 				</template>
 
@@ -611,12 +741,12 @@ onBeforeUnmount(() => {
 			</div>
 
 			<!-- Main Interactive Canvas -->
-			<div class="ve-canvas-wrap">
+			<div ref="canvasWrapRef" class="ve-canvas-wrap">
 				<div
 					ref="stageRef"
 					class="ve-stage"
 					:class="{ 'cursor-crosshair': activeTab === 'mask' }"
-					:style="{ aspectRatio: `${srcW} / ${srcH}` }"
+					:style="{ width: `${stageBox.w}px`, height: `${stageBox.h}px` }"
 					@mousedown="onStageMouseDown"
 				>
 					<img
@@ -688,7 +818,7 @@ onBeforeUnmount(() => {
 							top: `${wmState.yPercent ?? 88}%`,
 							opacity: wmState.opacity ?? 0.82,
 							color: wmState.color || '#ffffff',
-							fontSize: `${Math.max(12, Math.round((wmState.fontSize || 28) * 0.65))}px`,
+							fontSize: `${Math.max(10, Math.round((wmState.fontSize || 28) * (stageBox.h / Math.max(1, srcH))))}px`,
 						}"
 						@mousedown="(e) => activeTab === 'watermark' && startWmDrag(e)"
 					>
@@ -715,7 +845,7 @@ onBeforeUnmount(() => {
 						:max="totalDur"
 						step="0.2"
 						:value="trimStartSec"
-						@input="(e) => { const v = Math.min(trimEndSec - 0.5, Number((e.target as HTMLInputElement).value)); trimStartSec = Math.max(0, v); scheduleFrameLoad(trimStartSec); }"
+						@input="(e) => { userModifiedTrim = true; const v = Math.min(trimEndSec - 0.5, Number((e.target as HTMLInputElement).value)); trimStartSec = Math.max(0, v); scheduleFrameLoad(trimStartSec); }"
 					/>
 					<input
 						type="range"
@@ -724,7 +854,7 @@ onBeforeUnmount(() => {
 						:max="totalDur"
 						step="0.2"
 						:value="trimEndSec"
-						@input="(e) => { const v = Math.max(trimStartSec + 0.5, Number((e.target as HTMLInputElement).value)); trimEndSec = Math.min(totalDur, v); scheduleFrameLoad(trimEndSec); }"
+						@input="(e) => { userModifiedTrim = true; const v = Math.max(trimStartSec + 0.5, Number((e.target as HTMLInputElement).value)); trimEndSec = Math.min(totalDur, v); scheduleFrameLoad(trimEndSec); }"
 					/>
 				</div>
 			</div>
@@ -749,14 +879,15 @@ onBeforeUnmount(() => {
 			</footer>
 		</div>
 	</div>
+	</Teleport>
 </template>
 
 <style lang="less" scoped>
 .ve-backdrop {
 	position: fixed;
 	inset: 0;
-	z-index: 98;
-	background: rgba(15, 23, 42, 0.62);
+	z-index: 1200;
+	background: rgba(15, 23, 42, 0.66);
 	backdrop-filter: blur(6px);
 	display: flex;
 	align-items: center;
@@ -782,8 +913,30 @@ onBeforeUnmount(() => {
 	display: flex;
 	justify-content: space-between;
 	align-items: flex-start;
-	h3 { margin: 0; font-size: 16px; }
+	gap: 12px;
+	h3 { margin: 0; font-size: 16px; color: var(--22); }
 	p { margin: 3px 0 0; font-size: 12px; color: var(--66); }
+}
+.ve-head-right {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.ve-hdr-badge {
+	height: 24px;
+	padding: 0 9px;
+	border-radius: 999px;
+	border: 1px solid var(--warnBorder);
+	background: var(--warnBg);
+	color: var(--warnText);
+	font-size: 11px;
+	font-weight: 600;
+	cursor: pointer;
+	&.active {
+		border-color: var(--okBorder);
+		background: var(--okBg);
+		color: var(--okText);
+	}
 }
 .ve-close {
 	width: 28px;
@@ -845,9 +998,9 @@ onBeforeUnmount(() => {
 	font-size: 11.5px;
 	cursor: pointer;
 	&.active {
-		background: hwb(var(--primaryColor) / 0.14);
-		border-color: hwb(var(--primaryColor));
-		color: hwb(var(--primaryColor));
+		background: hwb(var(--primaryColor) / 0.18);
+		border-color: var(--primaryText);
+		color: var(--primaryText);
 		font-weight: 600;
 	}
 	&.primary {
@@ -855,7 +1008,11 @@ onBeforeUnmount(() => {
 		border-color: hwb(var(--primaryColor));
 		color: #fff;
 	}
-	&.danger { color: #dc2626; border-color: rgba(220, 38, 38, 0.35); }
+	&.danger {
+		color: var(--dangerText);
+		border-color: var(--dangerBorder);
+		background: var(--dangerBg);
+	}
 	&:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .ve-input {
@@ -888,19 +1045,18 @@ onBeforeUnmount(() => {
 }
 .ve-stage {
 	position: relative;
-	width: 100%;
-	max-height: 390px;
-	max-width: 700px;
+	flex: 0 0 auto;
 	background: #1e293b;
 	overflow: hidden;
 	user-select: none;
 	border-radius: 6px;
+	box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
 	&.cursor-crosshair { cursor: crosshair; }
 }
 .ve-frame-img {
 	width: 100%;
 	height: 100%;
-	object-fit: contain;
+	object-fit: fill;
 	display: block;
 	pointer-events: none;
 }
@@ -1083,10 +1239,11 @@ onBeforeUnmount(() => {
 	gap: 6px;
 	.sum-chip {
 		font-size: 11.5px;
-		padding: 3px 8px;
+		padding: 3px 9px;
 		border-radius: 999px;
-		background: hwb(var(--primaryColor) / 0.12);
-		color: hwb(var(--primaryColor));
+		background: var(--tipBg);
+		border: 1px solid var(--tipBorder);
+		color: var(--primaryText);
 		font-weight: 600;
 	}
 }

@@ -64,7 +64,7 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 		}
 	}
 
-	private async httpRequest<T>(method: string, path: string, body?: any): Promise<T> {
+	private async httpRequest<T>(method: string, path: string, body?: any, timeoutMs?: number): Promise<T> {
 		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
 		if (this.sessionId) {
 			headers['Authorization'] = `Bearer ${this.sessionId}`;
@@ -76,7 +76,7 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 			method,
 			headers,
 			body: body ? JSON.stringify(body) : undefined,
-		});
+		}, timeoutMs ?? this.requestTimeoutMs);
 		const text = await response.text();
 		if (!response.ok) {
 			let errorMessage = `HTTP ${response.status}`;
@@ -370,7 +370,7 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 	}
 
 	public mergeUploaded(id: number, hashs: string[], fileBaseName: string, inputName?: string, fileTime?: { accessTime: number, createTime: number, modifyTime: number }): Promise<void> {
-		return this.httpRequest<void>('POST', `/api/v1/tasks/${id}/merge-upload`, { hashs, fileBaseName, inputName, fileTime });
+		return this.httpRequest<void>('POST', `/api/v1/tasks/${id}/merge-upload`, { hashs, fileBaseName, inputName, fileTime }, 120_000);
 	}
 
 	public setUploadStatus(id: number, isUploading: boolean): Promise<void> {
@@ -386,7 +386,7 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 	}
 
 	public getMediaFrameInfo(id: number, fileIndex: number, videoStreamIndex: number): Promise<void> {
-		return this.httpRequest<void>('POST', `/api/v1/tasks/${id}/frame-info`, { fileIndex, videoStreamIndex });
+		return this.httpRequest<void>('POST', `/api/v1/tasks/${id}/frame-info`, { fileIndex, videoStreamIndex }, 130_000);
 	}
 
 	public refreshTaskMetadata(id: number): Promise<InputInfo[]> {
@@ -465,7 +465,7 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 	}
 
 	public reprobeHardwareEncoders(): Promise<{ success: boolean; availableHardwareEncoders: string[] }> {
-		return this.httpRequest<{ success: boolean; availableHardwareEncoders: string[] }>('POST', '/api/v1/system/hardware-reprobe');
+		return this.httpRequest<{ success: boolean; availableHardwareEncoders: string[] }>('POST', '/api/v1/system/hardware-reprobe', undefined, 30_000);
 	}
 
 	public detectCropBars(payload: {
@@ -482,19 +482,30 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 		savedPercent?: number;
 		samplesChecked: number;
 	}> {
-		return this.httpRequest('POST', '/api/v1/media/cropdetect', payload);
+		return this.httpRequest('POST', '/api/v1/media/cropdetect', payload, 45_000);
 	}
 
 	public convertSubtitleToUtf8(subtitlePath: string): Promise<{ success: boolean; utf8Path: string; detectedEncoding: string }> {
-		return this.httpRequest('POST', '/api/v1/media/convert-subtitle-utf8', { subtitlePath });
+		return this.httpRequest('POST', '/api/v1/media/convert-subtitle-utf8', { subtitlePath }, 15_000);
 	}
 
 	public extractPreviewFrame(payload: {
 		taskId?: number;
 		filePath?: string;
 		timestampSec?: number;
-	}): Promise<{ success: boolean; dataUrl: string; timestampSec: number }> {
-		return this.httpRequest('POST', '/api/v1/media/extract-frame', payload);
+		hdrPreview?: 'auto' | 'tonemap' | 'raw';
+		tonemapAlgorithm?: string;
+		tonemapPeakNits?: number;
+	}): Promise<{
+		success: boolean;
+		dataUrl: string;
+		timestampSec: number;
+		sourceWidth?: number;
+		sourceHeight?: number;
+		isHdr?: boolean;
+		hdrToneMapped?: boolean;
+	}> {
+		return this.httpRequest('POST', '/api/v1/media/extract-frame', payload, 30_000);
 	}
 
 	public runPreviewEncode(payload: {
@@ -519,7 +530,7 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 		vmaf?: number;
 		encodeMs: number;
 	}> {
-		return this.httpRequest('POST', '/api/v1/media/preview-encode', payload);
+		return this.httpRequest('POST', '/api/v1/media/preview-encode', payload, 180_000);
 	}
 
 	public concatMediaFiles(payload: {
@@ -527,7 +538,7 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 		outputPath?: string;
 		reencodeFallback?: boolean;
 	}): Promise<{ success: boolean; outputPath: string; mode: 'copy' | 'reencode'; outputBytes: number }> {
-		return this.httpRequest('POST', '/api/v1/media/concat', payload);
+		return this.httpRequest('POST', '/api/v1/media/concat', payload, 420_000);
 	}
 
 	public extractEmbeddedSubtitles(payload: {
@@ -535,7 +546,7 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 		filePath?: string;
 		outputDir?: string;
 	}): Promise<{ success: boolean; extracted: Array<{ index: number; codec: string; outputPath: string }> }> {
-		return this.httpRequest('POST', '/api/v1/media/extract-subtitles', payload);
+		return this.httpRequest('POST', '/api/v1/media/extract-subtitles', payload, 90_000);
 	}
 
 	public generateContactSheet(payload: {
@@ -545,7 +556,7 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 		rows?: number;
 		outputPath?: string;
 	}): Promise<{ success: boolean; outputPath: string; bytes: number; dataUrl: string }> {
-		return this.httpRequest('POST', '/api/v1/media/contact-sheet', payload);
+		return this.httpRequest('POST', '/api/v1/media/contact-sheet', payload, 90_000);
 	}
 
 	public getWatchFolders(): Promise<{ rules: any[] }> {

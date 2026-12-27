@@ -96,6 +96,9 @@ export function diagnoseKomorebiMedia(params: {
 			|| videoPreset.codec === 'mpeg4'
 			|| videoPreset.pixelFormat === '8bit'
 		);
+		const keepHdrContainer = (['mp4', 'mkv', 'mov', 'ts'].includes(videoPreset.container)
+			? videoPreset.container
+			: 'mp4') as KomorebiVideoPreset['container'];
 		if (hints.videoIsHdr && !isSpecialContainer) {
 			if (videoPreset.hdrToSdr) {
 				items.push({
@@ -105,7 +108,7 @@ export function diagnoseKomorebiMedia(params: {
 					detailKey: 'hdrActiveDetail',
 					learnMoreKey: 'hdrWashoutLearn',
 					actionLabelKey: 'keepHdrHevc10',
-					applyPatch: { videoPatch: { codec: 'hevc', pixelFormat: '10bit', hdrToSdr: false } },
+					applyPatch: { videoPatch: { container: keepHdrContainer, codec: 'hevc', pixelFormat: '10bit', hdrToSdr: false } },
 					secondaryActionLabelKey: 'disableHdrToSdr',
 					secondaryApplyPatch: { videoPatch: { hdrToSdr: false } },
 				});
@@ -119,7 +122,7 @@ export function diagnoseKomorebiMedia(params: {
 					actionLabelKey: 'enableHdrToSdr',
 					applyPatch: { videoPatch: { hdrToSdr: true } },
 					secondaryActionLabelKey: 'keepHdrHevc10',
-					secondaryApplyPatch: { videoPatch: { codec: 'hevc', pixelFormat: '10bit', hdrToSdr: false } },
+					secondaryApplyPatch: { videoPatch: { container: keepHdrContainer, codec: 'hevc', pixelFormat: '10bit', hdrToSdr: false } },
 				});
 			}
 		}
@@ -156,7 +159,15 @@ export function diagnoseKomorebiMedia(params: {
 			});
 		}
 
-		// 4. Smart 2-second lossless remux opportunity
+		// 4. Smart 2-second lossless remux opportunity (must NOT discard any active video/audio edits!)
+		const hasColorTuning = Boolean(
+			videoPreset.color && (
+				Math.abs((videoPreset.color.brightness ?? 0)) >= 0.005
+				|| Math.abs((videoPreset.color.contrast ?? 1) - 1) >= 0.005
+				|| Math.abs((videoPreset.color.saturation ?? 1) - 1) >= 0.005
+				|| Math.abs((videoPreset.color.gamma ?? 1) - 1) >= 0.005
+			),
+		);
 		const hasVisualEdits = (
 			(videoPreset.resolution && videoPreset.resolution !== 'source')
 			|| (videoPreset.aspectRatio && videoPreset.aspectRatio !== 'source')
@@ -166,8 +177,23 @@ export function diagnoseKomorebiMedia(params: {
 			|| (videoPreset.playbackSpeed && Math.abs(videoPreset.playbackSpeed - 1) >= 0.01)
 			|| (videoPreset.burnSubtitleMode && videoPreset.burnSubtitleMode !== 'none')
 			|| !!videoPreset.cropRect
+			|| Boolean(videoPreset.privacyBoxes && videoPreset.privacyBoxes.length > 0)
+			|| Boolean(videoPreset.watermark && videoPreset.watermark.mode !== 'none')
+			|| hasColorTuning
+			|| (videoPreset.debandMode && videoPreset.debandMode !== 'none')
+			|| (videoPreset.denoiseMode && videoPreset.denoiseMode !== 'none')
+			|| (videoPreset.sharpenMode && videoPreset.sharpenMode !== 'none')
+			|| Boolean(videoPreset.sharpenStrength && videoPreset.sharpenStrength > 0.01)
+			|| Boolean(videoPreset.customVideoFilter && videoPreset.customVideoFilter.trim())
 			|| !!videoPreset.hdrToSdr
 			|| !!videoPreset.deinterlace
+			|| !!videoPreset.audioLoudnorm
+			|| !!videoPreset.audioDenoise
+			|| !!videoPreset.audioTrimSilence
+			|| Boolean(videoPreset.audioOffsetMs && Math.abs(videoPreset.audioOffsetMs) >= 1)
+			|| Boolean(videoPreset.audioFadeSec && videoPreset.audioFadeSec > 0)
+			|| Boolean(videoPreset.audioFadeOutSec && videoPreset.audioFadeOutSec > 0)
+			|| videoPreset.audioSource === 'none'
 			|| videoPreset.rateControlMode === 'target-size'
 		);
 		const targetRemuxContainer = (['mp4', 'mkv', 'mov', 'm4v', 'webm', 'flv', 'avi', 'ts'].includes(videoPreset.container)
@@ -312,26 +338,42 @@ export function parseCropDetectOutput(
 		return { detected: false, sourceWidth, sourceHeight, samplesChecked: matches.length };
 	}
 
-	// Pick consensus bounding box: union of median-filtered active areas to avoid over-cropping dark scenes
-	const sortedW = rects.map((r) => r.width).sort((a, b) => a - b);
-	const sortedH = rects.map((r) => r.height).sort((a, b) => a - b);
-	const sortedX = rects.map((r) => r.x).sort((a, b) => a - b);
-	const sortedY = rects.map((r) => r.y).sort((a, b) => a - b);
-	const mid = Math.floor(rects.length / 2);
-	const width = Math.floor(sortedW[mid] / 2) * 2;
-	const height = Math.floor(sortedH[mid] / 2) * 2;
-	const x = Math.floor(sortedX[mid] / 2) * 2;
-	const y = Math.floor(sortedY[mid] / 2) * 2;
+	// Drop dark/fade-in outlier frames (< 25% area of brightest observed frame) to avoid over-cropping active picture
+	const maxArea = Math.max(...rects.map((r) => r.width * r.height));
+	const activeRects = rects.filter((r) => r.width * r.height >= maxArea * 0.25);
+	const pool = activeRects.length ? activeRects : rects;
 
-	const safeSrcW = sourceWidth && sourceWidth > 0 ? sourceWidth : (width + x * 2);
-	const safeSrcH = sourceHeight && sourceHeight > 0 ? sourceHeight : (height + y * 2);
+	// Use conservative bounding envelope (10th percentile top-left, 90th percentile bottom-right)
+	// so bright scenes are never accidentally clipped while true letterbox/pillarbox bars are cleanly removed.
+	const x1s = pool.map((r) => r.x).sort((a, b) => a - b);
+	const y1s = pool.map((r) => r.y).sort((a, b) => a - b);
+	const x2s = pool.map((r) => r.x + r.width).sort((a, b) => a - b);
+	const y2s = pool.map((r) => r.y + r.height).sort((a, b) => a - b);
+	const lowIdx = Math.floor((pool.length - 1) * 0.1);
+	const highIdx = Math.min(pool.length - 1, Math.ceil((pool.length - 1) * 0.9));
+
+	const rawX1 = x1s[lowIdx];
+	const rawY1 = y1s[lowIdx];
+	const rawX2 = x2s[highIdx];
+	const rawY2 = y2s[highIdx];
+
+	const safeSrcW = sourceWidth && sourceWidth > 0 ? sourceWidth : Math.max(rawX2, ...x2s);
+	const safeSrcH = sourceHeight && sourceHeight > 0 ? sourceHeight : Math.max(rawY2, ...y2s);
+
+	const x = Math.max(0, Math.min(safeSrcW - 16, Math.floor(rawX1 / 2) * 2));
+	const y = Math.max(0, Math.min(safeSrcH - 16, Math.floor(rawY1 / 2) * 2));
+	const clampedRight = Math.max(x + 16, Math.min(safeSrcW, Math.ceil(rawX2 / 2) * 2));
+	const clampedBottom = Math.max(y + 16, Math.min(safeSrcH, Math.ceil(rawY2 / 2) * 2));
+	const width = Math.max(16, Math.min(safeSrcW - x, Math.floor((clampedRight - x) / 2) * 2));
+	const height = Math.max(16, Math.min(safeSrcH - y, Math.floor((clampedBottom - y) / 2) * 2));
+
 	const origArea = Math.max(1, safeSrcW * safeSrcH);
 	const cropArea = Math.max(1, width * height);
 	const savedPercent = Math.max(0, Math.round((1 - cropArea / origArea) * 100));
 
 	// Only claim black bars detected if at least 2% of frame area (or >= 16px in either axis) is cropped
 	const significant = savedPercent >= 2 || (safeSrcW - width) >= 16 || (safeSrcH - height) >= 16;
-	if (!significant || width >= safeSrcW && height >= safeSrcH) {
+	if (!significant || (width >= safeSrcW && height >= safeSrcH)) {
 		return {
 			detected: false,
 			sourceWidth: safeSrcW,

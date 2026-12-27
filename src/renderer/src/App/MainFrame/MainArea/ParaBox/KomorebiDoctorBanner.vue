@@ -108,9 +108,9 @@ const toggleWhy = (id: string) => {
 	padding: 5px 10px;
 	border-radius: 7px;
 	font-size: 12px;
-	background: hwb(var(--primaryColor) / 0.10);
-	color: hwb(var(--primaryColor));
-	border: 1px solid hwb(var(--primaryColor) / 0.22);
+	background: var(--tipBg);
+	color: var(--primaryText);
+	border: 1px solid var(--tipBorder);
 }
 .doctor-card {
 	display: flex;
@@ -119,19 +119,23 @@ const toggleWhy = (id: string) => {
 	padding: 8px 10px;
 	border-radius: 8px;
 	font-size: 12px;
-	border: 1px solid hwb(var(--bg90) / 0.5);
-	background: hwb(var(--bg100) / 0.6);
+	border: 1px solid hwb(var(--bg85) / 0.65);
+	background: hwb(var(--bg100) / 0.72);
+	text-align: left;
 	&.sev-warning {
-		background: hwb(38deg 88% 0% / 0.55);
-		border-color: hwb(38deg 45% 10% / 0.45);
+		background: var(--warnBg);
+		border-color: var(--warnBorder);
+		.doctor-title { color: var(--warnText); }
 	}
 	&.sev-opportunity {
-		background: hwb(145deg 88% 2% / 0.55);
-		border-color: hwb(145deg 35% 20% / 0.42);
+		background: var(--okBg);
+		border-color: var(--okBorder);
+		.doctor-title { color: var(--okText); }
 	}
 	&.sev-tip {
-		background: hwb(210deg 90% 0% / 0.45);
-		border-color: hwb(210deg 45% 15% / 0.35);
+		background: var(--tipBg);
+		border-color: var(--tipBorder);
+		.doctor-title { color: var(--tipText); }
 	}
 }
 .doctor-head {
@@ -169,22 +173,22 @@ const toggleWhy = (id: string) => {
 	height: 24px;
 	padding: 0 9px;
 	border-radius: 6px;
-	border: 1px solid hwb(var(--bg85) / 0.65);
-	background: hwb(var(--bg100) / 0.85);
+	border: 1px solid hwb(var(--bg85) / 0.85);
+	background: hwb(var(--bg100) / 0.92);
 	color: var(--22);
 	font-size: 11px;
 	cursor: pointer;
 	&:hover:not(:disabled) {
-		background: hwb(var(--primaryColor) / 0.12);
-		border-color: hwb(var(--primaryColor) / 0.4);
-		color: hwb(var(--primaryColor));
+		background: var(--tipBg);
+		border-color: var(--tipBorder);
+		color: var(--primaryText);
 	}
 	&.primary {
 		background: hwb(var(--primaryColor));
 		border-color: hwb(var(--primaryColor));
 		color: #fff;
 		&:hover:not(:disabled) {
-			filter: brightness(1.06);
+			filter: brightness(1.08);
 			color: #fff;
 		}
 	}
@@ -196,8 +200,9 @@ const toggleWhy = (id: string) => {
 .doctor-link {
 	border: none;
 	background: transparent;
-	color: hwb(var(--primaryColor));
+	color: var(--primaryText);
 	font-size: 11px;
+	font-weight: 500;
 	cursor: pointer;
 	padding: 2px 4px;
 	text-decoration: underline;
@@ -205,22 +210,22 @@ const toggleWhy = (id: string) => {
 .doctor-learn {
 	padding: 6px 8px;
 	border-radius: 6px;
-	background: hwb(var(--bg97) / 0.72);
-	color: var(--44);
+	background: hwb(var(--bg97) / 0.82);
+	color: var(--33);
 	font-size: 11.5px;
 	line-height: 1.5;
-	border-left: 2px solid hwb(var(--primaryColor) / 0.5);
+	border-left: 2px solid var(--primaryText);
 }
 .doctor-more {
 	align-self: flex-start;
 	border: none;
 	background: transparent;
-	color: var(--66);
+	color: var(--55);
 	font-size: 11px;
 	cursor: pointer;
 	padding: 0 4px;
 	&:hover {
-		color: hwb(var(--primaryColor));
+		color: var(--primaryText);
 	}
 }
 </style>

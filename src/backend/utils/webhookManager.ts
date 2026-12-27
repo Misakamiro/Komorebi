@@ -47,7 +47,7 @@ export function isPrivateOrRestrictedIP(rawAddress: string): boolean {
 	}
 	if (ipVersion === 6) {
 		if (addr === '::' || addr === '::1') return true;
-		if (addr.startsWith('fe80:') || addr.startsWith('fe9') || addr.startsWith('fea') || addr.startsWith('feb')) return true; // link-local
+		if (/^fe[89ab][0-9a-f]:/.test(addr)) return true; // link-local fe80::/10
 		if (addr.startsWith('fc') || addr.startsWith('fd')) return true; // ULA
 		if (addr.startsWith('ff')) return true; // multicast
 		if (addr.startsWith('::ffff:')) {
@@ -141,8 +141,26 @@ function postJsonNoRedirect(parsedUrl: URL, body: string, headers: Record<string
 				},
 			},
 			(res) => {
+				let ended = false;
+				res.on('error', (err) => {
+					if (!ended) {
+						ended = true;
+						reject(err);
+					}
+				});
+				res.on('end', () => {
+					if (!ended) {
+						ended = true;
+						resolve(res.statusCode || 0);
+					}
+				});
+				res.on('close', () => {
+					if (!ended) {
+						ended = true;
+						reject(new Error('Webhook response closed prematurely'));
+					}
+				});
 				res.resume();
-				res.on('end', () => resolve(res.statusCode || 0));
 			},
 		);
 		req.on('timeout', () => {
@@ -160,6 +178,7 @@ function sleep(ms: number): Promise<void> {
 
 export class WebhookManager {
 	private webhooks: Map<string, Webhook> = new Map();	// 所有 webhooks
+	private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
 	// 索引（优化查找性能）
 	private eventIndex: Map<WebhookEventType, Set<string>> = new Map();	// 按事件类型索引
@@ -187,11 +206,26 @@ export class WebhookManager {
 	}
 
 	private async save(): Promise<void> {
+		if (this.saveTimer) {
+			clearTimeout(this.saveTimer);
+			this.saveTimer = null;
+		}
 		try {
 			const webhooksArray = Array.from(this.webhooks.values());
 			await localConfig.set(WEBHOOK_CONFIG_KEY, webhooksArray);
 		} catch (error) {
 			log.error('[WebhookManager] 保存 webhooks 失败', error);
+		}
+	}
+
+	private scheduleSave(): void {
+		if (this.saveTimer) return;
+		this.saveTimer = setTimeout(() => {
+			this.saveTimer = null;
+			void this.save();
+		}, 2000);
+		if (typeof this.saveTimer.unref === 'function') {
+			this.saveTimer.unref();
 		}
 	}
 
@@ -420,22 +454,31 @@ export class WebhookManager {
 	 * 带重试的发送
 	 */
 	private async sendWithRetry(webhook: Webhook, payload: WebhookPayload, attempt = 0): Promise<boolean> {
-		const success = await this.send(webhook, payload);
+		const live = this.webhooks.get(webhook.id);
+		if (!live || !live.enabled) {
+			return false;
+		}
+		const success = await this.send(live, payload);
 
 		if (success) {
-			// 成功：重置失败计数，更新最后触发时间
-			webhook.failureCount = 0;
-			webhook.lastTriggeredAt = Date.now();
-			this.save();
+			// 成功：重置失败计数，更新最后触发时间（防抖落盘）
+			live.failureCount = 0;
+			live.lastTriggeredAt = Date.now();
+			this.scheduleSave();
 			return true;
+		}
+
+		// 高频进度推送不进行重试，也不因偶发丢包自动禁用 Webhook
+		if (payload.event === 'task.progress') {
+			return false;
 		}
 
 		if (attempt >= MAX_RETRIES) {
 			// 达到最大重试次数：标记为不可用
-			webhook.failureCount++;
-			if (webhook.failureCount >= MAX_RETRIES) {
-				webhook.enabled = false;
-				log.warn(`[WebhookManager]: Webhook ${webhook.id} 已被禁用（连续失败 ${webhook.failureCount} 次）`);
+			live.failureCount++;
+			if (live.failureCount >= MAX_RETRIES) {
+				live.enabled = false;
+				log.warn(`[WebhookManager]: Webhook ${live.id} 已被禁用（连续失败 ${live.failureCount} 次）`);
 			}
 			this.save();
 			return false;
@@ -443,9 +486,13 @@ export class WebhookManager {
 
 		// 指数退避重试
 		const delay = this.getRetryDelay(attempt);
-		log.warn(`[WebhookManager] ${webhook.name} 发送到 ${webhook.url} 失败，等待 ${delay}ms 后重试 (attempt ${attempt + 1}/${MAX_RETRIES})`);
+		log.warn(`[WebhookManager] ${live.name} 发送到 ${live.url} 失败，等待 ${delay}ms 后重试 (attempt ${attempt + 1}/${MAX_RETRIES})`);
 		await sleep(delay);
-		return this.sendWithRetry(webhook, payload, attempt + 1);
+		const afterSleep = this.webhooks.get(webhook.id);
+		if (!afterSleep || !afterSleep.enabled) {
+			return false;
+		}
+		return this.sendWithRetry(afterSleep, payload, attempt + 1);
 	}
 
 	/**

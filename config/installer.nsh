@@ -1,3 +1,9 @@
+!macro customInit
+  nsExec::ExecToLog 'taskkill /F /IM KomorebiService.exe /T'
+  nsExec::ExecToLog 'taskkill /F /IM ffmpeg.exe /T'
+  nsExec::ExecToLog 'taskkill /F /IM ncmdump.exe /T'
+!macroend
+
 !macro customInstall
   ${if} ${FileExists} "$INSTDIR\Komorebi.ico"
     SetOutPath "$INSTDIR"
@@ -21,5 +27,8 @@
 !macroend
 
 !macro customUnInstall
+  nsExec::ExecToLog 'taskkill /F /IM KomorebiService.exe /T'
+  nsExec::ExecToLog 'taskkill /F /IM ffmpeg.exe /T'
+  nsExec::ExecToLog 'taskkill /F /IM ncmdump.exe /T'
   System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
 !macroend

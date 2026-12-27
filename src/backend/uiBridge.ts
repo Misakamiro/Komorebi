@@ -62,6 +62,12 @@ export function isAllowedHostHeader(hostHeader: string | undefined, bindHost = b
 	return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(normalized);
 }
 
+export function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
+	if (!remoteAddress) return false;
+	const normalized = remoteAddress.trim().toLowerCase();
+	return normalized === '127.0.0.1' || normalized === '::1' || normalized === '::ffff:127.0.0.1';
+}
+
 export function isAllowedOrigin(origin: string | undefined, bindHost = boundHost): boolean {
 	if (!origin) {
 		return true;
@@ -84,9 +90,9 @@ export function isAllowedOrigin(origin: string | undefined, bindHost = boundHost
 	}
 }
 
-const isRemoteRequest = (ctx: Koa.Context): boolean => {
-	const hostname = (ctx.URL?.hostname || '').toLowerCase();
-	return hostname !== 'localhost' && hostname !== '127.0.0.1' && hostname !== '::1' && hostname !== '[::1]';
+export const isRemoteRequest = (ctx: Koa.Context): boolean => {
+	const remoteAddress = ctx.req?.socket?.remoteAddress || ctx.socket?.remoteAddress;
+	return !isLoopbackRemoteAddress(remoteAddress);
 };
 
 const formatContentDisposition = (rawName: string): string => {
@@ -157,8 +163,11 @@ const uiBridge = {
 					ctx.body = { error: 'Forbidden cross-origin request' };
 					return;
 				}
-				ctx.response.set('Access-Control-Allow-Origin', origin);
-				ctx.response.set('Vary', 'Origin');
+				// Do not grant Access-Control-Allow-Origin: null to untrusted sandboxed iframes when running without IPC token on loopback
+				if (origin !== 'null' || !isLoopbackBindHost(boundHost) || Boolean(getLocalIpcToken())) {
+					ctx.response.set('Access-Control-Allow-Origin', origin);
+					ctx.response.set('Vary', 'Origin');
+				}
 			}
 			ctx.response.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Komorebi-Token');
 			ctx.response.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
@@ -355,8 +364,8 @@ function mountEventFromService(): void {
 				if (client.ws.readyState !== WebSocket.OPEN) {
 					continue;
 				}
-				if (client.ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
-					log.warn(`客户端发送缓冲区过大，跳过本次推送：${maskToken(client.sessionId)}`);
+				if (client.ws.bufferedAmount > MAX_WS_BUFFERED_BYTES && (event === 'progressUpdate' || event === 'cmdUpdate')) {
+					log.warn(`客户端发送缓冲区过大，跳过高频推送(${event})：${maskToken(client.sessionId)}`);
 					continue;
 				}
 				try {
@@ -470,7 +479,17 @@ function getRouter(): Router {
 
 		const clientIp = ctx.ip || 'unknown';
 		const now = Date.now();
+		if (loginFailures.size > 1000) {
+			for (const [ip, state] of loginFailures.entries()) {
+				if (state.resetAt <= now) {
+					loginFailures.delete(ip);
+				}
+			}
+		}
 		const failureState = loginFailures.get(clientIp);
+		if (failureState && failureState.resetAt <= now) {
+			loginFailures.delete(clientIp);
+		}
 		if (failureState && failureState.resetAt > now && failureState.count >= 20) {
 			ctx.status = 429;
 			ctx.body = { isUserExist: false, isSuccess: false, error: 'Too many login attempts' };
@@ -940,12 +959,17 @@ function getRouter(): Router {
 	router.post('/api/v1/tasks/:id/merge-upload', optionalAuth, async function (ctx) {
 		if (!ctx.request.body) {
 			ctx.status = 400;
-			ctx.body = { error: 'Missing request body' };
+			ctx.body = { success: false, error: 'Missing request body' };
 			return;
 		}
 		const { hashs, fileBaseName, inputName, fileTime } = ctx.request.body;
-		await ffboxService!.mergeUploaded(+ctx.params.id, hashs, fileBaseName, inputName, fileTime);
-		ctx.body = { success: true };
+		try {
+			await ffboxService!.mergeUploaded(+ctx.params.id, hashs, fileBaseName, inputName, fileTime);
+			ctx.body = { success: true };
+		} catch (err: any) {
+			ctx.status = 500;
+			ctx.body = { success: false, error: err?.message || 'Merge uploaded chunks failed' };
+		}
 	});
 
 	/**
@@ -1067,7 +1091,8 @@ function getRouter(): Router {
 			await ffboxService!.getMediaFrameInfo(+ctx.params.id, fileIndex, videoStreamIndex);
 			ctx.body = { success: true };
 		} catch (errorCode) {
-			ctx.body = { status: 500, errorCode };
+			ctx.status = 500;
+			ctx.body = { success: false, status: 500, error: 'Frame scan failed', errorCode };
 		}
 	});
 
@@ -1357,6 +1382,9 @@ function getRouter(): Router {
 				taskId: body.taskId !== undefined ? Number(body.taskId) : undefined,
 				filePath: typeof body.filePath === 'string' ? body.filePath : undefined,
 				timestampSec: body.timestampSec !== undefined ? Number(body.timestampSec) : undefined,
+				hdrPreview: body.hdrPreview === 'raw' || body.hdrPreview === 'tonemap' || body.hdrPreview === 'auto' ? body.hdrPreview : undefined,
+				tonemapAlgorithm: typeof body.tonemapAlgorithm === 'string' ? body.tonemapAlgorithm as any : undefined,
+				tonemapPeakNits: body.tonemapPeakNits !== undefined ? Number(body.tonemapPeakNits) : undefined,
 			});
 			ctx.body = { success: true, ...result };
 		} catch (err: any) {
@@ -1585,9 +1613,12 @@ function getRouter(): Router {
 		const uploadedFiles = Array.isArray(rawFile) ? rawFile : rawFile ? [rawFile] : [];
 		const file = uploadedFiles[0] as any;
 		const cleanupExtras = (skipPath?: string) => {
-			for (const entry of uploadedFiles as any[]) {
-				if (entry?.filepath && entry.filepath !== skipPath) {
-					fs.unlink(entry.filepath, () => {});
+			for (const fieldVal of Object.values(ctx.request.files || {})) {
+				const list = Array.isArray(fieldVal) ? fieldVal : fieldVal ? [fieldVal] : [];
+				for (const entry of list as any[]) {
+					if (entry?.filepath && entry.filepath !== skipPath) {
+						fs.unlink(entry.filepath, () => {});
+					}
 				}
 			}
 		};
@@ -1599,7 +1630,14 @@ function getRouter(): Router {
 		}
 		const body = ctx.request.body;
 		log.info('收到文件', file.originalFilename);
-		const destPath = resolveSafeUploadPath(body?.name);
+		const rawChunkName = typeof body?.name === 'string' ? body.name.trim() : '';
+		if (!rawChunkName || rawChunkName.includes('⬝') || rawChunkName.includes('.merging.')) {
+			cleanupExtras();
+			ctx.status = 400;
+			ctx.body = { error: 'Invalid chunk name' };
+			return;
+		}
+		const destPath = resolveSafeUploadPath(rawChunkName);
 		if (!destPath) {
 			cleanupExtras();
 			ctx.status = 400;

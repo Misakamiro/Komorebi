@@ -3,7 +3,7 @@ import { computed, ref } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { getKomorebiGlossaryPack } from '@common/komorebiGlossary';
 import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
-import { defaultKomorebiVideoPreset, parseKomorebiResolution, type KomorebiWorkflow } from '@common/komorebiPresets';
+import { defaultKomorebiVideoPreset, getKomorebiMediaHints, type KomorebiWorkflow } from '@common/komorebiPresets';
 import { getFileExtension, getKomorebiInputKind, isKomorebiDroppablePath } from '@common/mediaExtensions';
 import i11n from '@common/i11n/i11n';
 import nodeBridge from '@renderer/bridges/nodeBridge';
@@ -97,17 +97,18 @@ const pickVideoGoal = (id: string, label: string) => {
 		trimEnd: appStore.komorebi.video.trimEnd,
 		outputDir: appStore.komorebi.video.outputDir,
 	};
+	// Full replacement (never Object.assign) so stale Pro fields like proPixelFormat / proCodec never leak into Simple Mode recipes
 	if (id === 'shrink') {
-		Object.assign(appStore.komorebi.video, { ...defaultKomorebiVideoPreset, ...keepVisuals, scene: 'general', codec: 'hevc', container: 'mp4', quality: 2, faststart: true });
+		appStore.komorebi.video = { ...defaultKomorebiVideoPreset, ...keepVisuals, scene: 'general', codec: 'hevc', container: 'mp4', quality: 2, faststart: true };
 	} else if (id === 'wechat25') {
-		Object.assign(appStore.komorebi.video, { ...defaultKomorebiVideoPreset, ...keepVisuals, scene: 'social', codec: 'h264', container: 'mp4', pixelFormat: '8bit', rateControlMode: 'target-size', targetSizeMB: 24, faststart: true });
+		appStore.komorebi.video = { ...defaultKomorebiVideoPreset, ...keepVisuals, scene: 'social', codec: 'h264', container: 'mp4', pixelFormat: '8bit', rateControlMode: 'target-size', targetSizeMB: 24, faststart: true };
 	} else if (id === 'discord10') {
-		Object.assign(appStore.komorebi.video, { ...defaultKomorebiVideoPreset, ...keepVisuals, scene: 'social', codec: 'h264', container: 'mp4', pixelFormat: '8bit', resolution: '720p', rateControlMode: 'target-size', targetSizeMB: 9.5, faststart: true });
+		appStore.komorebi.video = { ...defaultKomorebiVideoPreset, ...keepVisuals, scene: 'social', codec: 'h264', container: 'mp4', pixelFormat: '8bit', resolution: '720p', rateControlMode: 'target-size', targetSizeMB: 9.5, faststart: true };
 	} else if (id === 'douyin') {
-		const firstVideoStream = selectedTasks.value[0]?.before?.find((inp) => inp.streams?.some((s) => `${s.type || ''}`.toLowerCase() === 'video'))?.streams?.find((s) => `${s.type || ''}`.toLowerCase() === 'video');
-		const dims = firstVideoStream?.resolution ? parseKomorebiResolution(firstVideoStream.resolution) : { width: 0, height: 0 };
-		const useFull1080Vertical = dims.height >= 1920;
-		Object.assign(appStore.komorebi.video, {
+		const primaryInput = selectedTasks.value[0]?.before?.find((inp) => inp.streams?.some((s) => `${s.type || ''}`.toLowerCase() === 'video'));
+		const hints = getKomorebiMediaHints(primaryInput);
+		const useFull1080Vertical = (hints.videoHeight || 0) >= 1920;
+		appStore.komorebi.video = {
 			...defaultKomorebiVideoPreset,
 			...keepVisuals,
 			scene: 'social',
@@ -121,11 +122,21 @@ const pickVideoGoal = (id: string, label: string) => {
 			scaleMode: 'crop',
 			audioLoudnorm: true,
 			faststart: true,
-		});
+		};
 	} else if (id === 'bilibili') {
-		Object.assign(appStore.komorebi.video, { ...defaultKomorebiVideoPreset, ...keepVisuals, scene: 'screen', codec: 'h264', container: 'mp4', quality: 1, resolution: '1080p', frameRate: 60, pixelFormat: '8bit', audioBitrateKbps: 192, faststart: true });
+		const primaryInput = selectedTasks.value[0]?.before?.find((inp) => inp.streams?.some((s) => `${s.type || ''}`.toLowerCase() === 'video'));
+		const hints = getKomorebiMediaHints(primaryInput);
+		const safeRes = (hints.videoHeight && hints.videoHeight < 1080) ? 'source' : '1080p';
+		const safeFps = (hints.videoFps && hints.videoFps < 55) ? 'auto' : 60;
+		appStore.komorebi.video = { ...defaultKomorebiVideoPreset, ...keepVisuals, scene: 'screen', codec: 'h264', container: 'mp4', quality: 1, resolution: safeRes, frameRate: safeFps, pixelFormat: '8bit', audioBitrateKbps: 192, faststart: true };
 	}
 	autoApplyNormal(label);
+};
+
+const onSimpleQualityChange = () => {
+	appStore.komorebi.video.rateControlMode = 'auto';
+	appStore.komorebi.video.customCrf = undefined;
+	emit('validate');
 };
 
 const pickAudioGoal = (id: 'music' | 'lossless' | 'voice' | 'compact', label: string) => {
@@ -206,7 +217,7 @@ const maskCount = computed(() => appStore.komorebi.video.privacyBoxes?.length ||
 			<div class="simple-grid">
 				<label>
 					<span>{{ tr.fields.quality }}</span>
-					<select v-model.number="appStore.komorebi.video.quality">
+					<select v-model.number="appStore.komorebi.video.quality" @change="onSimpleQualityChange">
 						<option :value="1">{{ tr.options.qualityHigh }}</option>
 						<option :value="2">{{ tr.options.qualityBalanced }}</option>
 						<option :value="3">{{ tr.options.qualitySmall }}</option>
@@ -463,6 +474,7 @@ const maskCount = computed(() => appStore.komorebi.video.privacyBoxes?.length ||
 		border-radius: 8px;
 		border: 1px solid hwb(var(--bg85));
 		background: hwb(var(--bg95));
+		color: var(--22);
 		cursor: pointer;
 		font-size: 12px;
 	}

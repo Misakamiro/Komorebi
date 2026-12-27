@@ -67,6 +67,20 @@ const trackListener = (channel, listener, wrapped) => {
     wrappedSet.add(wrapped);
 };
 
+const untrackListener = (channel, listener, wrapped) => {
+    const channelMap = listenerMap.get(channel);
+    const wrappedSet = channelMap?.get(listener);
+    if (wrappedSet) {
+        wrappedSet.delete(wrapped);
+        if (wrappedSet.size === 0) {
+            channelMap.delete(listener);
+        }
+        if (channelMap.size === 0) {
+            listenerMap.delete(channel);
+        }
+    }
+};
+
 const jsb = {
     platform: process.platform,
     ipcRenderer: {
@@ -91,7 +105,7 @@ const jsb = {
             ipcRenderer.on(channel, wrapped);
             return () => {
                 ipcRenderer.removeListener(channel, wrapped);
-                listenerMap.get(channel)?.get(listener)?.delete(wrapped);
+                untrackListener(channel, listener, wrapped);
             };
         },
         once(channel, listener) {
@@ -99,26 +113,30 @@ const jsb = {
                 return () => {};
             }
             const wrapped = (_event, ...args) => {
-                listenerMap.get(channel)?.get(listener)?.delete(wrapped);
+                untrackListener(channel, listener, wrapped);
                 listener(undefined, ...args);
             };
             trackListener(channel, listener, wrapped);
             ipcRenderer.once(channel, wrapped);
             return () => {
                 ipcRenderer.removeListener(channel, wrapped);
-                listenerMap.get(channel)?.get(listener)?.delete(wrapped);
+                untrackListener(channel, listener, wrapped);
             };
         },
         removeListener(channel, listener) {
             if (!RECEIVE_CHANNELS.has(channel)) {
                 return this;
             }
-            const wrappedSet = listenerMap.get(channel)?.get(listener);
+            const channelMap = listenerMap.get(channel);
+            const wrappedSet = channelMap?.get(listener);
             if (wrappedSet) {
                 for (const wrapped of wrappedSet) {
                     ipcRenderer.removeListener(channel, wrapped);
                 }
-                listenerMap.get(channel)?.delete(listener);
+                channelMap.delete(listener);
+                if (channelMap.size === 0) {
+                    listenerMap.delete(channel);
+                }
             }
             return this;
         },
@@ -144,6 +162,9 @@ const jsb = {
             if (typeof level === 'number' && Number.isFinite(level)) {
                 webFrame.setZoomLevel(level);
             }
+        },
+        getZoomLevel() {
+            return webFrame.getZoomLevel();
         },
         get zoomLevel() {
             return webFrame.getZoomLevel();

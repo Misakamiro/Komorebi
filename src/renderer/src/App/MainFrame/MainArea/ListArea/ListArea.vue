@@ -462,9 +462,9 @@ const intersectProps = computed(() => ({ onChange: handleEntry, options: {  } })
 					font-weight: 600;
 				}
 				&.warn {
-					border-color: rgba(217, 119, 6, 0.4);
-					background: rgba(217, 119, 6, 0.1);
-					color: #b45309;
+					border-color: var(--warnBorder);
+					background: var(--warnBg);
+					color: var(--warnText);
 				}
 			}
 			.filter-pills {
@@ -492,7 +492,7 @@ const intersectProps = computed(() => ({ onChange: handleEntry, options: {  } })
 						font-weight: 600;
 					}
 					&.danger {
-						color: #dc2626;
+						color: var(--dangerText);
 					}
 				}
 			}

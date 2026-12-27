@@ -1,5 +1,5 @@
 ﻿<script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { ServiceBridgeStatus } from '@renderer/bridges/serviceBridge';
 import { showAddTaskPrompt } from '@renderer/components/misc/AddTasks';
@@ -54,7 +54,12 @@ const switchWorkflowForPaths = (paths: string[]) => {
 		return undefined;
 	}
 	if (nextWorkflow !== appStore.komorebi.workflow) {
+		appStore.suppressLiveSync = true;
+		appStore.selectedTask = new Set();
 		appStore.komorebi.workflow = nextWorkflow;
+		void nextTick(() => {
+			appStore.suppressLiveSync = false;
+		});
 		Popup({ message: tr.value.autoSwitched(workflowLabels.value[nextWorkflow]), level: 1 });
 	}
 	return nextWorkflow;

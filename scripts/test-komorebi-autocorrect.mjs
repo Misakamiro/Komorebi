@@ -143,11 +143,12 @@ const {
 // 4. Extra FFmpeg args security sanitizer
 {
 	const sanitized = sanitizeExtraFfmpegArgs('-i evil.mp4 -y -color_primaries bt709 -f null "unclosed');
-	assert.deepEqual(sanitized.tokens, ['-color_primaries', 'bt709', 'unclosed']);
+	assert.deepEqual(sanitized.tokens, ['-color_primaries', 'bt709']);
 	assert.ok(sanitized.blockedTokens.includes('-i'));
 	assert.ok(sanitized.blockedTokens.includes('evil.mp4'));
 	assert.ok(sanitized.blockedTokens.includes('-y'));
 	assert.ok(sanitized.blockedTokens.includes('-f'));
+	assert.ok(sanitized.blockedTokens.includes('unclosed'));
 	assert.equal(sanitized.hadUnclosedQuote, true);
 
 	const barePath = sanitizeExtraFfmpegArgs('C:\\Windows\\system32\\evil.exe -color_trc bt709');

@@ -151,7 +151,7 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 	// 基础信息收集完成，返回 file，剩余校验和上传工作在 timeout 后进行
 	setTimeout(async () => {
 		const releaseIdleWorkers = (activeCount: number) => {
-			if (!activeCount && hashWorkers.length) {
+			if (!activeCount && hashWorkers.length && (globalTaskPool['hashFile']?.size ?? 0) === 0) {
 				hashWorkers.forEach((worker) => worker.terminate());
 				hashWorkers.splice(0, hashWorkers.length);
 				hashWorkerRunningList.splice(0, hashWorkerRunningList.length);
@@ -319,11 +319,10 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 		let content = JSON.parse(responseText) as number[];
 		if (content[0]) {
 			console.log(fileBaseName, '已缓存');
-			server.entity.mergeUploaded(taskId, file.chunks.map((chunk) => chunk.hash), fileBaseName, inputName, { accessTime, createTime, modifyTime });
 			const taskUpdateHandler = (arg: { taskId: number }) => {
 				if (arg.taskId === taskId) {
 					server.entity.off('taskUpdate', taskUpdateHandler);
-					const hasOtherUploadTask = server.data.uploadFiles.some((uploadItem) => uploadItem.taskId === taskId && uploadItem.readTask);
+					const hasOtherUploadTask = server.data.uploadFiles.some((uploadItem) => uploadItem !== file && uploadItem.taskId === taskId && uploadItem.readTask);
 					if (!hasOtherUploadTask) {
 						server.entity.setUploadStatus(taskId, false);
 					}
@@ -332,11 +331,18 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 				}
 			};
 			server.entity.on('taskUpdate', taskUpdateHandler);
-			for (const chunk of file.chunks) {
-				chunk.buffer = undefined;		// 释放内存
-				chunk.transferred = chunk.size;	// 显示上呈现完成状态
+			try {
+				await server.entity.mergeUploaded(taskId, file.chunks.map((chunk) => chunk.hash), fileBaseName, inputName, { accessTime, createTime, modifyTime });
+				for (const chunk of file.chunks) {
+					chunk.buffer = undefined;		// 释放内存
+					chunk.transferred = chunk.size;	// 显示上呈现完成状态
+				}
+				file.status = 'finished';
+			} catch (mergeErr) {
+				server.entity.off('taskUpdate', taskUpdateHandler);
+				console.warn(`【${fileBaseName}】服务端合并缓存文件失败`, mergeErr);
+				file.status = 'error';
 			}
-			file.status = 'finished';
 			file.readTask = undefined;
 			file.hashTask = undefined;
 			file.uploadTask = undefined;
@@ -463,25 +469,30 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 				}
 			});
 			file.uploadTask = ts3;
-			ts3.on('allDone', () => {
+			ts3.on('allDone', async () => {
 				if (file.chunks.every((chunk) => chunk.status === 'finished')) {
-					// 全部上传完成
-					console.log(`【${file.fileBaseName}】文件上传完成`);
-					file.status = 'finished';
-					server.entity.mergeUploaded(file.taskId, file.chunks.map((chunk) => chunk.hash), file.fileBaseName, inputName, { accessTime, createTime, modifyTime });
+					// 全部上传完成，等待服务端真正合并成功后再标记完成
+					console.log(`【${file.fileBaseName}】文件分片上传完成，等待服务端合并`);
 					const taskUpdateHandler = (arg: { taskId: number }) => {
-						if (arg.taskId === taskId) {
+						if (arg.taskId === file.taskId) {
 							server.entity.off('taskUpdate', taskUpdateHandler);
-							const hasOtherUploadTask = server.data.uploadFiles.some((uploadItem) => uploadItem.taskId === taskId && uploadItem.readTask);
+							const hasOtherUploadTask = server.data.uploadFiles.some((uploadItem) => uploadItem !== file && uploadItem.taskId === file.taskId && uploadItem.readTask);
 							if (!hasOtherUploadTask) {
-								server.entity.setUploadStatus(taskId, false);
+								server.entity.setUploadStatus(file.taskId, false);
 							}
 							// 任务上传完成后，输入文件会被后端修改为文件名·hash，如果前端选中此文件，则需要刷新显示
-							if (appStore.currentServer === server && appStore.selectedTask.has(taskId)) appStore.applySelectedTask();
+							if (appStore.currentServer === server && appStore.selectedTask.has(file.taskId)) appStore.applySelectedTask();
 						}
 					};
 					server.entity.on('taskUpdate', taskUpdateHandler);
-					file.status = 'finished';
+					try {
+						await server.entity.mergeUploaded(file.taskId, file.chunks.map((chunk) => chunk.hash), file.fileBaseName, inputName, { accessTime, createTime, modifyTime });
+						file.status = 'finished';
+					} catch (mergeErr) {
+						server.entity.off('taskUpdate', taskUpdateHandler);
+						console.warn(`【${file.fileBaseName}】服务端合并分片失败`, mergeErr);
+						file.status = 'error';
+					}
 					file.readTask = undefined;
 					file.hashTask = undefined;
 					file.uploadTask = undefined;

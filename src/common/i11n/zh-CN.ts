@@ -492,6 +492,11 @@ const lang: I11n = {
 				hardsubUnsupported: (p) => `${p.container} 不支持硬字幕烧录，已自动关闭`,
 				externalSubtitleInvalidExt: (p) => `不支持的外挂字幕格式 (${p.ext})，仅支持 .srt/.ass/.ssa/.vtt/.sub`,
 				hardsubDisablesSoftsub: () => '已开启硬字幕烧录，自动关闭软字幕封装以避免重复叠字',
+				twoPassDisabled: () => '当前编码器或码控模式不支持 2-Pass，已自动关闭 2-Pass',
+				baselineNoBframes: () => 'H.264 Baseline Profile 不支持 B 帧，已自动将 B 帧数置为 0',
+				proPixFmtCpuFallback: (p) => `像素格式 ${p.format} 不支持硬件编码，已自动切换为 CPU 软件编码`,
+				hdrToSdrColorTags: () => '已开启 HDR→SDR 色调映射，自动将色彩元标签同步修正为 BT.709 SDR',
+				multiAudioContainerCap: (p) => `${p.container} 容器仅支持单音轨，已自动切换为默认单音轨`,
 			},
 		},
 		applicationMenu: {

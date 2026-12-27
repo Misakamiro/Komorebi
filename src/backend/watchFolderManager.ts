@@ -38,7 +38,7 @@ export function validateWatchFolderRule(rule: WatchFolderRule): WatchFolderValid
 	if (!watchRaw || !outRaw) {
 		return { valid: false, error: 'Both watchDir and outputDir are required' };
 	}
-	if (/^\\\\/.test(watchRaw) || /^\\\\/.test(outRaw)) {
+	if (/^(?:\\\\|\/\/)/.test(watchRaw) || /^(?:\\\\|\/\/)/.test(outRaw)) {
 		return { valid: false, error: 'UNC network paths are not allowed for watch folders' };
 	}
 	const normWatch = normalizeWinPath(watchRaw);
@@ -72,9 +72,14 @@ export class WatchFolderManager {
 	private inFlightFingerprints: Set<string> = new Set();
 	private failedAttempts: Map<string, number> = new Map();
 	private onTrigger: (filePath: string, rule: WatchFolderRule) => Promise<void>;
+	private onGiveUp?: (filePath: string, rule: WatchFolderRule, error: unknown) => void;
 
-	constructor(onTrigger: (filePath: string, rule: WatchFolderRule) => Promise<void>) {
+	constructor(
+		onTrigger: (filePath: string, rule: WatchFolderRule) => Promise<void>,
+		onGiveUp?: (filePath: string, rule: WatchFolderRule, error: unknown) => void,
+	) {
 		this.onTrigger = onTrigger;
+		this.onGiveUp = onGiveUp;
 	}
 
 	public getRules(): WatchFolderRule[] {
@@ -106,26 +111,83 @@ export class WatchFolderManager {
 			validRules.push(rule);
 		}
 		this.rules = validRules;
+		// Prune stale per-rule state for removed or disabled rules
+		const activeIds = new Set(validRules.filter((r) => r.enabled).map((r) => r.id));
+		const keepKey = (key: string) => {
+			const sepIdx = key.indexOf('::');
+			if (sepIdx <= 0) return true;
+			return activeIds.has(key.slice(0, sepIdx));
+		};
+		for (const key of [...this.pending.keys()]) {
+			if (!keepKey(key)) this.pending.delete(key);
+		}
+		for (const fp of [...this.processedFingerprints]) {
+			if (!keepKey(fp)) this.processedFingerprints.delete(fp);
+		}
+		for (const fp of [...this.failedAttempts.keys()]) {
+			if (!keepKey(fp)) this.failedAttempts.delete(fp);
+		}
 		this.syncTimer();
 		return this.getRules();
 	}
 
-	public markExistingFilesAsSeen(dirPath: string): void {
-		try {
-			if (!fs.existsSync(dirPath)) return;
-			for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
-				if (!entry.isFile()) continue;
-				const full = path.join(dirPath, entry.name);
-				try {
-					const st = fs.statSync(full);
-					this.processedFingerprints.add(this.makeFingerprint(full, st.size, st.mtimeMs));
-				} catch {}
+	private isPathPending(normFilePath: string, ruleId = ''): boolean {
+		if (ruleId) {
+			return this.pending.has(`${ruleId}::${normFilePath}`);
+		}
+		const suffix = `::${normFilePath}`;
+		for (const key of this.pending.keys()) {
+			if (key.endsWith(suffix)) {
+				return true;
 			}
-		} catch {}
+		}
+		return false;
 	}
 
-	private makeFingerprint(filePath: string, size: number, mtimeMs: number): string {
-		return `${normalizeWinPath(filePath)}|${size}|${Math.floor(mtimeMs)}`;
+	public markExistingFilesAsSeen(dirPath: string, recursive = false, maxDepth = 4, ruleId = ''): void {
+		const visited = { count: 0 };
+		const walk = (currDir: string, depth: number) => {
+			if (depth > maxDepth || visited.count >= 20000) return;
+			try {
+				if (!fs.existsSync(currDir)) return;
+				for (const entry of fs.readdirSync(currDir, { withFileTypes: true })) {
+					if (visited.count >= 20000) break;
+					visited.count++;
+					const full = path.join(currDir, entry.name);
+					if (entry.isFile()) {
+						const norm = normalizeWinPath(full);
+						if (this.isPathPending(norm, ruleId)) {
+							continue;
+						}
+						try {
+							const st = fs.statSync(full);
+							const fp = this.makeFingerprint(ruleId, full, st.size, st.mtimeMs);
+							if (!this.inFlightFingerprints.has(fp)) {
+								this.processedFingerprints.add(fp);
+							}
+						} catch {}
+					} else if (recursive && entry.isDirectory()) {
+						walk(full, depth + 1);
+					}
+				}
+			} catch {}
+		};
+		walk(dirPath, 0);
+	}
+
+	private makeFingerprint(ruleId: string, filePath: string, size: number, mtimeMs: number): string {
+		const prefix = ruleId ? `${ruleId}::` : '';
+		return `${prefix}${normalizeWinPath(filePath)}|${size}|${Math.floor(mtimeMs)}`;
+	}
+
+	private isProcessedFingerprint(ruleId: string, filePath: string, size: number, mtimeMs: number): boolean {
+		const scoped = this.makeFingerprint(ruleId, filePath, size, mtimeMs);
+		if (this.processedFingerprints.has(scoped)) return true;
+		if (ruleId) {
+			const globalFp = this.makeFingerprint('', filePath, size, mtimeMs);
+			if (this.processedFingerprints.has(globalFp)) return true;
+		}
+		return false;
 	}
 
 	private syncTimer(): void {
@@ -161,22 +223,14 @@ export class WatchFolderManager {
 				if (!rule.enabled) continue;
 				const check = validateWatchFolderRule(rule);
 				if (!check.valid) continue;
-				const files = await this.listCandidateFiles(rule.watchDir, rule.workflow, Boolean(rule.recursive));
+				const candidates = await this.listCandidateFiles(rule.watchDir, rule.workflow, Boolean(rule.recursive), rule.id);
 				const stableMs = Math.max(1000, (rule.stableSeconds || 3) * 1000);
 
-				for (const fullPath of files) {
-					let st: fs.Stats;
-					try {
-						st = await fsPromise.stat(fullPath);
-					} catch {
-						continue;
-					}
-					if (!st.isFile() || st.size <= 0) continue;
-
+				for (const item of candidates) {
+					const { fullPath, stat: st, fp } = item;
 					const key = `${rule.id}::${normalizeWinPath(fullPath)}`;
 					seenNow.add(key);
-					const fp = this.makeFingerprint(fullPath, st.size, st.mtimeMs);
-					if (this.processedFingerprints.has(fp) || this.inFlightFingerprints.has(fp)) {
+					if (this.isProcessedFingerprint(rule.id, fullPath, st.size, st.mtimeMs) || this.inFlightFingerprints.has(fp)) {
 						this.pending.delete(key);
 						continue;
 					}
@@ -195,14 +249,39 @@ export class WatchFolderManager {
 							this.pending.delete(key);
 							this.failedAttempts.delete(fp);
 							this.processedFingerprints.add(fp);
-							if (this.processedFingerprints.size > 5000) {
-								const first = this.processedFingerprints.values().next().value;
-								if (first) this.processedFingerprints.delete(first);
+							if (this.processedFingerprints.size > 50000) {
+								// Prefer evicting fingerprints whose files no longer exist on disk
+								for (const oldFp of [...this.processedFingerprints]) {
+									if (this.processedFingerprints.size <= 40000) break;
+									const sep = oldFp.indexOf('::');
+									const rest = sep >= 0 ? oldFp.slice(sep + 2) : oldFp;
+									const pipe = rest.indexOf('|');
+									const oldPath = pipe >= 0 ? rest.slice(0, pipe) : '';
+									if (!oldPath || !fs.existsSync(oldPath)) {
+										this.processedFingerprints.delete(oldFp);
+									}
+								}
+								while (this.processedFingerprints.size > 50000) {
+									const first = this.processedFingerprints.values().next().value;
+									if (!first) break;
+									this.processedFingerprints.delete(first);
+								}
 							}
 							triggered.push(fullPath);
-						} catch {
+						} catch (err) {
 							// Keep eligible for automatic retry on subsequent scan ticks (up to 3 attempts)
-							this.failedAttempts.set(fp, (this.failedAttempts.get(fp) || 0) + 1);
+							const nextAttempts = (this.failedAttempts.get(fp) || 0) + 1;
+							this.failedAttempts.set(fp, nextAttempts);
+							if (this.failedAttempts.size > 5000) {
+								const oldestKey = this.failedAttempts.keys().next().value;
+								if (oldestKey) this.failedAttempts.delete(oldestKey);
+							}
+							if (nextAttempts >= 3) {
+								this.pending.delete(key);
+								try {
+									this.onGiveUp?.(fullPath, rule, err);
+								} catch {}
+							}
 						} finally {
 							this.inFlightFingerprints.delete(fp);
 						}
@@ -221,20 +300,39 @@ export class WatchFolderManager {
 		return triggered;
 	}
 
-	private async listCandidateFiles(rootDir: string, workflow: KomorebiWorkflow, recursive: boolean, depth = 0, out: string[] = []): Promise<string[]> {
-		if (depth > 4 || out.length >= 1000) return out;
+	private async listCandidateFiles(
+		rootDir: string,
+		workflow: KomorebiWorkflow,
+		recursive: boolean,
+		ruleId = '',
+		depth = 0,
+		out: Array<{ fullPath: string; stat: fs.Stats; fp: string }> = [],
+		budget = { visited: 0 },
+	): Promise<Array<{ fullPath: string; stat: fs.Stats; fp: string }>> {
+		if (depth > 4 || out.length >= 1000 || budget.visited >= 20000) return out;
 		try {
 			const entries = await fsPromise.readdir(rootDir, { withFileTypes: true });
 			for (const entry of entries) {
-				if (out.length >= 1000) break;
+				if (out.length >= 1000 || budget.visited >= 20000) break;
+				budget.visited++;
 				const full = path.join(rootDir, entry.name);
 				if (entry.isFile()) {
-					// Filter media extensions BEFORE applying the candidate cap so non-media files never crowd out videos
-					if (isKomorebiDroppablePath(workflow, full)) {
-						out.push(full);
+					// Filter media extensions AND skip already-processed / abandoned files BEFORE applying the 1000-candidate cap
+					if (!isKomorebiDroppablePath(workflow, full)) continue;
+					let st: fs.Stats;
+					try {
+						st = await fsPromise.stat(full);
+					} catch {
+						continue;
 					}
+					if (!st.isFile() || st.size <= 0) continue;
+					const fp = this.makeFingerprint(ruleId, full, st.size, st.mtimeMs);
+					if (this.isProcessedFingerprint(ruleId, full, st.size, st.mtimeMs) || this.inFlightFingerprints.has(fp) || (this.failedAttempts.get(fp) || 0) >= 3) {
+						continue;
+					}
+					out.push({ fullPath: full, stat: st, fp });
 				} else if (recursive && entry.isDirectory()) {
-					await this.listCandidateFiles(full, workflow, true, depth + 1, out);
+					await this.listCandidateFiles(full, workflow, true, ruleId, depth + 1, out, budget);
 				}
 			}
 		} catch {}
