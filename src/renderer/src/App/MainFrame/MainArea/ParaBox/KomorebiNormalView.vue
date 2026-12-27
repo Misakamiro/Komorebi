@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import { formatSize } from '@common/utils';
@@ -126,6 +126,29 @@ const firstSelectedTask = computed(() => {
 		return appStore.currentServer?.data.tasks[id];
 	}
 	return undefined;
+});
+const totalTaskCount = computed(() => Object.keys(appStore.currentServer?.data.tasks || {}).filter((k) => k !== '-1').length);
+
+// Fallback visual task target: prefers current selected video task, otherwise latest local video task in queue
+const effectiveVisualTarget = computed(() => {
+	const sel = firstSelectedTask.value;
+	const selPath = sel?.after?.input?.files?.find((file) => file.filePath && !file.filePath.startsWith('['))?.filePath;
+	if (sel && sel.kind !== 'ncm' && selPath) {
+		const info = sel.before?.find((input) => input.streams?.some(isVideoStream)) || sel.before?.[0];
+		return { taskId: selectedTaskId.value, task: sel, filePath: selPath, hints: getKomorebiMediaHints(info) };
+	}
+	const tasksObj = appStore.currentServer?.data.tasks || {};
+	const entries = Object.entries(tasksObj)
+		.filter(([k, t]) => k !== '-1' && Boolean(t) && t.kind !== 'ncm')
+		.sort((a, b) => Number(b[0]) - Number(a[0]));
+	for (const [k, t] of entries) {
+		const fp = t.after?.input?.files?.find((file) => file.filePath && !file.filePath.startsWith('['))?.filePath;
+		if (fp) {
+			const info = t.before?.find((input) => input.streams?.some(isVideoStream)) || t.before?.[0];
+			return { taskId: Number(k), task: t, filePath: fp, hints: getKomorebiMediaHints(info) };
+		}
+	}
+	return { taskId: undefined as number | undefined, task: undefined, filePath: undefined as string | undefined, hints: getKomorebiMediaHints(undefined) };
 });
 
 const currentInputInfo = computed<InputInfo | undefined>(() => {
@@ -820,6 +843,13 @@ const videoAdvancedModifiedCount = computed(() => {
 	if (v.burnSubtitleMode && v.burnSubtitleMode !== 'none') count++;
 	if (v.keepMetadata === false) count++;
 	if (v.faststart === false) count++;
+	if (v.keepChapters === false) count++;
+	if (v.maxMuxingQueueSize) count++;
+	if (v.privacyBoxes?.length) count++;
+	if (v.proPixelFormat && v.proPixelFormat !== 'auto') count++;
+	if (v.scaleAlgorithm && v.scaleAlgorithm !== 'auto') count++;
+	if (v.customVideoFilter?.trim()) count++;
+	if (v.audioFadeOutSec && v.audioFadeOutSec > 0) count++;
 	if (v.trimStart?.trim() || v.trimEnd?.trim()) count++;
 	if (v.extraFfmpegArgs?.trim()) count++;
 	return count;
@@ -832,6 +862,9 @@ const audioAdvancedModifiedCount = computed(() => {
 	if (a.sampleRate && a.sampleRate !== 'source') count++;
 	if (a.channels && a.channels !== 'source') count++;
 	if (a.loudnorm) count++;
+	if (a.audioDenoise) count++;
+	if (a.trimSilence) count++;
+	if (a.fadeSec && a.fadeSec > 0) count++;
 	if (a.volumeDb && Math.abs(a.volumeDb) >= 0.1) count++;
 	if (a.keepMetadata === false) count++;
 	if (a.trimStart?.trim() || a.trimEnd?.trim()) count++;
@@ -958,18 +991,13 @@ const watermarkModeModel = computed({
 	},
 });
 
-const blurRectInput = computed({
-	get: () => {
-		const r = appStore.komorebi.video.watermark?.blurRect;
-		return r ? `${r.width}:${r.height}:${r.x}:${r.y}` : '200:80:40:40';
-	},
-	set: (raw: string) => {
-		const parts = raw.split(/[:x,\s]+/).map(Number);
-		if (parts.length >= 4 && parts.every((n) => Number.isFinite(n) && n >= 0)) {
-			ensureWatermarkObj().blurRect = { width: Math.max(16, parts[0]), height: Math.max(16, parts[1]), x: parts[2], y: parts[3] };
-		}
-	},
-});
+const onStudioWatermarkPositionChange = () => {
+	const wm = appStore.komorebi.video.watermark;
+	if (wm) {
+		delete wm.xPercent;
+		delete wm.yPercent;
+	}
+};
 
 const chooseWatermarkImage = async () => {
 	const files = (await nodeBridge.showOpenDialog({
@@ -1021,6 +1049,9 @@ const resetAudioAdvanced = () => {
 		sampleRate: 'source',
 		channels: 'source',
 		loudnorm: false,
+		audioDenoise: false,
+		trimSilence: false,
+		fadeSec: undefined,
 		volumeDb: 0,
 		keepMetadata: true,
 		trimStart: '',
@@ -1094,6 +1125,12 @@ watch(
 		appStore.komorebi.video.rateControlMode,
 		appStore.komorebi.video.targetSizeMB,
 		appStore.komorebi.video.pixelFormat,
+		appStore.komorebi.video.proPixelFormat,
+		appStore.komorebi.video.hdrToSdr,
+		appStore.komorebi.video.twoPass,
+		appStore.komorebi.video.proCodec?.profile,
+		appStore.komorebi.video.proCodec?.bframes,
+		appStore.komorebi.video.proCodec?.maxrateKbps,
 		appStore.komorebi.video.rotate,
 		appStore.komorebi.video.flip,
 		appStore.komorebi.video.playbackSpeed,
@@ -1102,6 +1139,11 @@ watch(
 		appStore.komorebi.video.audioChannels,
 		appStore.komorebi.video.audioSampleRate,
 		appStore.komorebi.video.audioLoudnorm,
+		appStore.komorebi.video.audioDenoise,
+		appStore.komorebi.video.audioTrimSilence,
+		appStore.komorebi.video.audioOffsetMs,
+		appStore.komorebi.video.audioFadeSec,
+		appStore.komorebi.video.audioFadeOutSec,
 		appStore.komorebi.video.subtitleMode,
 		appStore.komorebi.video.burnSubtitleMode,
 		appStore.komorebi.video.externalSubtitlePath,
@@ -1117,6 +1159,106 @@ watch(
 );
 watch(() => appStore.komorebi.workflow, () => {
 	activeCorrections.value = [];
+});
+
+// Unified bidirectional live-sync:
+// 1. Switching selected single task hydrates its own preset into panel (preventing cross-task clobber)
+// 2. Editing any parameter in Simple/Studio/Pro/VisualEditor/Doctor auto-syncs live to selected task(s) & saves defaults
+let hydratingFromTask = false;
+let liveSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let lastHydratedTaskKey = '';
+
+watch(
+	() => ({
+		id: selectedTaskId.value,
+		count: selectedTaskCount.value,
+		serverId: appStore.currentServer?.data.id,
+	}),
+	({ id, count, serverId }) => {
+		if (count !== 1 || id === undefined || !serverId) {
+			lastHydratedTaskKey = '';
+			return;
+		}
+		const task = appStore.currentServer?.data.tasks[id];
+		if (!task) return;
+		const key = `${serverId}:${id}`;
+		if (key === lastHydratedTaskKey) return;
+		lastHydratedTaskKey = key;
+
+		if (task.kind === 'ncm' && task.ncm) {
+			hydratingFromTask = true;
+			appStore.komorebi.workflow = 'ncm';
+			Object.assign(appStore.komorebi.ncm, {
+				outputDir: task.ncm.outputDir || '',
+				outputNameTemplate: task.ncm.outputNameTemplate || '',
+				recursive: !!task.ncm.recursive,
+				deleteSource: !!task.ncm.deleteSource,
+				targetFormat: task.ncm.targetFormat || 'auto',
+				qualityMode: task.ncm.qualityMode || 'copy',
+			});
+			nextTick(() => { hydratingFromTask = false; });
+			return;
+		}
+		const taskWorkflow = task.after?.extra?.komorebiWorkflow;
+		const taskPreset = task.after?.extra?.komorebiPreset;
+		if (!taskWorkflow || !taskPreset) return;
+		hydratingFromTask = true;
+		if (taskWorkflow === 'video-compress') {
+			appStore.komorebi.workflow = 'video-compress';
+			appStore.komorebi.video = normalizeKomorebiVideoPreset({ ...defaultKomorebiVideoPreset, ...JSON.parse(JSON.stringify(taskPreset)) });
+		} else if (taskWorkflow === 'audio-convert') {
+			appStore.komorebi.workflow = 'audio-convert';
+			appStore.komorebi.audio = { ...defaultKomorebiAudioPreset, ...JSON.parse(JSON.stringify(taskPreset)) };
+		} else if (taskWorkflow === 'remux') {
+			appStore.komorebi.workflow = 'remux';
+			appStore.komorebi.remux = normalizeKomorebiRemuxPreset({ ...defaultKomorebiRemuxPreset, ...JSON.parse(JSON.stringify(taskPreset)) });
+		}
+		nextTick(() => { hydratingFromTask = false; });
+	},
+	{ immediate: true },
+);
+
+const currentWorkflowPresetSnapshot = computed(() => {
+	const wf = appStore.komorebi.workflow;
+	if (wf === 'video-compress') return JSON.stringify(appStore.komorebi.video);
+	if (wf === 'audio-convert') return JSON.stringify(appStore.komorebi.audio);
+	if (wf === 'remux') return JSON.stringify(appStore.komorebi.remux);
+	const n = appStore.komorebi.ncm;
+	return JSON.stringify({
+		outputDir: n.outputDir,
+		outputNameTemplate: n.outputNameTemplate,
+		recursive: n.recursive,
+		deleteSource: n.deleteSource,
+		targetFormat: n.targetFormat,
+		qualityMode: n.qualityMode,
+	});
+});
+
+watch(
+	[() => appStore.komorebi.workflow, currentWorkflowPresetSnapshot],
+	() => {
+		if (hydratingFromTask || applyingAutoFix) return;
+		if (liveSyncTimer) clearTimeout(liveSyncTimer);
+		liveSyncTimer = setTimeout(() => {
+			if (hydratingFromTask || applyingAutoFix) return;
+			const wf = appStore.komorebi.workflow;
+			if (wf === 'ncm') {
+				if (selectedNcmTaskCount.value > 0) {
+					void appStore.applyKomorebiNcmPreset('selected', { silent: true });
+				} else {
+					appStore.persistKomorebiGlobalDefaults();
+				}
+			} else if (selectedTaskCount.value > 0) {
+				void appStore.applyKomorebiNormalPreset('selected', { silent: true });
+			} else {
+				appStore.persistKomorebiGlobalDefaults();
+			}
+		}, 120);
+	},
+);
+
+onBeforeUnmount(() => {
+	if (liveSyncTimer) clearTimeout(liveSyncTimer);
 });
 
 const studioText = computed(() => getKomorebiStudioText(appStore.frontendSettings.language));
@@ -1137,16 +1279,16 @@ const mediaDiagnostics = computed(() => {
 
 const runBlackBarCropDetect = async () => {
 	const server = appStore.currentServer;
-	const task = firstSelectedTask.value;
-	if (!server || !task || scanningCrop.value) return;
+	const target = effectiveVisualTarget.value;
+	if (!server?.entity || (!target.filePath && target.taskId === undefined) || scanningCrop.value) return;
 	scanningCrop.value = true;
 	try {
-		const res = await server.bridge.detectCropBars({
-			taskId: selectedTaskId.value,
-			filePath: task.after?.input?.files?.[0]?.filePath,
-			durationSec: mediaHints.value.durationSec,
-			sourceWidth: mediaHints.value.videoWidth,
-			sourceHeight: mediaHints.value.videoHeight,
+		const res = await server.entity.detectCropBars({
+			taskId: target.taskId,
+			filePath: target.filePath,
+			durationSec: target.hints.durationSec || mediaHints.value.durationSec,
+			sourceWidth: target.hints.videoWidth || mediaHints.value.videoWidth,
+			sourceHeight: target.hints.videoHeight || mediaHints.value.videoHeight,
 		});
 		if (res.detected && res.cropRect) {
 			appStore.komorebi.video.cropRect = res.cropRect;
@@ -1247,10 +1389,10 @@ const applyImportedCli = () => {
 
 const runConcatSelected = async () => {
 	const server = appStore.currentServer;
-	if (!server || selectedLocalVideoPaths.value.length < 2 || powerToolBusy.value) return;
+	if (!server?.entity || selectedLocalVideoPaths.value.length < 2 || powerToolBusy.value) return;
 	powerToolBusy.value = true;
 	try {
-		const res = await server.bridge.concatMediaFiles({ inputs: selectedLocalVideoPaths.value });
+		const res = await server.entity.concatMediaFiles({ inputs: selectedLocalVideoPaths.value });
 		Popup({ message: studioText.value.powerTools.concatSuccess(res.mode, res.outputPath), level: 1 });
 		nodeBridge.revealInFolder(res.outputPath);
 	} catch (err: any) {
@@ -1262,12 +1404,13 @@ const runConcatSelected = async () => {
 
 const runExtractSubtitles = async () => {
 	const server = appStore.currentServer;
-	if (!server || !firstTaskInputPath.value || powerToolBusy.value) return;
+	const target = effectiveVisualTarget.value;
+	if (!server?.entity || !target.filePath || powerToolBusy.value) return;
 	powerToolBusy.value = true;
 	try {
-		const res = await server.bridge.extractEmbeddedSubtitles({
-			taskId: selectedTaskId.value,
-			filePath: firstTaskInputPath.value,
+		const res = await server.entity.extractEmbeddedSubtitles({
+			taskId: target.taskId,
+			filePath: target.filePath,
 		});
 		if (!res.extracted.length) {
 			Popup({ message: studioText.value.powerTools.extractSubsNone, level: 0 });
@@ -1284,12 +1427,13 @@ const runExtractSubtitles = async () => {
 
 const runContactSheet = async () => {
 	const server = appStore.currentServer;
-	if (!server || !firstTaskInputPath.value || powerToolBusy.value) return;
+	const target = effectiveVisualTarget.value;
+	if (!server?.entity || !target.filePath || powerToolBusy.value) return;
 	powerToolBusy.value = true;
 	try {
-		const res = await server.bridge.generateContactSheet({
-			taskId: selectedTaskId.value,
-			filePath: firstTaskInputPath.value,
+		const res = await server.entity.generateContactSheet({
+			taskId: target.taskId,
+			filePath: target.filePath,
 			cols: 4,
 			rows: 4,
 		});
@@ -1394,11 +1538,11 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 		<KomorebiSimpleWizard
 			v-if="isSimpleMode"
 			:estimate-video-size="appStore.komorebi.workflow === 'video-compress' ? estimateVideoSize : ''"
-			:has-known-video-input="hasKnownInput && !!firstTaskInputPath"
+			:has-known-video-input="Boolean(effectiveVisualTarget.filePath)"
 			:selected-task-count="selectedTaskCount"
 			:selected-ncm-task-count="selectedNcmTaskCount"
-			@open-studio="() => { appStore.frontendSettings.experienceMode = 'studio'; }"
-			@open-pro="() => { appStore.frontendSettings.experienceMode = 'pro'; }"
+			@open-studio="() => { appStore.frontendSettings.experienceMode = 'studio'; appStore.applyFrontendSettings(true); }"
+			@open-pro="() => { appStore.frontendSettings.experienceMode = 'pro'; appStore.applyFrontendSettings(true); }"
 			@open-visual-editor="openVisualEditorAt"
 			@open-preview-lab="showPreviewLab = true"
 			@validate="runAutoCorrectionForCurrentWorkflow"
@@ -1409,8 +1553,8 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 			</Transition>
 			<div v-if="estimateVideoDisplay.isLargeGrowth" class="estimate-warning">{{ tr.notes.sizeGrowWarning }}</div>
 			<KomorebiProWorkbench
-				:task-id="selectedTaskId"
-				:file-path="firstTaskInputPath"
+				:task-id="effectiveVisualTarget.taskId"
+				:file-path="effectiveVisualTarget.filePath"
 				:input-info="currentInputInfo"
 				:available-encoders="availableHardwareEncoders"
 				:preview-args="previewCommandArgs"
@@ -1420,6 +1564,8 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 				:video-container-options="videoContainerOptions"
 				:hardware-options="hardwareEncoderOptions"
 				:resolution-options="videoResolutionOptions"
+				:aspect-ratio-options="videoAspectRatioOptions"
+				:frame-rate-options="videoFrameRateOptions"
 				@open-visual-editor="openVisualEditorAt"
 				@open-preview-lab="showPreviewLab = true"
 				@validate="runAutoCorrectionForCurrentWorkflow"
@@ -1807,7 +1953,7 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 				</label>
 				<label v-if="(watermarkModeModel === 'text' || watermarkModeModel === 'image') && appStore.komorebi.video.watermark">
 					<span>{{ studioText.proFilters.wmPosition }}</span>
-					<select v-model="appStore.komorebi.video.watermark.position">
+					<select v-model="appStore.komorebi.video.watermark.position" @change="onStudioWatermarkPositionChange">
 						<option value="bottom-right">{{ studioText.proFilters.posBottomRight }}</option>
 						<option value="bottom-left">{{ studioText.proFilters.posBottomLeft }}</option>
 						<option value="top-right">{{ studioText.proFilters.posTopRight }}</option>
@@ -1827,8 +1973,8 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 					<span>{{ studioText.proFilters.audioFadeSec }}</span>
 					<input type="number" v-model.number="appStore.komorebi.video.audioFadeSec" min="0" max="15" step="0.5" placeholder="0" @blur="runAutoCorrectionForCurrentWorkflow" />
 				</label>
-				<label data-field="twoPass" class="check" :class="{ disabled: !(appStore.komorebi.video.rateControlMode === 'vbr' || appStore.komorebi.video.rateControlMode === 'target-size') || isGifVideoContainer || isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'twoPass' }">
-					<input type="checkbox" v-model="appStore.komorebi.video.twoPass" :disabled="!(appStore.komorebi.video.rateControlMode === 'vbr' || appStore.komorebi.video.rateControlMode === 'target-size') || isGifVideoContainer || isAmvVideoContainer" @change="runAutoCorrectionForCurrentWorkflow" />
+				<label data-field="twoPass" class="check" :class="{ disabled: !(appStore.komorebi.video.rateControlMode === 'vbr' || appStore.komorebi.video.rateControlMode === 'cbr' || appStore.komorebi.video.rateControlMode === 'target-size') || isGifVideoContainer || isAmvVideoContainer, 'xray-highlight': highlightedFieldKey === 'twoPass' }">
+					<input type="checkbox" v-model="appStore.komorebi.video.twoPass" :disabled="!(appStore.komorebi.video.rateControlMode === 'vbr' || appStore.komorebi.video.rateControlMode === 'cbr' || appStore.komorebi.video.rateControlMode === 'target-size') || isGifVideoContainer || isAmvVideoContainer" @change="runAutoCorrectionForCurrentWorkflow" />
 					<span>{{ studioText.proFilters.twoPass }}<KomorebiParamCoach param-key="twoPass" /></span>
 				</label>
 				<label class="check" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' }">
@@ -2004,9 +2150,21 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 					<span>{{ tr.advanced.extraFfmpegArgs }}</span>
 					<input v-model="appStore.komorebi.audio.extraFfmpegArgs" :placeholder="tr.advanced.extraArgsPlaceholder" @blur="runAutoCorrectionForCurrentWorkflow" />
 				</label>
+				<label>
+					<span>{{ studioText.proFilters.audioFadeSec }}</span>
+					<input type="number" v-model.number="appStore.komorebi.audio.fadeSec" min="0" max="15" step="0.5" placeholder="0" />
+				</label>
 				<label class="check">
 					<input type="checkbox" v-model="appStore.komorebi.audio.loudnorm" />
 					<span>{{ tr.advanced.audioLoudnorm }}</span>
+				</label>
+				<label class="check">
+					<input type="checkbox" v-model="appStore.komorebi.audio.audioDenoise" />
+					<span>{{ studioText.proFilters.audioDenoise }}</span>
+				</label>
+				<label class="check">
+					<input type="checkbox" v-model="appStore.komorebi.audio.trimSilence" />
+					<span>{{ studioText.proFilters.audioTrimSilence }}</span>
 				</label>
 				<label class="check">
 					<input type="checkbox" v-model="appStore.komorebi.audio.keepMetadata" />
@@ -2152,31 +2310,38 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 			</div>
 		</section>
 
-		<div class="actions" v-if="appStore.komorebi.workflow !== 'ncm'">
-			<button class="secondary" @click="() => { pulseInteraction(); appStore.applyKomorebiNormalPreset('global'); }">{{ tr.actions.setGlobal }}</button>
-			<button class="primary" :disabled="!selectedTaskCount" @click="() => { pulseInteraction(); appStore.applyKomorebiNormalPreset('selected'); }">{{ tr.actions.applySelected }}</button>
-		</div>
-		<div class="actions" v-else>
-			<button class="secondary" @click="() => { pulseInteraction(); appStore.applyKomorebiNcmPreset('global'); }">{{ tr.actions.setGlobal }}</button>
-			<button class="primary" :disabled="!selectedNcmTaskCount" @click="() => { pulseInteraction(); appStore.applyKomorebiNcmPreset('selected'); }">{{ tr.actions.applySelected }}</button>
+		<div class="live-sync-bar">
+			<span class="live-sync-status">
+				{{ (appStore.komorebi.workflow === 'ncm' ? selectedNcmTaskCount : selectedTaskCount) > 0
+					? studioText.liveSync.syncedSelected(appStore.komorebi.workflow === 'ncm' ? selectedNcmTaskCount : selectedTaskCount)
+					: studioText.liveSync.syncedDefault }}
+			</span>
+			<button
+				v-if="totalTaskCount > 1"
+				type="button"
+				class="live-sync-all-btn"
+				@click="() => { pulseInteraction(); appStore.komorebi.workflow === 'ncm' ? appStore.applyKomorebiNcmPreset('all') : appStore.applyKomorebiNormalPreset('all'); }"
+			>
+				{{ studioText.liveSync.applyAllBtn(totalTaskCount) }}
+			</button>
 		</div>
 
 		<KomorebiPreviewLab
 			v-if="showPreviewLab"
-			:task-id="selectedTaskId"
-			:file-path="firstTaskInputPath"
-			:duration-sec="mediaHints.durationSec"
+			:task-id="effectiveVisualTarget.taskId"
+			:file-path="effectiveVisualTarget.filePath"
+			:duration-sec="effectiveVisualTarget.hints.durationSec || mediaHints.durationSec"
 			@close="showPreviewLab = false"
 			@adjust-crf="handlePreviewAdjustCrf"
 		/>
 		<KomorebiVisualEditor
 			v-if="showVisualEditor"
 			:initial-tab="visualEditorTab"
-			:task-id="selectedTaskId"
-			:file-path="firstTaskInputPath"
-			:duration-sec="mediaHints.durationSec"
-			:source-width="mediaHints.videoWidth"
-			:source-height="mediaHints.videoHeight"
+			:task-id="effectiveVisualTarget.taskId"
+			:file-path="effectiveVisualTarget.filePath"
+			:duration-sec="effectiveVisualTarget.hints.durationSec || mediaHints.durationSec"
+			:source-width="effectiveVisualTarget.hints.videoWidth || mediaHints.videoWidth"
+			:source-height="effectiveVisualTarget.hints.videoHeight || mediaHints.videoHeight"
 			@close="showVisualEditor = false"
 			@applied="() => { runAutoCorrectionForCurrentWorkflow(); replayInteractionPulse(); }"
 		/>
@@ -2540,6 +2705,39 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 		&:disabled {
 			opacity: 0.45;
 			box-shadow: none;
+		}
+	}
+	.live-sync-bar {
+		max-width: 1120px;
+		margin: 10px auto 0;
+		padding: 6px 12px;
+		border-radius: 8px;
+		background: hwb(var(--bg99) / 0.72);
+		border: 1px solid hwb(var(--bg90) / 0.55);
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		flex-wrap: wrap;
+		.live-sync-status {
+			font-size: 12px;
+			color: hwb(145deg 15% 42%);
+			font-weight: 500;
+		}
+		.live-sync-all-btn {
+			height: 26px;
+			padding: 0 12px;
+			border-radius: 6px;
+			border: 1px solid hwb(var(--primaryColor) / 0.35);
+			background: hwb(var(--primaryColor) / 0.1);
+			color: hwb(var(--primaryColor));
+			font-size: 12px;
+			font-weight: 600;
+			cursor: pointer;
+			&:hover {
+				background: hwb(var(--primaryColor));
+				color: #fff;
+			}
 		}
 	}
 	.secondary {

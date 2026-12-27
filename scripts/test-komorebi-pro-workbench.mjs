@@ -33,10 +33,25 @@ require.extensions['.ts'] = (module, filename) => {
 
 const {
 	defaultKomorebiVideoPreset,
+	defaultKomorebiAudioPreset,
+	defaultKomorebiRemuxPreset,
 	buildKomorebiVideoParams,
 	buildKomorebiFFmpegArgs,
 } = require(path.join(rootDir, 'src/common/komorebiPresets.ts'));
 const { validateAndFixKomorebiVideoPreset } = require(path.join(rootDir, 'src/common/komorebiValidator.ts'));
+const { diagnoseKomorebiMedia } = require(path.join(rootDir, 'src/common/komorebiDoctor.ts'));
+const { WatchFolderManager } = require(path.join(rootDir, 'src/backend/watchFolderManager.ts'));
+const { FFBoxService } = require(path.join(rootDir, 'src/backend/FFBoxService.ts'));
+const { TaskStatus } = require(path.join(rootDir, 'src/common/types.ts'));
+
+const walkFiles = (dir, exts, out = []) => {
+	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) walkFiles(full, exts, out);
+		else if (exts.some((ext) => entry.name.endsWith(ext))) out.push(full);
+	}
+	return out;
+};
 
 // 1. Static regression check for Screenshot 2 bug (PopupComponent.vue)
 {
@@ -50,7 +65,28 @@ const { validateAndFixKomorebiVideoPreset } = require(path.join(rootDir, 'src/co
 	const simpleSrc = fs.readFileSync(path.join(rootDir, 'src/renderer/src/App/MainFrame/MainArea/ParaBox/KomorebiSimpleWizard.vue'), 'utf8');
 	assert.ok(simpleSrc.includes("applyKomorebiNcmPreset"), 'Simple mode must support NCM workflow via applyKomorebiNcmPreset');
 	assert.ok(simpleSrc.includes("safeSwitchWorkflow"), 'Simple mode must guard cross-workflow switching');
-	console.log('PASS PopupComponent empty-toast fix & Simple Mode NCM workflow guard');
+
+	// Full-repo static guard: ZERO server.bridge / currentServer.bridge references & ZERO nonexistent nodeBridge.openFileDialog calls
+	const vueAndTsFiles = walkFiles(path.join(rootDir, 'src/renderer/src'), ['.vue', '.ts', '.tsx']);
+	for (const f of vueAndTsFiles) {
+		const src = fs.readFileSync(f, 'utf8');
+		assert.equal(/(?:currentServer|server)\??\.bridge\./.test(src), false, `Found forbidden .bridge. call in ${f} — must use .entity.`);
+		assert.equal(/nodeBridge\.openFileDialog\b/.test(src), false, `Found nonexistent nodeBridge.openFileDialog in ${f} — must use showOpenDialog`);
+	}
+
+	// Single Start button guard & experienceMode persistence guard
+	const listAreaSrc = fs.readFileSync(path.join(rootDir, 'src/renderer/src/App/MainFrame/MainArea/ListArea/ListArea.vue'), 'utf8');
+	assert.equal(listAreaSrc.includes('handleToolbarToggleQueue'), false, 'Duplicate start queue button must be removed from ListArea.vue');
+	const paraBoxSrc = fs.readFileSync(path.join(rootDir, 'src/renderer/src/App/MainFrame/MainArea/ParaBox/ParaBox.vue'), 'utf8');
+	assert.ok(paraBoxSrc.includes('applyFrontendSettings(true)'), 'ParaBox must persist experienceMode changes');
+	const eventsSrc = fs.readFileSync(path.join(rootDir, 'src/renderer/src/logic/eventsHandler.tsx'), 'utf8');
+	assert.ok(eventsSrc.includes('cancelPowerCountdown()'), 'New queue start must immediately cancel pending power countdown');
+	const updaterSrc = fs.readFileSync(path.join(rootDir, 'src/main/updater.ts'), 'utf8');
+	assert.ok(updaterSrc.includes('stillDownloaded'), 'Updater re-check must preserve already-downloaded verified installer');
+	const proWbSrc = fs.readFileSync(path.join(rootDir, 'src/renderer/src/App/MainFrame/MainArea/ParaBox/KomorebiProWorkbench.vue'), 'utf8');
+	const recipeBlock = proWbSrc.slice(proWbSrc.indexOf('const applyProRecipe'), proWbSrc.indexOf('const applyColorStandard'));
+	assert.ok(!recipeBlock.includes('Object.assign(appStore.komorebi.video'), 'Pro recipes must replace video preset cleanly without leaving stale crop/fade fields');
+	console.log('PASS static guards (.entity, showOpenDialog, PopupComponent, single Start, experienceMode, power cancel, updater preserve, clean Pro recipes)');
 }
 
 // 2. Pro Workbench auto-correction rules
@@ -78,7 +114,73 @@ const { validateAndFixKomorebiVideoPreset } = require(path.join(rootDir, 'src/co
 	assert.equal(pixFmtHw.preset.hardwareEncoder, 'cpu', '4:4:4 10-bit must auto-fallback to CPU');
 	assert.equal(pixFmtHw.preset.color?.primaries, 'bt709', 'HDR->SDR must sync color primaries to bt709');
 	assert.equal(pixFmtHw.preset.color?.transfer, 'bt709', 'HDR->SDR must sync color transfer to bt709');
-	console.log('PASS Pro Workbench auto-correction rules (Baseline/VBV/CBR/4:4:4/HDR-SDR)');
+
+	// Codec <-> Profile guard + Audio copy + fade-out guard
+	const badProfile = validateAndFixKomorebiVideoPreset({
+		...defaultKomorebiVideoPreset,
+		codec: 'hevc',
+		proCodec: { profile: 'baseline' },
+		audioCodec: 'copy',
+		audioFadeOutSec: 1.5,
+	});
+	assert.equal(badProfile.preset.proCodec?.profile, 'auto', 'HEVC must clear invalid H.264 baseline profile');
+	assert.notEqual(badProfile.preset.audioCodec, 'copy', 'audioFadeOutSec must auto-switch audioCodec away from copy');
+
+	// Media Doctor HDR-active confirmation card
+	const hdrActiveDiag = diagnoseKomorebiMedia({
+		workflow: 'video-compress',
+		hints: { hasVideo: true, hasAudio: true, videoIsHdr: true, videoCodec: 'hevc', videoWidth: 1920, videoHeight: 1080 },
+		videoPreset: { ...defaultKomorebiVideoPreset, codec: 'h264', hdrToSdr: true },
+		audioPreset: defaultKomorebiAudioPreset,
+		remuxPreset: defaultKomorebiRemuxPreset,
+	});
+	assert.ok(hdrActiveDiag.some((d) => d.id === 'hdr-tonemap-active'), 'Doctor must show confirmation card when HDR video is loaded and hdrToSdr is already enabled');
+	console.log('PASS Pro Workbench auto-correction rules (Baseline/VBV/CBR/4:4:4/HDR-SDR/Profile/Copy+FadeOut) & HDR-active Doctor card');
+}
+
+// 2B. WatchFolderManager retry-on-failure + >200 non-media file crowding guard
+{
+	const wfRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'komorebi-wf-fix-'));
+	const watchDir = path.join(wfRoot, 'in');
+	const outDir = path.join(wfRoot, 'out');
+	fs.mkdirSync(watchDir, { recursive: true });
+	fs.mkdirSync(outDir, { recursive: true });
+	try {
+		for (let i = 0; i < 210; i++) {
+			fs.writeFileSync(path.join(watchDir, `aaa_junk_${String(i).padStart(3, '0')}.txt`), 'noise');
+		}
+		const videoFile = path.join(watchDir, 'zzz_clip.mp4');
+		fs.writeFileSync(videoFile, 'fake-mp4-data');
+		let callCount = 0;
+		const mgr = new WatchFolderManager(async () => {
+			callCount++;
+			if (callCount === 1) throw new Error('transient enqueue error');
+		});
+		mgr.setRules([{ id: 'r1', enabled: true, watchDir, outputDir: outDir, workflow: 'video-compress', stableSeconds: 1 }]);
+		const t0 = Date.now();
+		await mgr.scanOnce(t0); // register pending
+		const firstTry = await mgr.scanOnce(t0 + 2000); // fails transiently
+		assert.equal(firstTry.length, 0, 'Failed trigger must not report as triggered');
+		const retryTry = await mgr.scanOnce(t0 + 4000); // retries & succeeds!
+		assert.equal(retryTry.length, 1, 'Transient failure must be retried and video past 210 junk files must be discovered');
+		assert.equal(path.basename(retryTry[0]), 'zzz_clip.mp4');
+		mgr.stop();
+		console.log('PASS WatchFolderManager retry-on-failure & non-media crowding fix');
+	} finally {
+		fs.rmSync(wfRoot, { recursive: true, force: true });
+	}
+}
+
+// 2C. FFBoxService setParameters auto-resets finished/error tasks to idle
+{
+	const svc = new FFBoxService();
+	const dummyParams = buildKomorebiVideoParams(['C:/nonexistent/demo.mp4'], defaultKomorebiVideoPreset);
+	const taskId = await svc.taskAdd('demo', dummyParams);
+	svc.tasklist[taskId].status = TaskStatus.finished;
+	await svc.setParameters([taskId], [buildKomorebiVideoParams(['C:/nonexistent/demo.mp4'], { ...defaultKomorebiVideoPreset, quality: 3 })]);
+	assert.equal(svc.tasklist[taskId].status, TaskStatus.idle, 'Modifying parameters on a finished task must auto-reset it to idle');
+	svc.stopWatchFolders();
+	console.log('PASS FFBoxService setParameters auto-reset finished -> idle');
 }
 
 // 3. Real FFmpeg smoke tests: Multi-box Blur+Mosaic+Solid + Free Watermark + Pro CQP/CBR/eq/lanczos/LUFS
@@ -176,6 +278,62 @@ const { validateAndFixKomorebiVideoPreset } = require(path.join(rootDir, 'src/co
 		assert.equal(rCbr.status, 0, `Pro CBR+yuv422p10le+x265 encode failed: ${rCbr.stderr}`);
 		assert.ok(fs.existsSync(outCbr) && fs.statSync(outCbr).size > 0);
 		console.log('PASS real FFmpeg Pro CBR + VBV + yuv422p10le libx265 (aq-mode=3, no-sao=1)');
+
+		// 3D. Douyin 9:16 + Tiny quality (quality=4) + audioLoudnorm must keep AAC <= 48000 Hz & non-silent!
+		const ffprobePath = path.join(rootDir, 'tools', 'ffprobe.exe');
+		const outDouyin = path.join(tempDir, 'out_douyin_tiny.mp4');
+		const douyinPreset = validateAndFixKomorebiVideoPreset({
+			...defaultKomorebiVideoPreset,
+			scene: 'social',
+			codec: 'h264',
+			container: 'mp4',
+			quality: 4,
+			pixelFormat: '8bit',
+			aspectRatio: '9:16',
+			resolution: 'source',
+			scaleMode: 'crop',
+			audioLoudnorm: true,
+			hardwareEncoder: 'cpu',
+			encodeSpeed: 'fast',
+		}, { sourceWidth: 320, sourceHeight: 180, sourceDurationSec: 2.0 }).preset;
+		const douyinParams = buildKomorebiVideoParams([fixture], douyinPreset);
+		const douyinArgs = buildKomorebiFFmpegArgs(douyinParams, outDouyin, [], true, { hasVideo: true, hasAudio: true, durationSec: 2.0, videoWidth: 320, videoHeight: 180, audioSampleRate: 44100 });
+		assert.ok(douyinArgs.includes('-ar'), 'loudnorm must explicitly emit -ar to avoid 96kHz AAC silent playback');
+		const rDouyin = spawnSync(ffmpegPath, douyinArgs, { encoding: 'utf8', windowsHide: true });
+		assert.equal(rDouyin.status, 0, `Douyin tiny + loudnorm encode failed: ${rDouyin.stderr}`);
+		const probeAudio = spawnSync(ffprobePath, ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name,sample_rate', '-of', 'default=nw=1', outDouyin], { encoding: 'utf8', windowsHide: true });
+		assert.equal(probeAudio.status, 0);
+		assert.ok(probeAudio.stdout.includes('codec_name=aac'), `Expected AAC audio, got: ${probeAudio.stdout}`);
+		const srMatch = probeAudio.stdout.match(/sample_rate=(\d+)/);
+		assert.ok(srMatch && Number(srMatch[1]) <= 48000, `AAC sample_rate must be <= 48000 Hz (got ${srMatch?.[1]})`);
+		console.log(`PASS real FFmpeg Douyin 9:16 + Tiny + loudnorm preserves AAC @ ${srMatch[1]} Hz (no 96kHz silent bug)`);
+
+		// 3E. Source-space privacy masks + Crop + Rotate 90 + Scale (bot-caught offset/crash regression)
+		const outMaskTransform = path.join(tempDir, 'out_mask_crop_rotate_scale.mp4');
+		const maskTransformPreset = validateAndFixKomorebiVideoPreset({
+			...defaultKomorebiVideoPreset,
+			codec: 'h264',
+			container: 'mp4',
+			hardwareEncoder: 'cpu',
+			encodeSpeed: 'fast',
+			// Box at x=200,y=100,w=100,h=60 fits 320x180 source, would crash if applied AFTER crop 240x160 / rotate 90 / scale 120p!
+			privacyBoxes: [
+				{ x: 200, y: 100, width: 100, height: 60, style: 'mosaic', strength: 6 },
+				{ x: 20, y: 20, width: 80, height: 48, style: 'blur', strength: 5 },
+				{ x: 120, y: 80, width: 60, height: 40, style: 'solid', strength: 5 },
+			],
+			cropRect: { x: 40, y: 10, width: 240, height: 160 },
+			rotate: '90',
+			resolution: '120p',
+		}, { sourceWidth: 320, sourceHeight: 180 }).preset;
+		const mtParams = buildKomorebiVideoParams([fixture], maskTransformPreset);
+		const mtArgs = buildKomorebiFFmpegArgs(mtParams, outMaskTransform, [], true, { hasVideo: true, hasAudio: true, durationSec: 2.0, videoWidth: 320, videoHeight: 180 });
+		const fcStr = mtArgs[mtArgs.indexOf('-filter_complex') + 1] || '';
+		assert.ok(fcStr.indexOf('overlay=200:100') < fcStr.indexOf('transpose=1'), 'Privacy masks must run in source coordinates BEFORE crop/rotate/scale');
+		const rMt = spawnSync(ffmpegPath, mtArgs, { encoding: 'utf8', windowsHide: true });
+		assert.equal(rMt.status, 0, `Privacy mask + crop + rotate + scale encode failed: ${rMt.stderr}`);
+		assert.ok(fs.existsSync(outMaskTransform) && fs.statSync(outMaskTransform).size > 0);
+		console.log('PASS real FFmpeg source-space Privacy Masks + Crop + Rotate 90° + Scale');
 	} finally {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	}

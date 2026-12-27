@@ -94,7 +94,7 @@ const experienceModes = computed<{ value: KomorebiExperienceMode; label: string;
 					type="button"
 					:title="m.tip"
 					:class="{ active: appStore.frontendSettings.experienceMode === m.value }"
-					@click="appStore.frontendSettings.experienceMode = m.value"
+					@click="() => { appStore.frontendSettings.experienceMode = m.value; appStore.applyFrontendSettings(true); }"
 				>{{ m.label }}</button>
 			</div>
 		</div>

@@ -100,6 +100,7 @@ export interface KomorebiStudioI18n {
 		enabled: string;
 		remove: string;
 		choose: string;
+		saveRules: string;
 		sameDirError: string;
 		saved: string;
 		empty: string;
@@ -147,6 +148,9 @@ export interface KomorebiStudioI18n {
 		colorCinema: string;
 		colorVivid: string;
 		noVideoDemo: string;
+		loadingFrame: string;
+		frameError: string;
+		retryFrame: string;
 		applyBtn: string;
 		cancelBtn: string;
 	};
@@ -217,6 +221,11 @@ export interface KomorebiStudioI18n {
 		openStudioBtn: string;
 		openProBtn: string;
 	};
+	liveSync: {
+		syncedSelected: (count: number) => string;
+		syncedDefault: string;
+		applyAllBtn: (count: number) => string;
+	};
 }
 
 const zhCN: KomorebiStudioI18n = {
@@ -233,6 +242,8 @@ const zhCN: KomorebiStudioI18n = {
 		items: {
 			hdrWashoutTitle: '检测到 HDR 高动态范围视频，直接压 8-bit 可能发灰泛白',
 			hdrWashoutDetail: '当前目标会输出普通 SDR 8-bit 画面，若不经过色调映射，HDR 色彩在普通屏幕上会显得灰暗失真。',
+			hdrActiveTitle: '已检测到 HDR 视频 · 当前已开启 HDR→SDR 色调映射',
+			hdrActiveDetail: '压制时将自动做 Hable 色调映射防止普通屏幕发灰；若你的播放设备支持 HDR，也可一键改保留 10-bit HDR。',
 			hdrWashoutLearn: 'HDR 视频采用 PQ(SMPTE2084) 或 HLG 亮度曲线与 BT.2020 广色域。普通 8-bit 播放器按 BT.709 解读时会丢失高光与饱和度，开启 HDR→SDR（Hable 色调映射）即可自然还原色彩；若设备支持 HDR，也可选 10-bit HEVC 原样保留。',
 			interlacedTitle: '检测到隔行扫描视频，直接压制可能出现横纹拉丝',
 			interlacedDetail: '源视频为电视/录像机常见的隔行场（TFF/BFF），建议开启去隔行（bwdif）消除运动锯齿。',
@@ -261,6 +272,7 @@ const zhCN: KomorebiStudioI18n = {
 		},
 		actions: {
 			enableHdrToSdr: '一键开启 HDR→SDR',
+			disableHdrToSdr: '关闭色调映射',
 			keepHdrHevc10: '保留 HDR（10-bit HEVC）',
 			enableDeinterlace: '一键开启去隔行',
 			lockSourceResolution: '锁定源分辨率',
@@ -392,6 +404,7 @@ const zhCN: KomorebiStudioI18n = {
 		enabled: '启用',
 		remove: '删除',
 		choose: '选择',
+		saveRules: '保存规则',
 		sameDirError: '安全拦截：输出目录不能与监控源目录相同或互为子目录（防死循环）',
 		saved: '监控文件夹规则已保存并生效',
 		empty: '尚未配置监控文件夹规则',
@@ -438,7 +451,10 @@ const zhCN: KomorebiStudioI18n = {
 		colorReset: '还原默认色彩',
 		colorCinema: '🎞️ 电影感',
 		colorVivid: '✨ 通透鲜艳',
-		noVideoDemo: '当前未选中视频，正在演示 16:9 画布（选中本地视频即可直接加载真实画面帧）',
+		noVideoDemo: '当前列表暂无本地视频，正在演示 16:9 画布（拖入视频即可加载真实画面帧）',
+		loadingFrame: '正在抽取当前视频真实画面帧…',
+		frameError: '画面帧抽取失败',
+		retryFrame: '重试加载画面',
 		applyBtn: '✓ 应用到当前预设',
 		cancelBtn: '取消',
 	},
@@ -509,6 +525,11 @@ const zhCN: KomorebiStudioI18n = {
 		openStudioBtn: '想调更多选项？切至进阶工坊 →',
 		openProBtn: '切至专业工作台 →',
 	},
+	liveSync: {
+		syncedSelected: (count) => `● 修改已实时生效至选中的 ${count} 个任务（同时记为新任务默认参数）`,
+		syncedDefault: '● 参数修改将自动保存，拖入新文件后直接生效',
+		applyAllBtn: (count) => `同步当前参数到全部 ${count} 个任务`,
+	},
 };
 
 const enUS: KomorebiStudioI18n = {
@@ -525,6 +546,8 @@ const enUS: KomorebiStudioI18n = {
 		items: {
 			hdrWashoutTitle: 'HDR video detected — encoding to 8-bit SDR may look washed out',
 			hdrWashoutDetail: 'Your current target outputs standard 8-bit SDR. Without tone-mapping, HDR footage looks gray and desaturated.',
+			hdrActiveTitle: 'HDR video detected — HDR→SDR tone-mapping is active',
+			hdrActiveDetail: 'Hable tone-mapping will automatically preserve natural SDR colors, or switch to 10-bit HEVC to keep HDR.',
 			hdrWashoutLearn: 'HDR footage uses PQ (SMPTE2084) or HLG transfer with BT.2020 wide color gamut. Enabling HDR→SDR (Hable tone-mapping) restores natural colors for SDR screens, or choose 10-bit HEVC to preserve HDR.',
 			interlacedTitle: 'Interlaced video detected — may cause combing artifacts',
 			interlacedDetail: 'The source uses interlaced fields (TFF/BFF). Enabling bwdif deinterlacing removes motion combing.',
@@ -553,6 +576,7 @@ const enUS: KomorebiStudioI18n = {
 		},
 		actions: {
 			enableHdrToSdr: 'Enable HDR→SDR',
+			disableHdrToSdr: 'Disable Tone-Map',
 			keepHdrHevc10: 'Keep HDR (10-bit HEVC)',
 			enableDeinterlace: 'Enable Deinterlace',
 			lockSourceResolution: 'Keep Source Resolution',
@@ -684,6 +708,7 @@ const enUS: KomorebiStudioI18n = {
 		enabled: 'Enabled',
 		remove: 'Remove',
 		choose: 'Browse',
+		saveRules: 'Save Rules',
 		sameDirError: 'Blocked: Output folder cannot equal or nest inside Watch folder (loop prevention)',
 		saved: 'Watch folder rules saved',
 		empty: 'No watch folders configured yet',
@@ -730,7 +755,10 @@ const enUS: KomorebiStudioI18n = {
 		colorReset: 'Reset Color',
 		colorCinema: '🎞️ Cinematic',
 		colorVivid: '✨ Vivid',
-		noVideoDemo: 'No video selected — previewing 16:9 canvas (select a local video to load real frames)',
+		noVideoDemo: 'No local video in queue — previewing 16:9 canvas (drop a video to load real frames)',
+		loadingFrame: 'Extracting real video frame…',
+		frameError: 'Failed to load video frame',
+		retryFrame: 'Retry Frame',
 		applyBtn: '✓ Apply to Preset',
 		cancelBtn: 'Cancel',
 	},
@@ -801,6 +829,11 @@ const enUS: KomorebiStudioI18n = {
 		openStudioBtn: 'Need more options? Open Studio →',
 		openProBtn: 'Open Pro Workbench →',
 	},
+	liveSync: {
+		syncedSelected: (count) => `● Changes apply live to ${count} selected task(s) and save as default`,
+		syncedDefault: '● Changes auto-save as default for newly added files',
+		applyAllBtn: (count) => `Sync to All ${count} Tasks`,
+	},
 };
 
 const jaJP: KomorebiStudioI18n = {
@@ -817,6 +850,8 @@ const jaJP: KomorebiStudioI18n = {
 		items: {
 			hdrWashoutTitle: 'HDR 映像を検出 — 8-bit 出力だと色が白っぽくなる可能性があります',
 			hdrWashoutDetail: '現在の出力は標準 SDR 8-bit です。トーンマッピング無しだと HDR 映像がくすんで見えます。',
+			hdrActiveTitle: 'HDR 映像を検出 — HDR→SDR トーンマッピング有効中',
+			hdrActiveDetail: '標準画面でも自然な色味になるよう自動補正されます。HDR のまま残したい場合は 10-bit HEVC へ切替可能です。',
 			hdrWashoutLearn: 'HDR は PQ/HLG と BT.2020 色域を使用します。HDR→SDR（Hable）を有効にするか、10-bit HEVC で HDR を保持してください。',
 			interlacedTitle: 'インターレース映像を検出 — 縞模様（コーミング）が出る恐れがあります',
 			interlacedDetail: 'ソースがインターレース（TFF/BFF）です。bwdif インターレース解除を有効にすると滑らかになります。',
@@ -845,6 +880,7 @@ const jaJP: KomorebiStudioI18n = {
 		},
 		actions: {
 			enableHdrToSdr: 'HDR→SDR を有効化',
+			disableHdrToSdr: 'トーンマップをオフ',
 			keepHdrHevc10: 'HDR を保持 (10-bit HEVC)',
 			enableDeinterlace: 'インターレース解除',
 			lockSourceResolution: '元の解像度を維持',
@@ -976,6 +1012,7 @@ const jaJP: KomorebiStudioI18n = {
 		enabled: '有効',
 		remove: '削除',
 		choose: '選択',
+		saveRules: 'ルールを保存',
 		sameDirError: '安全ブロック：出力フォルダは監視フォルダと同一または親子関係にできません',
 		saved: '監視ルールを保存しました',
 		empty: '監視フォルダはまだ設定されていません',
@@ -1022,7 +1059,10 @@ const jaJP: KomorebiStudioI18n = {
 		colorReset: '色調リセット',
 		colorCinema: '🎞️ シネマ風',
 		colorVivid: '✨ 鮮やか',
-		noVideoDemo: '動画未選択のため 16:9 デモキャンバスを表示中（ローカル動画選択で実フレーム表示）',
+		noVideoDemo: 'キューに動画がないため 16:9 デモを表示中（動画を追加すると実フレームが表示されます）',
+		loadingFrame: '動画フレームを読み込み中…',
+		frameError: 'フレームの抽出に失敗しました',
+		retryFrame: '再読み込み',
 		applyBtn: '✓ 設定へ反映',
 		cancelBtn: 'キャンセル',
 	},
@@ -1092,6 +1132,11 @@ const jaJP: KomorebiStudioI18n = {
 		visualTrimBtn: '🎞️ 範囲カット',
 		openStudioBtn: '詳細設定へ（スタジオ）→',
 		openProBtn: 'プロワークベンチへ →',
+	},
+	liveSync: {
+		syncedSelected: (count) => `● 変更は選択中の ${count} タスクへ即座に反映され、デフォルト設定として保存されます`,
+		syncedDefault: '● 設定変更は自動保存され、新規追加ファイルにすぐ適用されます',
+		applyAllBtn: (count) => `全 ${count} タスクへ一括同期`,
 	},
 };
 

@@ -89,7 +89,7 @@ const watchSaving = ref(false);
 
 const loadWatchFolders = async () => {
 	try {
-		const res = await appStore.currentServer?.bridge.getWatchFolders();
+		const res = await appStore.currentServer?.entity.getWatchFolders();
 		if (Array.isArray(res?.rules)) {
 			watchRules.value = res.rules;
 		}
@@ -109,7 +109,7 @@ const addWatchRule = () => {
 };
 
 const pickWatchDir = async (rule: UiWatchRule, field: 'watchDir' | 'outputDir') => {
-	const picked = await nodeBridge.openFileDialog({ properties: ['openDirectory'] });
+	const picked = await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
 	if (picked?.[0]) {
 		rule[field] = picked[0];
 	}
@@ -117,7 +117,7 @@ const pickWatchDir = async (rule: UiWatchRule, field: 'watchDir' | 'outputDir') 
 
 const saveWatchRules = async () => {
 	const server = appStore.currentServer;
-	if (!server || watchSaving.value) return;
+	if (!server?.entity || watchSaving.value) return;
 	watchSaving.value = true;
 	try {
 		const payload = watchRules.value.map((r) => {
@@ -127,7 +127,7 @@ const saveWatchRules = async () => {
 				videoPreset: matchedProfile ? matchedProfile.preset : appStore.komorebi.video,
 			};
 		});
-		const res = await server.bridge.setWatchFolders(payload);
+		const res = await server.entity.setWatchFolders(payload);
 		watchRules.value = res.rules || payload;
 		Popup({ message: wfText.value.saved, level: 1 });
 	} catch (err: any) {
@@ -243,7 +243,7 @@ onMounted(() => {
 				</div>
 				<div class="updateRow">
 					<button type="button" class="updateBtn" :disabled="watchRules.length >= 5" @click="addWatchRule">{{ wfText.addRule }}</button>
-					<button v-if="watchRules.length" type="button" class="updateBtn" :disabled="watchSaving" @click="saveWatchRules">✓</button>
+					<button v-if="watchRules.length" type="button" class="updateBtn" :disabled="watchSaving" @click="saveWatchRules">{{ wfText.saveRules }}</button>
 				</div>
 			</div>
 		</div>

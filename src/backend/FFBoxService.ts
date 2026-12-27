@@ -11,12 +11,16 @@ import { ServiceTask, TaskStatus, OutputParams, FFBoxServiceEvent, Notification,
 import i11n from '@common/i11n/i11n';
 import { genTaskOutputFiles, getFFmpegParaArray } from '@common/getFFmpegParaArray';
 import {
+	buildKomorebiAudioParams,
 	buildKomorebiFFmpegArgs,
 	buildKomorebiRemuxFallbackParams,
+	buildKomorebiRemuxParams,
 	buildKomorebiVideoParams,
 	buildNcmDumpArgs,
 	clearKomorebiCpuFallbackState,
 	clearKomorebiRemuxFallbackState,
+	defaultKomorebiAudioPreset,
+	defaultKomorebiRemuxPreset,
 	defaultKomorebiVideoPreset,
 	getKomorebiMediaHints,
 	isKomorebiHardwareEncoderName,
@@ -97,6 +101,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 	private ffmpegInitRetryCount = 0;
 	private availableHardwareEncoders: string[] = [];
 	private hardwareProbePromise: Promise<void> | null = null;
+	private lastAutoHardwareReprobeAt = 0;
 	private readyPromise: Promise<void> = Promise.resolve();
 	private startingTaskIds: Set<number> = new Set();
 	private fallbackRetryTimers: Map<number, ReturnType<typeof setTimeout>> = new Map();
@@ -127,7 +132,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		return compiled;
 	}
 
-	private probeSingleHardwareEncoder(encoderName: string, timeoutMs = 3500): Promise<boolean> {
+	private probeSingleHardwareEncoder(encoderName: string, timeoutMs = 5000): Promise<boolean> {
 		return new Promise((resolve) => {
 			if (!this.ffmpegPath) {
 				resolve(false);
@@ -188,10 +193,19 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				}
 				return;
 			}
-			const results = await Promise.all(candidates.map(async (name) => ({
-				name,
-				ok: await this.probeSingleHardwareEncoder(name),
-			})));
+			// 限制探针并发为 2，防止消费级显卡（NVENC 会话上限/冷启动）同时拉起 9 路 FFmpeg 导致整批误判不可用
+			const results: Array<{ name: string; ok: boolean }> = [];
+			const concurrency = 2;
+			let cursor = 0;
+			const workers = Array.from({ length: Math.min(concurrency, candidates.length) }, async () => {
+				while (cursor < candidates.length) {
+					const idx = cursor++;
+					const name = candidates[idx];
+					const ok = await this.probeSingleHardwareEncoder(name);
+					results[idx] = { name, ok };
+				}
+			});
+			await Promise.all(workers);
 			if (!isCurrent()) {
 				return;
 			}
@@ -994,7 +1008,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		return getFFmpegParaArray({ outputParams: task.after, overrideFilePaths: task.outputFiles });
 	}
 
-	private buildRemoteTaskFFmpegArgs(task: ServiceTask, forceCpu = false): string[] {
+	private buildRemoteTaskFFmpegArgs(task: ServiceTask, forceCpu = false, twoPassStage?: { pass: 1 | 2; logFilePrefix: string }): string[] {
 		const remoteOutputFiles = task.outputFiles.map((fileBaseName) => `${os.tmpdir()}/FFBoxDownloadCache/${fileBaseName}`);
 		const outputFile = remoteOutputFiles[0];
 		if (outputFile && task.after.extra?.komorebiWorkflow) {
@@ -1007,6 +1021,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				forceCpu,
 				mediaHints,
 				`${os.tmpdir()}/FFBoxUploadCache`,
+				twoPassStage ? { twoPassStage } : undefined,
 			);
 			if (args) {
 				return this.applyKomorebiThreadLimit(args, task);
@@ -1153,15 +1168,40 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		super();
 		log.info('正在初始化 FFBox 服务。');
 		this.watchFolderManager = new WatchFolderManager(async (filePath, rule) => {
-			const preset: KomorebiVideoPreset = {
-				...defaultKomorebiVideoPreset,
-				...(rule.videoPreset || {}),
-				outputDir: rule.outputDir,
-			};
-			const taskParams = buildKomorebiVideoParams([filePath], preset);
+			let taskParams: OutputParams;
+			if (rule.workflow === 'audio-convert') {
+				taskParams = buildKomorebiAudioParams([filePath], {
+					...defaultKomorebiAudioPreset,
+					...(rule.audioPreset || {}),
+					outputDir: rule.outputDir,
+				});
+			} else if (rule.workflow === 'remux') {
+				taskParams = buildKomorebiRemuxParams([filePath], {
+					...defaultKomorebiRemuxPreset,
+					...(rule.remuxPreset || {}),
+					outputDir: rule.outputDir,
+				});
+			} else {
+				const preset: KomorebiVideoPreset = {
+					...defaultKomorebiVideoPreset,
+					...(rule.videoPreset || {}),
+					outputDir: rule.outputDir,
+				};
+				taskParams = buildKomorebiVideoParams([filePath], preset);
+			}
 			const taskId = await this.taskAdd(path.basename(filePath), taskParams);
 			await this.taskReady(taskId);
-			await this.queueStart();
+			// 仅启动当前监控入队的任务，不调用全局 queueStart()，避免误把用户手动暂停的旧任务重新排队恢复
+			if (this.workingStatus === WorkingStatus.idle) {
+				this.workingStatus = WorkingStatus.running;
+				const runningCount = this.queueAssign();
+				if (runningCount) {
+					this.emit('workingStatusUpdate', { value: 'start' });
+					webhookManager.triggerGlobalEvent('queue.started', { timestamp: Date.now() });
+				}
+			} else {
+				this.queueAssign();
+			}
 			this.setNotification(taskId, `监控文件夹自动入队：${path.basename(filePath)}`, NotificationLevel.info);
 		});
 		this.readyPromise = new Promise<void>((resolve) => {
@@ -1208,7 +1248,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		await this.initNcmdump();
 
 		this.preserveUnfinishedTasks = await localConfig.get('service.preserveUnfinishedTasks') === false ? false : true;
-		const lastStatusTasks = await localConfig.get('lastStatus.tasks') as { taskName: string; after: OutputParams; }[];
+		const lastStatusTasks = await localConfig.get('lastStatus.tasks') as Array<{ kind?: 'ffmpeg' | 'ncm'; taskName: string; after?: OutputParams; ncm?: NcmTaskParams; }>;
 		if (this.preserveUnfinishedTasks) {
 			try {
 				if (lastStatusTasks.length) {
@@ -1216,7 +1256,11 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				}
 				log.info(`正在恢复上次退出时未完成的 ${lastStatusTasks.length} 个任务`);
 				for (const task of lastStatusTasks) {
-					this.taskAdd(task.taskName, task.after);
+					if (task.kind === 'ncm' && task.ncm) {
+						await this.taskAddNcm(task.ncm);
+					} else if (task.after) {
+						await this.taskAdd(task.taskName, task.after);
+					}
 				}
 				await localConfig.set('lastStatus.tasks', []);
 			} catch (error) {}
@@ -1645,6 +1689,11 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				targetFormat: params.targetFormat || 'auto',
 				qualityMode: params.qualityMode || 'copy',
 			};
+			if (task.status === TaskStatus.finished || task.status === TaskStatus.error) {
+				task.status = TaskStatus.idle;
+				task.errorInfo = [];
+				task.progressLog = { time: [], frame: [], size: [], lastStarted: 0, elapsed: 0, lastPaused: 0 };
+			}
 			task.paraArray = [this.ncmdumpPath || 'ncmdump', ...buildNcmDumpArgs(task.ncm)];
 			this.emitTaskUpdate(id, task);
 		}
@@ -1769,6 +1818,21 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			if (fileExists) {
 				return;
 			}
+			// 若已有同内容（同 fileHash）不同文件名的已合并文件，直接复用拷贝，避免并发共享分片被前序清理导致失败
+			try {
+				const existingEntries = await fsPromise.readdir(uploadDir);
+				const hashSuffix = `⬝${fileHash}`;
+				const siblingName = existingEntries.find((name) => name.endsWith(hashSuffix) && !name.includes('.merging.'));
+				if (siblingName) {
+					const siblingPath = resolveSafeUploadPath(siblingName, uploadDir);
+					if (siblingPath && siblingPath !== destPath) {
+						const tempCopy = `${destPath}.merging.${crypto.randomUUID()}`;
+						await fsPromise.copyFile(siblingPath, tempCopy);
+						await fsPromise.rename(tempCopy, destPath);
+						return;
+					}
+				}
+			} catch {}
 			const tempPath = `${destPath}.merging.${crypto.randomUUID()}`;
 			const writeStream = fs.createWriteStream(tempPath);
 			try {
@@ -2087,16 +2151,33 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		});
 		if (!options?.preserveCmdLog) {
 			this.setCmdText(id, '', false);
+			// 全新手动启动时清理历史 GPU/转封装回退残留标记，避免偶发失败永久污染该任务
+			clearKomorebiCpuFallbackState(task.after);
+			clearKomorebiRemuxFallbackState(task.after);
+			if (task.after.extra) {
+				delete task.after.extra.komorebiAmvSilentAudioFallback;
+			}
 		}
 		if (task.kind === 'ncm') {
 			this.startingTaskIds.delete(id);
 			void this.startNcmTask(id, task);
 			return;
 		}
+		const requestedHwVendor = task.after.extra?.komorebiPreset?.hardwareEncoder || 'auto';
+		if (
+			!this.hardwareProbePromise
+			&& this.ffmpegInfo.hardwareProbed
+			&& this.availableHardwareEncoders.length === 0
+			&& requestedHwVendor !== 'cpu'
+			&& Date.now() - this.lastAutoHardwareReprobeAt > 60_000
+		) {
+			this.lastAutoHardwareReprobeAt = Date.now();
+			void this.probeHardwareEncoders(this.ffmpegScanToken);
+		}
 		if (this.hardwareProbePromise) {
 			await Promise.race([
 				this.hardwareProbePromise.catch(() => {}),
-				new Promise((resolve) => setTimeout(resolve, 3500)),
+				new Promise((resolve) => setTimeout(resolve, 4500)),
 			]);
 		}
 		await this.waitForKomorebiMetadata(id, task);
@@ -2110,7 +2191,13 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		let newFFmpeg: FFmpeg;
 		if (task.remoteTask) {
 			await fsPromise.mkdir(path.join(os.tmpdir(), 'FFBoxDownloadCache'), { recursive: true }).catch(() => {});
-			const remoteArgs = this.buildRemoteTaskFFmpegArgs(task, !!task.after.extra?.komorebiCpuFallbackTried);
+			const twoPassStage = this.prepareCpuTwoPassIfNeeded(id, task, !!task.after.extra?.komorebiCpuFallbackTried);
+			if (twoPassStage?.pass === 1) {
+				this.setCmdText(id, '\n[Komorebi 2-Pass] Stage 1/2: Analyzing scene complexity...\n', true);
+			} else if (twoPassStage?.pass === 2) {
+				this.setCmdText(id, '\n[Komorebi 2-Pass] Stage 2/2: Encoding final video with optimal bitrate distribution...\n', true);
+			}
+			const remoteArgs = this.buildRemoteTaskFFmpegArgs(task, !!task.after.extra?.komorebiCpuFallbackTried, twoPassStage);
 			task.paraArray = remoteArgs;
 			newFFmpeg = new FFmpeg(
 				this.ffmpegPath,
@@ -2889,16 +2976,24 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		if (!this.preserveUnfinishedTasks) {
 			return;
 		}
-		const tasks: { taskName: string; after: OutputParams; }[] = [];
+		const tasks: Array<{ kind?: 'ffmpeg' | 'ncm'; taskName: string; after?: OutputParams; ncm?: NcmTaskParams; }> = [];
 		for (const [id, task] of Object.entries(this.tasklist)) {
-			// 未开始或者排队的任务不需要存储
+			// 未开始或者已结束的任务不需要存储
 			if ([TaskStatus.initializing, TaskStatus.idle, TaskStatus.finished, TaskStatus.error].includes(task.status) || id === '-1') {
 				continue;
 			}
 			if (task.kind === 'ncm') {
+				if (task.ncm) {
+					tasks.push({
+						kind: 'ncm',
+						taskName: task.taskName,
+						ncm: task.ncm,
+					});
+				}
 				continue;
 			}
 			tasks.push({
+				kind: 'ffmpeg',
 				taskName: task.taskName,
 				after: task.after,
 			});
@@ -2916,22 +3011,52 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 	 * 如果安排完成后【正在运行】的任务数量依然为 0，说明所有任务均已处理完毕，workingStatus 进入 idle 状态
 	 * @returns 当前正在运行的任务数
 	 */
+	private isTaskHardwareEncoded(task: ServiceTask): boolean {
+		if (!task || task.kind === 'ncm') return false;
+		if (task.after?.extra?.komorebiCpuFallbackTried) return false;
+		const active = task.after?.extra?.komorebiActiveEncoder;
+		if (isKomorebiHardwareEncoderName(active)) return true;
+		return Array.isArray(task.paraArray) && task.paraArray.some((arg) => isKomorebiHardwareEncoderName(arg));
+	}
+
 	private queueAssign(dontStop?: boolean): number {
 		if (this.workingStatus === WorkingStatus.running) {
-			let runningCount = Object.values(this.tasklist).reduce((prev, curr) => curr.status === TaskStatus.running ? prev + 1 : prev, 0);
+			const MAX_CONCURRENT_GPU_ENCODES = 2;
+			let runningCount = 0;
+			let activeGpuCount = 0;
+			for (const curr of Object.values(this.tasklist)) {
+				if (curr?.status === TaskStatus.running) {
+					runningCount++;
+					if (this.isTaskHardwareEncoded(curr)) {
+						activeGpuCount++;
+					}
+				}
+			}
 			const maxThreads = Math.max(1, this.maxThreads);
 			for (const [id, task] of Object.entries(this.tasklist)) {
 				if (runningCount >= maxThreads || id === '-1') {
 					break;
 				}
 				if (task.status === TaskStatus.idle_queued) {
+					const wantsGpu = this.isTaskHardwareEncoded(task);
+					if (wantsGpu && activeGpuCount >= MAX_CONCURRENT_GPU_ENCODES && runningCount > 0) {
+						continue;
+					}
 					this.taskStart(+id);
 					runningCount++;
+					if (wantsGpu) activeGpuCount++;
 				}
 				if (task.status === TaskStatus.paused_queued) {
+					const wantsGpu = this.isTaskHardwareEncoded(task);
+					if (wantsGpu && activeGpuCount >= MAX_CONCURRENT_GPU_ENCODES && runningCount > 0) {
+						continue;
+					}
 					this.taskResume(+id);
 					// @ts-ignore
-					if (task.status === TaskStatus.running) runningCount++;
+					if (task.status === TaskStatus.running) {
+						runningCount++;
+						if (wantsGpu) activeGpuCount++;
+					}
 				}
 			}
 			if (!dontStop && runningCount === 0) {
@@ -3028,6 +3153,13 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			clearKomorebiCpuFallbackState(param);
 			clearKomorebiRemuxFallbackState(param);
 			task.after = replaceOutputParams(param, task.after, true);
+			// 对已完成或出错的任务修改参数后，自动复位为待开始状态，用户可直接点击「开始」重压
+			if (task.status === TaskStatus.finished || task.status === TaskStatus.error) {
+				task.status = TaskStatus.idle;
+				task.errorInfo = [];
+				task.progressLog = { time: [], frame: [], size: [], lastStarted: 0, elapsed: 0, lastPaused: 0 };
+				this.progressOutputSizeProbe.delete(id);
+			}
 			if (task.remoteTask) {
 				// 如果修改了输出格式，需要重新计算 outputFile
 				task.outputFiles = genTaskOutputFiles(task.after, ``);

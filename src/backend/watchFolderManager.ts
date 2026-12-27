@@ -2,7 +2,7 @@ import fs from 'fs';
 import fsPromise from 'fs/promises';
 import path from 'path';
 import { isKomorebiDroppablePath } from '@common/mediaExtensions';
-import type { KomorebiVideoPreset, KomorebiWorkflow } from '@common/komorebiPresets';
+import type { KomorebiAudioPreset, KomorebiRemuxPreset, KomorebiVideoPreset, KomorebiWorkflow } from '@common/komorebiPresets';
 
 export interface WatchFolderRule {
 	id: string;
@@ -12,6 +12,8 @@ export interface WatchFolderRule {
 	workflow: KomorebiWorkflow;
 	profileName?: string;
 	videoPreset?: Partial<KomorebiVideoPreset>;
+	audioPreset?: Partial<KomorebiAudioPreset>;
+	remuxPreset?: Partial<KomorebiRemuxPreset>;
 	recursive?: boolean;
 	stableSeconds?: number;
 }
@@ -67,6 +69,8 @@ export class WatchFolderManager {
 	private scanning = false;
 	private pending: Map<string, PendingEntry> = new Map();
 	private processedFingerprints: Set<string> = new Set();
+	private inFlightFingerprints: Set<string> = new Set();
+	private failedAttempts: Map<string, number> = new Map();
 	private onTrigger: (filePath: string, rule: WatchFolderRule) => Promise<void>;
 
 	constructor(onTrigger: (filePath: string, rule: WatchFolderRule) => Promise<void>) {
@@ -88,6 +92,8 @@ export class WatchFolderManager {
 				workflow: (['video-compress', 'audio-convert', 'remux'].includes(raw.workflow) ? raw.workflow : 'video-compress') as KomorebiWorkflow,
 				profileName: raw.profileName,
 				videoPreset: raw.videoPreset,
+				audioPreset: raw.audioPreset,
+				remuxPreset: raw.remuxPreset,
 				recursive: Boolean(raw.recursive),
 				stableSeconds: Math.max(1, Math.min(30, Number(raw.stableSeconds) || 3)),
 			};
@@ -155,11 +161,10 @@ export class WatchFolderManager {
 				if (!rule.enabled) continue;
 				const check = validateWatchFolderRule(rule);
 				if (!check.valid) continue;
-				const files = await this.listCandidateFiles(rule.watchDir, Boolean(rule.recursive));
+				const files = await this.listCandidateFiles(rule.watchDir, rule.workflow, Boolean(rule.recursive));
 				const stableMs = Math.max(1000, (rule.stableSeconds || 3) * 1000);
 
 				for (const fullPath of files) {
-					if (!isKomorebiDroppablePath(rule.workflow, fullPath)) continue;
 					let st: fs.Stats;
 					try {
 						st = await fsPromise.stat(fullPath);
@@ -171,7 +176,11 @@ export class WatchFolderManager {
 					const key = `${rule.id}::${normalizeWinPath(fullPath)}`;
 					seenNow.add(key);
 					const fp = this.makeFingerprint(fullPath, st.size, st.mtimeMs);
-					if (this.processedFingerprints.has(fp)) {
+					if (this.processedFingerprints.has(fp) || this.inFlightFingerprints.has(fp)) {
+						this.pending.delete(key);
+						continue;
+					}
+					if ((this.failedAttempts.get(fp) || 0) >= 3) {
 						this.pending.delete(key);
 						continue;
 					}
@@ -180,16 +189,23 @@ export class WatchFolderManager {
 					if (!prev || prev.size !== st.size || prev.mtimeMs !== st.mtimeMs) {
 						this.pending.set(key, { size: st.size, mtimeMs: st.mtimeMs, stableSince: now });
 					} else if (now - prev.stableSince >= stableMs) {
-						this.pending.delete(key);
-						this.processedFingerprints.add(fp);
-						if (this.processedFingerprints.size > 5000) {
-							const first = this.processedFingerprints.values().next().value;
-							if (first) this.processedFingerprints.delete(first);
-						}
+						this.inFlightFingerprints.add(fp);
 						try {
 							await this.onTrigger(fullPath, rule);
+							this.pending.delete(key);
+							this.failedAttempts.delete(fp);
+							this.processedFingerprints.add(fp);
+							if (this.processedFingerprints.size > 5000) {
+								const first = this.processedFingerprints.values().next().value;
+								if (first) this.processedFingerprints.delete(first);
+							}
 							triggered.push(fullPath);
-						} catch {}
+						} catch {
+							// Keep eligible for automatic retry on subsequent scan ticks (up to 3 attempts)
+							this.failedAttempts.set(fp, (this.failedAttempts.get(fp) || 0) + 1);
+						} finally {
+							this.inFlightFingerprints.delete(fp);
+						}
 					}
 				}
 			}
@@ -205,18 +221,20 @@ export class WatchFolderManager {
 		return triggered;
 	}
 
-	private async listCandidateFiles(rootDir: string, recursive: boolean, depth = 0): Promise<string[]> {
-		if (depth > 4) return [];
-		const out: string[] = [];
+	private async listCandidateFiles(rootDir: string, workflow: KomorebiWorkflow, recursive: boolean, depth = 0, out: string[] = []): Promise<string[]> {
+		if (depth > 4 || out.length >= 1000) return out;
 		try {
 			const entries = await fsPromise.readdir(rootDir, { withFileTypes: true });
 			for (const entry of entries) {
-				if (out.length >= 200) break;
+				if (out.length >= 1000) break;
 				const full = path.join(rootDir, entry.name);
 				if (entry.isFile()) {
-					out.push(full);
+					// Filter media extensions BEFORE applying the candidate cap so non-media files never crowd out videos
+					if (isKomorebiDroppablePath(workflow, full)) {
+						out.push(full);
+					}
 				} else if (recursive && entry.isDirectory()) {
-					out.push(...await this.listCandidateFiles(full, true, depth + 1));
+					await this.listCandidateFiles(full, workflow, true, depth + 1, out);
 				}
 			}
 		} catch {}

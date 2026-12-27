@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
 import { formatTrimSeconds } from '@common/komorebiValidator';
@@ -42,8 +42,11 @@ const totalDur = computed(() => (props.durationSec && props.durationSec > 0.5 ? 
 
 const frameDataUrl = ref('');
 const loadingFrame = ref(false);
+const frameError = ref('');
+const lastFrameTs = ref(0);
 const scanningCrop = ref(false);
 const stageRef = ref<HTMLDivElement | null>(null);
+const hasVideoSource = computed(() => Boolean(props.filePath || props.taskId !== undefined));
 
 // Working local copies so Cancel never pollutes preset
 interface PctBox {
@@ -140,27 +143,52 @@ const previewCssTransform = computed(() => {
 	return parts.join(' ');
 });
 
+const gammaFilterId = `ve-gamma-${Math.random().toString(36).slice(2, 8)}`;
+const gammaExponent = computed(() => {
+	const g = Math.max(0.5, Math.min(2.5, Number(colorState.value.gamma) || 1));
+	return Number((1 / g).toFixed(4));
+});
+
 const previewCssFilter = computed(() => {
 	const b = 1 + colorState.value.brightness;
 	const c = colorState.value.contrast;
 	const s = colorState.value.saturation;
-	return `brightness(${b.toFixed(2)}) contrast(${c.toFixed(2)}) saturate(${s.toFixed(2)})`;
+	const gPart = Math.abs((colorState.value.gamma ?? 1) - 1) >= 0.01 ? ` url(#${gammaFilterId})` : '';
+	return `brightness(${b.toFixed(2)}) contrast(${c.toFixed(2)}) saturate(${s.toFixed(2)})${gPart}`;
 });
 
 let frameDebounce: ReturnType<typeof setTimeout> | null = null;
+let frameRequestSeq = 0;
 const loadFrameAt = async (ts: number) => {
 	const server = appStore.currentServer;
-	if (!server || (!props.filePath && props.taskId === undefined)) return;
+	lastFrameTs.value = ts;
+	const reqSeq = ++frameRequestSeq;
+	if (!server?.entity || (!props.filePath && props.taskId === undefined)) {
+		frameError.value = '';
+		loadingFrame.value = false;
+		return;
+	}
 	loadingFrame.value = true;
+	frameError.value = '';
 	try {
-		const res = await server.bridge.extractPreviewFrame({
+		const res = await server.entity.extractPreviewFrame({
 			taskId: props.taskId,
 			filePath: props.filePath,
 			timestampSec: ts,
 		});
-		if (res.dataUrl) frameDataUrl.value = res.dataUrl;
-	} catch {} finally {
-		loadingFrame.value = false;
+		if (reqSeq !== frameRequestSeq) return;
+		if (res?.dataUrl) {
+			frameDataUrl.value = res.dataUrl;
+		} else {
+			frameError.value = t.value.frameError;
+		}
+	} catch (err: any) {
+		if (reqSeq !== frameRequestSeq) return;
+		frameError.value = err?.message || t.value.frameError;
+	} finally {
+		if (reqSeq === frameRequestSeq) {
+			loadingFrame.value = false;
+		}
 	}
 };
 
@@ -284,12 +312,28 @@ const onWindowMouseMove = (e: MouseEvent) => {
 		cropState.value.w = Math.max(10, nextW);
 		cropState.value.h = Math.max(10, nextH);
 	} else if (drag.kind === 'resize-crop-tl') {
-		const newX = Math.max(0, Math.min(drag.origX + drag.origW - 10, drag.origX + dx));
-		const newY = Math.max(0, Math.min(drag.origY + drag.origH - 10, drag.origY + dy));
-		cropState.value.w = drag.origW + (drag.origX - newX);
-		cropState.value.h = drag.origH + (drag.origY - newY);
-		cropState.value.x = newX;
-		cropState.value.y = newY;
+		const anchorRight = drag.origX + drag.origW;
+		const anchorBottom = drag.origY + drag.origH;
+		let newW = Math.max(10, Math.min(anchorRight, anchorRight - (drag.origX + dx)));
+		let newH = Math.max(10, Math.min(anchorBottom, anchorBottom - (drag.origY + dy)));
+		if (cropAspectLock.value) {
+			const srcRatio = srcW.value / srcH.value;
+			newH = (newW * srcRatio) / cropAspectLock.value;
+			if (newH > anchorBottom) {
+				newH = anchorBottom;
+				newW = (newH * cropAspectLock.value) / srcRatio;
+			}
+			if (newW > anchorRight) {
+				newW = anchorRight;
+				newH = (newW * srcRatio) / cropAspectLock.value;
+			}
+			newW = Math.max(10, newW);
+			newH = Math.max(10, newH);
+		}
+		cropState.value.w = newW;
+		cropState.value.h = newH;
+		cropState.value.x = Math.max(0, anchorRight - newW);
+		cropState.value.y = Math.max(0, anchorBottom - newH);
 	} else if (drag.kind === 'move-wm') {
 		wmState.value.xPercent = Math.round(Math.max(4, Math.min(96, drag.origX + dx)) * 10) / 10;
 		wmState.value.yPercent = Math.round(Math.max(4, Math.min(96, drag.origY + dy)) * 10) / 10;
@@ -333,10 +377,10 @@ const applyAspectLock = (ratio: number | null) => {
 
 const autoSnapBlackBars = async () => {
 	const server = appStore.currentServer;
-	if (!server || (!props.filePath && props.taskId === undefined) || scanningCrop.value) return;
+	if (!server?.entity || (!props.filePath && props.taskId === undefined) || scanningCrop.value) return;
 	scanningCrop.value = true;
 	try {
-		const res = await server.bridge.detectCropBars({
+		const res = await server.entity.detectCropBars({
 			taskId: props.taskId,
 			filePath: props.filePath,
 			durationSec: props.durationSec,
@@ -422,6 +466,14 @@ const applyAndClose = () => {
 	emit('close');
 };
 
+watch(() => [props.filePath, props.taskId] as const, () => {
+	frameDataUrl.value = '';
+	frameError.value = '';
+	if (hasVideoSource.value) {
+		void loadFrameAt(trimStartSec.value > 0 ? trimStartSec.value : (totalDur.value > 4 ? Math.round(totalDur.value * 0.3 * 10) / 10 : 0));
+	}
+});
+
 onMounted(() => {
 	window.addEventListener('mousemove', onWindowMouseMove);
 	window.addEventListener('mouseup', onWindowMouseUp);
@@ -437,6 +489,17 @@ onBeforeUnmount(() => {
 
 <template>
 	<div class="ve-backdrop" @click.self="emit('close')">
+		<svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+			<defs>
+				<filter :id="gammaFilterId" color-interpolation-filters="sRGB">
+					<feComponentTransfer>
+						<feFuncR type="gamma" :exponent="gammaExponent" />
+						<feFuncG type="gamma" :exponent="gammaExponent" />
+						<feFuncB type="gamma" :exponent="gammaExponent" />
+					</feComponentTransfer>
+				</filter>
+			</defs>
+		</svg>
 		<div class="ve-modal">
 			<header class="ve-head">
 				<div>
@@ -565,7 +628,13 @@ onBeforeUnmount(() => {
 						alt="Video Frame"
 					/>
 					<div v-else class="ve-demo-bg" :style="{ transform: previewCssTransform, filter: previewCssFilter }">
-						<span>{{ loadingFrame ? '⏳' : t.noVideoDemo }}</span>
+						<span v-if="loadingFrame">⏳ {{ t.loadingFrame }}</span>
+						<div v-else-if="hasVideoSource && frameError" class="ve-frame-err">
+							<span>⚠️ {{ frameError }}</span>
+							<button type="button" class="ve-chip primary" @mousedown.stop @click.stop="loadFrameAt(lastFrameTs)">{{ t.retryFrame }}</button>
+						</div>
+						<span v-else-if="hasVideoSource">⏳ {{ t.loadingFrame }}</span>
+						<span v-else>{{ t.noVideoDemo }}</span>
 					</div>
 
 					<!-- Privacy Mask Boxes (always visible, interactive in mask tab) -->
@@ -847,6 +916,14 @@ onBeforeUnmount(() => {
 	text-align: center;
 	padding: 20px;
 	background: repeating-conic-gradient(#1e293b 0% 25%, #334155 0% 50%) 50% / 24px 24px;
+}
+.ve-frame-err {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 8px;
+	max-width: 85%;
+	color: #fca5a5;
 }
 .ve-mask-box {
 	position: absolute;

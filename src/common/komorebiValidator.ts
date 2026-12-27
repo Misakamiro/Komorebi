@@ -814,6 +814,28 @@ export function validateAndFixKomorebiVideoPreset(
 
 	if (out.proCodec) {
 		const pc = { ...out.proCodec };
+		if (pc.profile && pc.profile !== 'auto') {
+			const h264Profiles = new Set(['baseline', 'main', 'high', 'high10', 'high422', 'high444']);
+			const hevcProfiles = new Set(['main', 'main10', 'main422-10', 'main444-10', 'rext']);
+			const validForCodec = out.codec === 'h264'
+				? h264Profiles.has(pc.profile)
+				: out.codec === 'hevc'
+					? hevcProfiles.has(pc.profile)
+					: false;
+			if (!validForCodec) {
+				const prevProf = pc.profile;
+				pc.profile = 'auto';
+				pushCorrection(corrections, {
+					code: 'INVALID_CODEC_PROFILE',
+					field: 'profile',
+					severity: 'auto-fixed',
+					from: prevProf,
+					to: 'auto',
+					messageKey: 'containerVideoCodec',
+					params: { container: out.codec.toUpperCase(), from: prevProf, to: 'Auto' },
+				});
+			}
+		}
 		if (pc.profile === 'baseline' && typeof pc.bframes === 'number' && pc.bframes > 0) {
 			pc.bframes = 0;
 			pushCorrection(corrections, {
@@ -992,7 +1014,8 @@ export function validateAndFixKomorebiVideoPreset(
 		// Audio copy cannot be combined with loudnorm / playback speed / sync offset / audio denoise / silence trim / fade / custom channels / custom sample rate
 		const hasSpeedChange = typeof out.playbackSpeed === 'number' && Math.abs(out.playbackSpeed - 1) >= 0.01;
 		const hasAudioOffset = typeof out.audioOffsetMs === 'number' && Number.isFinite(out.audioOffsetMs) && Math.abs(out.audioOffsetMs) >= 1;
-		const hasAudioFade = typeof out.audioFadeSec === 'number' && Number.isFinite(out.audioFadeSec) && out.audioFadeSec > 0;
+		const hasAudioFade = (typeof out.audioFadeSec === 'number' && Number.isFinite(out.audioFadeSec) && out.audioFadeSec > 0)
+			|| (typeof out.audioFadeOutSec === 'number' && Number.isFinite(out.audioFadeOutSec) && out.audioFadeOutSec > 0);
 		const hasAudioFiltersOrParams = !!out.audioLoudnorm
 			|| !!out.audioDenoise
 			|| !!out.audioTrimSilence

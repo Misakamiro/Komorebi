@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
 import {
 	defaultKomorebiVideoPreset,
 	komorebiFrameRateOptions,
 	komorebiVideoAspectRatios,
+	normalizeKomorebiVideoPreset,
 	resolveKomorebiVideoEncoder,
 	type KomorebiColorConfig,
 	type KomorebiProCodecTuning,
@@ -34,6 +35,8 @@ const props = defineProps<{
 	videoContainerOptions: Array<{ value: KomorebiVideoContainer; label: string; disabled?: boolean }>;
 	hardwareOptions: Array<{ value: string; label: string; disabled?: boolean }>;
 	resolutionOptions: Array<{ value: string; label: string; disabled?: boolean }>;
+	aspectRatioOptions?: Array<{ value: string; label: string }>;
+	frameRateOptions?: Array<{ value: string | number; label: string; disabled?: boolean }>;
 }>();
 
 const emit = defineEmits<{
@@ -52,6 +55,31 @@ const appStore = useAppStore();
 const activeTab = ref<ProTabKey>('codec');
 const cliInput = ref('');
 const colorPreviewUrl = ref('');
+const loadedColorPreviewKey = ref('');
+const focusedProField = ref('');
+let focusTimer: ReturnType<typeof setTimeout> | null = null;
+
+const resolvedAspectOptions = computed(() => props.aspectRatioOptions?.length ? props.aspectRatioOptions : komorebiVideoAspectRatios);
+const resolvedFrameRateOptions = computed(() => props.frameRateOptions?.length ? props.frameRateOptions : komorebiFrameRateOptions);
+const profileChoices = computed<Array<{ value: string; label: string }>>(() => {
+	if (v.value.codec === 'h264') {
+		return [
+			{ value: 'baseline', label: 'Baseline' },
+			{ value: 'main', label: 'Main' },
+			{ value: 'high', label: 'High' },
+			{ value: 'high10', label: 'High 10 (10-bit)' },
+		];
+	}
+	if (v.value.codec === 'hevc') {
+		return [
+			{ value: 'main', label: 'Main (8-bit)' },
+			{ value: 'main10', label: 'Main 10 (10-bit)' },
+			{ value: 'main422-10', label: 'Main 4:2:2 10-bit' },
+			{ value: 'main444-10', label: 'Main 4:4:4 10-bit' },
+		];
+	}
+	return [];
+});
 
 const tr = computed(() => {
 	appStore.frontendSettings.language;
@@ -112,37 +140,132 @@ const detectedSubtitleStreams = computed(() => (
 		}))
 ));
 
-// Active pipeline visualization chips
-const activePipelineNodes = computed(() => {
-	const nodes: Array<{ label: string; kind: 'visual' | 'filter'; tab?: VisualEditorTab }> = [];
-	if (v.value.deinterlace) nodes.push({ label: 'bwdif 去隔行', kind: 'filter' });
-	if (v.value.cropRect) nodes.push({ label: `crop ${v.value.cropRect.width}×${v.value.cropRect.height}`, kind: 'visual', tab: 'crop' });
-	if (v.value.rotate && v.value.rotate !== 'none') nodes.push({ label: `rotate ${v.value.rotate}°`, kind: 'visual', tab: 'color' });
-	if (v.value.flip && v.value.flip !== 'none') nodes.push({ label: v.value.flip, kind: 'visual', tab: 'color' });
-	if (v.value.playbackSpeed && Math.abs(v.value.playbackSpeed - 1) >= 0.01) nodes.push({ label: `speed ${v.value.playbackSpeed}×`, kind: 'filter' });
+// Active pipeline visualization chips (all nodes clickable + removable!)
+interface PipelineNodeItem {
+	id: string;
+	label: string;
+	kind: 'visual' | 'filter';
+	tab?: VisualEditorTab;
+	targetTab?: ProTabKey;
+	focusField?: string;
+	clear: () => void;
+}
+
+const activePipelineNodes = computed<PipelineNodeItem[]>(() => {
+	const nodes: PipelineNodeItem[] = [];
+	if (v.value.deinterlace) {
+		nodes.push({ id: 'deinterlace', label: 'bwdif 去隔行', kind: 'filter', targetTab: 'pipeline', focusField: 'deinterlace', clear: () => { appStore.komorebi.video.deinterlace = false; } });
+	}
+	if (v.value.cropRect) {
+		nodes.push({ id: 'crop', label: `crop ${v.value.cropRect.width}×${v.value.cropRect.height}`, kind: 'visual', tab: 'crop', clear: () => { appStore.komorebi.video.cropRect = undefined; } });
+	}
+	if (v.value.rotate && v.value.rotate !== 'none') {
+		nodes.push({ id: 'rotate', label: `rotate ${v.value.rotate}°`, kind: 'visual', tab: 'color', clear: () => { appStore.komorebi.video.rotate = 'none'; } });
+	}
+	if (v.value.flip && v.value.flip !== 'none') {
+		nodes.push({ id: 'flip', label: v.value.flip, kind: 'visual', tab: 'color', clear: () => { appStore.komorebi.video.flip = 'none'; } });
+	}
+	if (v.value.playbackSpeed && Math.abs(v.value.playbackSpeed - 1) >= 0.01) {
+		nodes.push({ id: 'speed', label: `speed ${v.value.playbackSpeed}×`, kind: 'filter', targetTab: 'pipeline', focusField: 'frameRate', clear: () => { appStore.komorebi.video.playbackSpeed = 1; } });
+	}
 	if ((v.value.resolution && v.value.resolution !== 'source') || (v.value.aspectRatio && v.value.aspectRatio !== 'source')) {
-		nodes.push({ label: `scale:${v.value.scaleAlgorithm && v.value.scaleAlgorithm !== 'auto' ? v.value.scaleAlgorithm : 'bicubic'}`, kind: 'filter' });
+		nodes.push({
+			id: 'scale',
+			label: `scale:${v.value.scaleAlgorithm && v.value.scaleAlgorithm !== 'auto' ? v.value.scaleAlgorithm : 'bicubic'}`,
+			kind: 'filter',
+			targetTab: 'pipeline',
+			focusField: 'resolution',
+			clear: () => { appStore.komorebi.video.resolution = 'source'; appStore.komorebi.video.aspectRatio = 'source'; },
+		});
 	}
-	if (v.value.hdrToSdr) nodes.push({ label: `HDR→SDR (${v.value.color?.tonemapAlgorithm || 'hable'})`, kind: 'filter' });
-	if (v.value.color && ((v.value.color.brightness || 0) !== 0 || (v.value.color.contrast ?? 1) !== 1 || (v.value.color.saturation ?? 1) !== 1)) {
-		nodes.push({ label: 'eq 调色', kind: 'visual', tab: 'color' });
+	if (v.value.hdrToSdr) {
+		nodes.push({ id: 'hdrToSdr', label: `HDR→SDR (${v.value.color?.tonemapAlgorithm || 'hable'})`, kind: 'filter', targetTab: 'color', focusField: 'hdrToSdr', clear: () => { appStore.komorebi.video.hdrToSdr = false; } });
 	}
-	if (v.value.debandMode && v.value.debandMode !== 'none') nodes.push({ label: `deband:${v.value.debandMode}`, kind: 'filter' });
-	if (v.value.denoiseMode && v.value.denoiseMode !== 'none') nodes.push({ label: `${v.value.denoiseEngine || 'hqdn3d'}:${v.value.denoiseMode}`, kind: 'filter' });
+	if (v.value.color && ((v.value.color.brightness || 0) !== 0 || (v.value.color.contrast ?? 1) !== 1 || (v.value.color.saturation ?? 1) !== 1 || (v.value.color.gamma ?? 1) !== 1)) {
+		nodes.push({
+			id: 'eq',
+			label: 'eq 调色',
+			kind: 'visual',
+			tab: 'color',
+			clear: () => {
+				if (appStore.komorebi.video.color) {
+					appStore.komorebi.video.color.brightness = 0;
+					appStore.komorebi.video.color.contrast = 1;
+					appStore.komorebi.video.color.saturation = 1;
+					appStore.komorebi.video.color.gamma = 1;
+				}
+			},
+		});
+	}
+	if (v.value.debandMode && v.value.debandMode !== 'none') {
+		nodes.push({ id: 'deband', label: `deband:${v.value.debandMode}`, kind: 'filter', targetTab: 'pipeline', focusField: 'deband', clear: () => { appStore.komorebi.video.debandMode = undefined; } });
+	}
+	if (v.value.denoiseMode && v.value.denoiseMode !== 'none') {
+		nodes.push({ id: 'denoise', label: `${v.value.denoiseEngine || 'hqdn3d'}:${v.value.denoiseMode}`, kind: 'filter', targetTab: 'pipeline', focusField: 'denoise', clear: () => { appStore.komorebi.video.denoiseMode = undefined; } });
+	}
 	if ((v.value.sharpenStrength && v.value.sharpenStrength > 0.01) || (v.value.sharpenMode && v.value.sharpenMode !== 'none')) {
-		nodes.push({ label: `cas:${v.value.sharpenStrength ? v.value.sharpenStrength.toFixed(2) : v.value.sharpenMode}`, kind: 'filter' });
+		nodes.push({
+			id: 'cas',
+			label: `cas:${v.value.sharpenStrength ? v.value.sharpenStrength.toFixed(2) : v.value.sharpenMode}`,
+			kind: 'filter',
+			targetTab: 'pipeline',
+			focusField: 'sharpen',
+			clear: () => { appStore.komorebi.video.sharpenStrength = undefined; appStore.komorebi.video.sharpenMode = undefined; },
+		});
 	}
-	if (v.value.privacyBoxes?.length) nodes.push({ label: `打码 ×${v.value.privacyBoxes.length}`, kind: 'visual', tab: 'mask' });
-	if (v.value.burnSubtitleMode && v.value.burnSubtitleMode !== 'none') nodes.push({ label: `hardsub:${v.value.burnSubtitleMode}`, kind: 'filter' });
-	if (v.value.watermark && v.value.watermark.mode !== 'none') nodes.push({ label: `watermark:${v.value.watermark.mode}`, kind: 'visual', tab: 'watermark' });
+	if (v.value.customVideoFilter?.trim()) {
+		nodes.push({ id: 'customVf', label: `vf:${v.value.customVideoFilter.trim().slice(0, 18)}`, kind: 'filter', targetTab: 'pipeline', focusField: 'customVf', clear: () => { appStore.komorebi.video.customVideoFilter = ''; } });
+	}
+	if (v.value.privacyBoxes?.length) {
+		nodes.push({ id: 'mask', label: `打码 ×${v.value.privacyBoxes.length}`, kind: 'visual', tab: 'mask', clear: () => { appStore.komorebi.video.privacyBoxes = undefined; } });
+	}
+	if (v.value.burnSubtitleMode && v.value.burnSubtitleMode !== 'none') {
+		nodes.push({ id: 'hardsub', label: `hardsub:${v.value.burnSubtitleMode}`, kind: 'filter', targetTab: 'pipeline', focusField: 'hardsub', clear: () => { appStore.komorebi.video.burnSubtitleMode = 'none'; } });
+	}
+	if (v.value.watermark && v.value.watermark.mode !== 'none') {
+		nodes.push({ id: 'watermark', label: `watermark:${v.value.watermark.mode}`, kind: 'visual', tab: 'watermark', clear: () => { appStore.komorebi.video.watermark = { mode: 'none' }; } });
+	}
 	return nodes;
 });
 
-// 1-Click Pro Recipes
+const handlePipelineNodeClick = (node: PipelineNodeItem) => {
+	if (node.tab) {
+		emit('openVisualEditor', node.tab);
+		return;
+	}
+	if (node.targetTab && activeTab.value !== node.targetTab) {
+		activeTab.value = node.targetTab;
+	}
+	if (node.focusField) {
+		focusedProField.value = node.focusField;
+		if (focusTimer) clearTimeout(focusTimer);
+		nextTick(() => {
+			const el = document.querySelector(`.pro-workbench [data-pro-field="${node.focusField}"]`);
+			el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+			const input = el?.querySelector('select, input') as HTMLElement | null;
+			input?.focus?.();
+		});
+		focusTimer = setTimeout(() => {
+			focusedProField.value = '';
+		}, 1800);
+	}
+};
+
+const removePipelineNode = (node: PipelineNodeItem) => {
+	node.clear();
+	emit('validate');
+};
+
+// 1-Click Pro Recipes (full clean preset replacement preserving only output path/name — no stale crop/fade/mask leaks!)
 const applyProRecipe = (recipeId: 'anime' | 'master' | 'stream' | 'av1', label: string) => {
+	const keepPaths = {
+		outputDir: appStore.komorebi.video.outputDir,
+		outputNameTemplate: appStore.komorebi.video.outputNameTemplate,
+	};
 	if (recipeId === 'anime') {
-		Object.assign(appStore.komorebi.video, {
+		appStore.komorebi.video = normalizeKomorebiVideoPreset({
 			...defaultKomorebiVideoPreset,
+			...keepPaths,
 			scene: 'anime',
 			codec: 'hevc',
 			container: 'mkv',
@@ -156,8 +279,9 @@ const applyProRecipe = (recipeId: 'anime' | 'master' | 'stream' | 'av1', label: 
 			proCodec: { nativePreset: 'slow', x265AqMode: 3, x265AqStrength: 1.0, bframes: 8, gopFrames: 240 },
 		});
 	} else if (recipeId === 'master') {
-		Object.assign(appStore.komorebi.video, {
+		appStore.komorebi.video = normalizeKomorebiVideoPreset({
 			...defaultKomorebiVideoPreset,
+			...keepPaths,
 			scene: 'mastering',
 			codec: 'h264',
 			container: 'mov',
@@ -172,8 +296,9 @@ const applyProRecipe = (recipeId: 'anime' | 'master' | 'stream' | 'av1', label: 
 			proCodec: { nativePreset: 'medium', profile: 'high', level: '5.1', tune: 'film', gopFrames: 30, bframes: 2 },
 		});
 	} else if (recipeId === 'stream') {
-		Object.assign(appStore.komorebi.video, {
+		appStore.komorebi.video = normalizeKomorebiVideoPreset({
 			...defaultKomorebiVideoPreset,
+			...keepPaths,
 			scene: 'social',
 			codec: 'h264',
 			container: 'mp4',
@@ -192,8 +317,9 @@ const applyProRecipe = (recipeId: 'anime' | 'master' | 'stream' | 'av1', label: 
 			proCodec: { profile: 'high', level: '4.1', maxrateKbps: 6000, bufsizeKbps: 12000, gopFrames: 60 },
 		});
 	} else if (recipeId === 'av1') {
-		Object.assign(appStore.komorebi.video, {
+		appStore.komorebi.video = normalizeKomorebiVideoPreset({
 			...defaultKomorebiVideoPreset,
+			...keepPaths,
 			scene: 'cinema',
 			codec: 'av1',
 			container: 'mkv',
@@ -268,26 +394,55 @@ const handleXRayJump = (fieldKey: string) => {
 	}
 };
 
+const proGammaFilterId = `pro-gamma-${Math.random().toString(36).slice(2, 8)}`;
+const proGammaExponent = computed(() => {
+	const g = Math.max(0.5, Math.min(2.5, Number(v.value.color?.gamma) || 1));
+	return Number((1 / g).toFixed(4));
+});
+
 const colorCssPreviewFilter = computed(() => {
 	const c = v.value.color;
 	const b = 1 + (c?.brightness ?? 0);
 	const co = c?.contrast ?? 1;
 	const sa = c?.saturation ?? 1;
-	return `brightness(${b.toFixed(2)}) contrast(${co.toFixed(2)}) saturate(${sa.toFixed(2)})`;
+	const gPart = Math.abs((c?.gamma ?? 1) - 1) >= 0.01 ? ` url(#${proGammaFilterId})` : '';
+	return `brightness(${b.toFixed(2)}) contrast(${co.toFixed(2)}) saturate(${sa.toFixed(2)})${gPart}`;
 });
 
-watch(() => [activeTab.value, props.filePath], async ([tab]) => {
-	if (tab === 'color' && props.filePath && appStore.currentServer && !colorPreviewUrl.value) {
+let colorFrameSeq = 0;
+watch(() => [activeTab.value, props.filePath, props.taskId] as const, async ([tab, fp, tid]) => {
+	const key = `${tid ?? ''}|${fp || ''}`;
+	if (key !== loadedColorPreviewKey.value) {
+		colorPreviewUrl.value = '';
+		loadedColorPreviewKey.value = '';
+	}
+	if (tab === 'color' && (fp || tid !== undefined) && appStore.currentServer?.entity && loadedColorPreviewKey.value !== key) {
+		const seq = ++colorFrameSeq;
 		try {
-			const res = await appStore.currentServer.bridge.extractPreviewFrame({ taskId: props.taskId, filePath: props.filePath });
-			if (res.dataUrl) colorPreviewUrl.value = res.dataUrl;
+			const res = await appStore.currentServer.entity.extractPreviewFrame({ taskId: tid, filePath: fp });
+			if (seq !== colorFrameSeq) return;
+			if (res?.dataUrl) {
+				colorPreviewUrl.value = res.dataUrl;
+				loadedColorPreviewKey.value = key;
+			}
 		} catch {}
 	}
-});
+}, { immediate: true });
 </script>
 
 <template>
 	<div class="pro-workbench">
+		<svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+			<defs>
+				<filter :id="proGammaFilterId" color-interpolation-filters="sRGB">
+					<feComponentTransfer>
+						<feFuncR type="gamma" :exponent="proGammaExponent" />
+						<feFuncG type="gamma" :exponent="proGammaExponent" />
+						<feFuncB type="gamma" :exponent="proGammaExponent" />
+					</feComponentTransfer>
+				</filter>
+			</defs>
+		</svg>
 		<!-- 1-Click Pro Recipes Strip -->
 		<div class="pro-recipes">
 			<span class="rec-label">{{ pw.recipesLabel }}</span>
@@ -399,15 +554,11 @@ watch(() => [activeTab.value, props.filePath], async ([tab]) => {
 							<option v-for="p in nativePresetChoices" :key="p" :value="p">{{ p }}</option>
 						</select>
 					</label>
-					<label>
+					<label v-if="profileChoices.length">
 						<span>{{ pw.profile }}</span>
 						<select :value="v.proCodec?.profile || 'auto'" @change="(e) => { ensureProCodec().profile = (e.target as HTMLSelectElement).value; emit('validate'); }">
 							<option value="auto">Auto</option>
-							<option value="baseline">Baseline</option>
-							<option value="main">Main</option>
-							<option value="high">High</option>
-							<option value="high10">High 10</option>
-							<option value="main10">Main 10 (HEVC)</option>
+							<option v-for="p in profileChoices" :key="p.value" :value="p.value">{{ p.label }}</option>
 						</select>
 					</label>
 					<label>
@@ -521,7 +672,7 @@ watch(() => [activeTab.value, props.filePath], async ([tab]) => {
 							<option value="pc">PC (Full 0-255)</option>
 						</select>
 					</label>
-					<label class="pro-check">
+					<label data-pro-field="hdrToSdr" class="pro-check" :class="{ 'pro-field-flash': focusedProField === 'hdrToSdr' }">
 						<input type="checkbox" v-model="appStore.komorebi.video.hdrToSdr" @change="emit('validate')" />
 						<span>{{ tr.advanced.hdrToSdr }} <KomorebiParamCoach param-key="hdrToSdr" /></span>
 					</label>
@@ -581,14 +732,22 @@ watch(() => [activeTab.value, props.filePath], async ([tab]) => {
 				</div>
 				<div class="pl-nodes">
 					<span class="pl-node source">输入源</span>
-					<template v-for="(node, idx) in activePipelineNodes" :key="idx">
+					<template v-for="node in activePipelineNodes" :key="node.id">
 						<span class="pl-arrow">→</span>
-						<button
-							type="button"
-							class="pl-node"
-							:class="node.kind"
-							@click="node.tab && emit('openVisualEditor', node.tab)"
-						>{{ node.label }}</button>
+						<span class="pl-node-wrap" :class="node.kind">
+							<button
+								type="button"
+								class="pl-node"
+								:class="node.kind"
+								@click="handlePipelineNodeClick(node)"
+							>{{ node.label }}</button>
+							<button
+								type="button"
+								class="pl-node-del"
+								title="×"
+								@click.stop="removePipelineNode(node)"
+							>×</button>
+						</span>
 					</template>
 					<span class="pl-arrow">→</span>
 					<span class="pl-node out">{{ resolvedEncoder }}</span>
@@ -596,16 +755,32 @@ watch(() => [activeTab.value, props.filePath], async ([tab]) => {
 			</div>
 
 			<div class="pro-grid">
-				<label>
+				<label data-pro-field="aspectRatio" :class="{ 'pro-field-flash': focusedProField === 'aspectRatio' }">
 					<span>{{ tr.fields.aspectRatio }}</span>
-					<select v-model="appStore.komorebi.video.aspectRatio">
-						<option v-for="ar in komorebiVideoAspectRatios" :key="ar.value" :value="ar.value">{{ ar.label }}</option>
+					<select v-model="appStore.komorebi.video.aspectRatio" @change="emit('validate')">
+						<option v-for="ar in resolvedAspectOptions" :key="ar.value" :value="ar.value">{{ ar.label }}</option>
 					</select>
 				</label>
-				<label>
+				<label data-pro-field="resolution" :class="{ 'pro-field-flash': focusedProField === 'resolution' }">
 					<span>{{ tr.fields.resolution }}</span>
-					<select v-model="appStore.komorebi.video.resolution">
+					<select v-model="appStore.komorebi.video.resolution" @change="emit('validate')">
 						<option v-for="r in resolutionOptions" :key="`${r.value}-${r.label}`" :value="r.value" :disabled="r.disabled">{{ r.label }}</option>
+					</select>
+				</label>
+				<label v-if="v.resolution === 'custom'">
+					<span>{{ tr.advanced.customWidth }}</span>
+					<input type="number" v-model.number="appStore.komorebi.video.customWidth" min="16" max="7680" step="2" placeholder="1920" @blur="emit('validate')" />
+				</label>
+				<label v-if="v.resolution === 'custom'">
+					<span>{{ tr.advanced.customHeight }}</span>
+					<input type="number" v-model.number="appStore.komorebi.video.customHeight" min="16" max="4320" step="2" placeholder="1080" @blur="emit('validate')" />
+				</label>
+				<label>
+					<span>{{ tr.advanced.scaleMode }}</span>
+					<select v-model="appStore.komorebi.video.scaleMode">
+						<option value="pad">{{ tr.advanced.scaleModePad }}</option>
+						<option value="crop">{{ tr.advanced.scaleModeCrop }}</option>
+						<option value="stretch">{{ tr.advanced.scaleModeStretch }}</option>
 					</select>
 				</label>
 				<label>
@@ -620,13 +795,13 @@ watch(() => [activeTab.value, props.filePath], async ([tab]) => {
 						<option value="neighbor">Neighbor (像素风无模糊)</option>
 					</select>
 				</label>
-				<label>
+				<label data-pro-field="frameRate" :class="{ 'pro-field-flash': focusedProField === 'frameRate' }">
 					<span>{{ tr.fields.frameRate }}</span>
-					<select v-model="appStore.komorebi.video.frameRate">
-						<option v-for="f in komorebiFrameRateOptions" :key="String(f.value)" :value="f.value">{{ f.label }}</option>
+					<select v-model="appStore.komorebi.video.frameRate" @change="() => { appStore.komorebi.video.gifFps = appStore.komorebi.video.frameRate; emit('validate'); }">
+						<option v-for="f in resolvedFrameRateOptions" :key="String(f.value)" :value="f.value" :disabled="f.disabled">{{ f.label }}</option>
 					</select>
 				</label>
-				<label>
+				<label data-pro-field="deband" :class="{ 'pro-field-flash': focusedProField === 'deband' }">
 					<span>{{ st.proFilters.deband }} <KomorebiParamCoach param-key="deband" /></span>
 					<select v-model="appStore.komorebi.video.debandMode">
 						<option :value="undefined">{{ st.proFilters.strengthNone }}</option>
@@ -634,7 +809,7 @@ watch(() => [activeTab.value, props.filePath], async ([tab]) => {
 						<option value="strong">{{ st.proFilters.strengthStrong }}</option>
 					</select>
 				</label>
-				<label>
+				<label data-pro-field="denoise" :class="{ 'pro-field-flash': focusedProField === 'denoise' }">
 					<span>{{ st.proFilters.denoise }} <KomorebiParamCoach param-key="denoise" /></span>
 					<select v-model="appStore.komorebi.video.denoiseMode">
 						<option :value="undefined">{{ st.proFilters.strengthNone }}</option>
@@ -649,11 +824,11 @@ watch(() => [activeTab.value, props.filePath], async ([tab]) => {
 						<option value="nlmeans">nlmeans (电影级精细降噪)</option>
 					</select>
 				</label>
-				<label>
+				<label data-pro-field="sharpen" :class="{ 'pro-field-flash': focusedProField === 'sharpen' }">
 					<span>{{ pw.sharpenStrength }} ({{ (v.sharpenStrength ?? 0).toFixed(2) }}) <KomorebiParamCoach param-key="sharpen" /></span>
 					<input type="range" min="0" max="1" step="0.05" :value="v.sharpenStrength ?? 0" @input="(e) => { const n = Number((e.target as HTMLInputElement).value); appStore.komorebi.video.sharpenStrength = n > 0 ? n : undefined; }" />
 				</label>
-				<label>
+				<label data-pro-field="hardsub" :class="{ 'pro-field-flash': focusedProField === 'hardsub' }">
 					<span>{{ tr.advanced.burnSubtitle }}</span>
 					<select v-model="appStore.komorebi.video.burnSubtitleMode" @change="emit('validate')">
 						<option value="none">{{ tr.advanced.burnSubtitleNone }}</option>
@@ -675,11 +850,11 @@ watch(() => [activeTab.value, props.filePath], async ([tab]) => {
 						<button type="button" @click="emit('chooseExternalSub')">{{ tr.actions.choose }}</button>
 					</div>
 				</label>
-				<label class="pro-check">
+				<label data-pro-field="deinterlace" class="pro-check" :class="{ 'pro-field-flash': focusedProField === 'deinterlace' }">
 					<input type="checkbox" v-model="appStore.komorebi.video.deinterlace" />
 					<span>{{ tr.advanced.deinterlace }} (bwdif)</span>
 				</label>
-				<label>
+				<label data-pro-field="customVf" :class="{ 'pro-field-flash': focusedProField === 'customVf' }">
 					<span>{{ pw.customVf }}</span>
 					<input v-model="appStore.komorebi.video.customVideoFilter" placeholder="unsharp=5:5:0.8" />
 				</label>
@@ -1018,6 +1193,45 @@ watch(() => [activeTab.value, props.filePath], async ([tab]) => {
 		gap: 5px;
 	}
 	.pl-arrow { color: var(--66); font-size: 12px; }
+	.pl-node-wrap {
+		display: inline-flex;
+		align-items: center;
+		border-radius: 6px;
+		border: 1px solid hwb(var(--bg85));
+		background: hwb(var(--bg100));
+		overflow: hidden;
+		transition: border-color 0.16s ease, box-shadow 0.16s ease;
+		&.visual {
+			background: hwb(var(--primaryColor) / 0.12);
+			border-color: hwb(var(--primaryColor) / 0.45);
+		}
+		&:hover {
+			border-color: hwb(var(--primaryColor));
+			box-shadow: 0 2px 6px hwb(var(--primaryColor) / 0.16);
+		}
+		.pl-node {
+			border: none;
+			border-radius: 0;
+			background: transparent;
+			cursor: pointer;
+			padding: 3px 6px 3px 8px;
+			&:hover { color: hwb(var(--primaryColor)); }
+		}
+		.pl-node-del {
+			border: none;
+			border-left: 1px solid hwb(var(--bg85) / 0.7);
+			background: transparent;
+			color: var(--66);
+			font-size: 12px;
+			line-height: 1;
+			padding: 3px 6px;
+			cursor: pointer;
+			&:hover {
+				background: rgba(220, 38, 38, 0.14);
+				color: #dc2626;
+			}
+		}
+	}
 	.pl-node {
 		padding: 3px 8px;
 		border-radius: 6px;
@@ -1027,13 +1241,22 @@ watch(() => [activeTab.value, props.filePath], async ([tab]) => {
 		background: hwb(var(--bg100));
 		color: var(--33);
 		&.visual {
-			background: hwb(var(--primaryColor) / 0.12);
-			border-color: hwb(var(--primaryColor) / 0.45);
 			color: hwb(var(--primaryColor));
-			cursor: pointer;
+			font-weight: 600;
 		}
 		&.source, &.out { font-weight: 700; background: hwb(var(--bg92)); }
 	}
+}
+.pro-field-flash {
+	animation: proFieldHighlight 1.6s ease;
+	border-radius: 7px;
+	outline: 2px solid hwb(var(--primaryColor));
+	outline-offset: 2px;
+	background: hwb(var(--primaryColor) / 0.08);
+}
+@keyframes proFieldHighlight {
+	0% { background: hwb(var(--primaryColor) / 0.24); }
+	100% { background: transparent; }
 }
 .streams-box {
 	padding: 9px 11px;

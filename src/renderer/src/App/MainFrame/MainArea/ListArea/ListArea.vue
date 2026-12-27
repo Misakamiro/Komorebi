@@ -56,19 +56,8 @@ const filteredTaskIds = computed(() => {
 		.map((t) => t.id);
 });
 
-const isQueueRunning = computed(() => appStore.currentServer?.data.workingStatus === WorkingStatus.running);
-
 const handleToolbarAddFiles = () => {
 	showOpenFilePrompt().then((fileList) => appStore.addTasks(fileList));
-};
-
-const handleToolbarToggleQueue = () => {
-	if (!appStore.currentServer?.entity) return;
-	if (isQueueRunning.value) {
-		appStore.currentServer.entity.queuePause();
-	} else {
-		appStore.currentServer.entity.queueStart();
-	}
 };
 
 const handleToolbarRetryFailed = () => {
@@ -332,9 +321,6 @@ const intersectProps = computed(() => ({ onChange: handleEntry, options: {  } })
 		<div v-if="appStore.currentServer?.data.ffmpegInfo.version" class="queue-toolbar">
 			<div class="toolbar-left">
 				<button class="tb-btn primary" @click="handleToolbarAddFiles">+ {{ trToolbar.addFiles }}</button>
-				<button class="tb-btn" :disabled="taskCounts.all === 0" @click="handleToolbarToggleQueue">
-					{{ isQueueRunning ? `⏸ ${trToolbar.pauseQueue}` : `▶ ${trToolbar.startQueue}` }}
-				</button>
 				<div class="filter-pills">
 					<button :class="{ active: statusFilter === 'all' }" @click="statusFilter = 'all'">{{ trToolbar.filterAll }} ({{ taskCounts.all }})</button>
 					<button :class="{ active: statusFilter === 'active' }" @click="statusFilter = 'active'">{{ trToolbar.filterActive }} ({{ taskCounts.active }})</button>

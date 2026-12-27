@@ -443,9 +443,9 @@ export const useAppStore = defineStore('app', {
 						// inputPaths.push(input.path);
 					}
 
-					// 瀹屾垚浠诲姟娣诲姞鍚庯紝璁剧疆杈撳叆鍒楄〃
+					// 完成任务添加后，设置输入列表（新拖入文件剥离单文件专属裁切/打码避免串片）
 					const entity = 这.currentServer?.entity;
-					const params = 这.buildKomorebiParamsForInputs(inputPaths) || 这.globalParams;
+					const params = 这.buildKomorebiParamsForInputs(inputPaths, { stripPerFileEdits: true }) || 这.globalParams;
 					entity.setParameters([taskId], [{
 						...params,
 						input: {
@@ -475,7 +475,7 @@ export const useAppStore = defineStore('app', {
 			if (!currentBridge) {
 				return;
 			}
-			const params: OutputParams = JSON.parse(JSON.stringify(这.buildKomorebiParamsForInputs(paths) || 这.globalParams));
+			const params: OutputParams = JSON.parse(JSON.stringify(这.buildKomorebiParamsForInputs(paths, { stripPerFileEdits: true }) || 这.globalParams));
 			params.input.files = paths.map((path, index) => ({
 				filePath: normalizeFilesystemPathForKomorebi(path),
 				demuxer: params.input.files[index]?.demuxer ?? '自动',
@@ -504,15 +504,23 @@ export const useAppStore = defineStore('app', {
 			const inputs = store.getKomorebiCurrentInputPaths();
 			return store.buildKomorebiParamsForInputs(inputs);
 		},
-		buildKomorebiParamsForInputs(inputs: string[]): OutputParams | undefined {
+		buildKomorebiParamsForInputs(inputs: string[], options?: { stripPerFileEdits?: boolean; silent?: boolean }): OutputParams | undefined {
 			const store = useAppStore();
 			if (store.komorebi.workflow === 'video-compress') {
-				const normalized = normalizeKomorebiVideoPreset(store.komorebi.video);
-				if (normalized.codec !== store.komorebi.video.codec) {
+				const rawPreset: KomorebiVideoPreset = options?.stripPerFileEdits
+					? { ...store.komorebi.video, cropRect: undefined, privacyBoxes: undefined }
+					: store.komorebi.video;
+				const normalized = normalizeKomorebiVideoPreset(rawPreset);
+				if (!options?.stripPerFileEdits && normalized.codec !== store.komorebi.video.codec) {
 					store.komorebi.video.codec = normalized.codec;
-					Popup({ message: '当前封装与视频编码不兼容，已自动修正为更稳定的编码组合。', level: NotificationLevel.warning });
+					if (!options?.silent) {
+						Popup({ message: '当前封装与视频编码不兼容，已自动修正为更稳定的编码组合。', level: NotificationLevel.warning });
+					}
 				}
-				return buildKomorebiVideoParams(inputs, store.komorebi.video);
+				const built = buildKomorebiVideoParams(inputs, rawPreset);
+				clearKomorebiCpuFallbackState(built);
+				clearKomorebiRemuxFallbackState(built);
+				return built;
 			}
 			if (store.komorebi.workflow === 'audio-convert') {
 				return buildKomorebiAudioParams(inputs, store.komorebi.audio);
@@ -521,6 +529,24 @@ export const useAppStore = defineStore('app', {
 				return buildKomorebiRemuxParams(inputs, store.komorebi.remux);
 			}
 			return undefined;
+		},
+		persistKomorebiGlobalDefaults(): void {
+			const store = useAppStore();
+			clearTimeout((window as any).__komorebiSaveDefaultsTimer);
+			(window as any).__komorebiSaveDefaultsTimer = setTimeout(() => {
+				const params = store.buildKomorebiParamsForInputs([], { stripPerFileEdits: true, silent: true });
+				if (params) {
+					store.globalParams = params;
+				}
+				const cleanVideo: KomorebiVideoPreset = { ...store.komorebi.video, cropRect: undefined, privacyBoxes: undefined };
+				void Promise.all([
+					params ? nodeBridge.localStorage.set('globalParams', store.globalParams) : Promise.resolve(),
+					nodeBridge.localStorage.set('komorebi.video', cleanVideo),
+					nodeBridge.localStorage.set('komorebi.audio', store.komorebi.audio),
+					nodeBridge.localStorage.set('komorebi.remux', store.komorebi.remux),
+					nodeBridge.localStorage.set('komorebi.ncm', store.getCurrentNcmParams()),
+				]).catch(() => {});
+			}, 450);
 		},
 		async hydrateKomorebiGlobalPresets(): Promise<void> {
 			const store = useAppStore();
@@ -547,24 +573,31 @@ export const useAppStore = defineStore('app', {
 				console.warn('Failed to hydrate Komorebi global presets:', err);
 			}
 		},
-		async applyKomorebiNormalPreset(target: 'global' | 'selected' | 'all' = 'selected'): Promise<void> {
+		async applyKomorebiNormalPreset(target: 'global' | 'selected' | 'all' = 'selected', options?: { silent?: boolean }): Promise<void> {
 			const store = useAppStore();
+			const silent = !!options?.silent;
 			if (target === 'all' && store.komorebi.workflow === 'ncm') {
-				await store.applyKomorebiNcmPreset('all');
+				await store.applyKomorebiNcmPreset('all', options);
 				return;
 			}
 			const selectedIds = [...store.selectedTask];
 			if (target === 'selected' && !selectedIds.length && store.komorebi.workflow !== 'ncm') {
-				Popup({ message: '请先选中任务，或使用“设为全局参数”。', level: NotificationLevel.warning });
+				if (!silent) {
+					Popup({ message: '请先选中任务，或使用“设为全局参数”。', level: NotificationLevel.warning });
+				}
 				return;
 			}
 			if (target === 'selected' && selectedIds.some((id) => store.currentServer?.data.tasks[id]?.kind === 'ncm') && store.komorebi.workflow !== 'ncm') {
-				Popup({ message: 'NCM 任务不能应用 FFmpeg 预设。', level: NotificationLevel.warning });
+				if (!silent) {
+					Popup({ message: 'NCM 任务不能应用 FFmpeg 预设。', level: NotificationLevel.warning });
+				}
 				return;
 			}
 			const params = store.buildKomorebiCurrentParams();
 			if (!params) {
-				await store.addNcmTasks();
+				if (!silent) {
+					await store.addNcmTasks();
+				}
 				return;
 			}
 			if (target === 'global') {
@@ -572,11 +605,13 @@ export const useAppStore = defineStore('app', {
 				store.taskSelectionModified = false;
 				await Promise.all([
 					nodeBridge.localStorage.set('globalParams', store.globalParams),
-					nodeBridge.localStorage.set('komorebi.video', store.komorebi.video),
+					nodeBridge.localStorage.set('komorebi.video', { ...store.komorebi.video, cropRect: undefined, privacyBoxes: undefined }),
 					nodeBridge.localStorage.set('komorebi.audio', store.komorebi.audio),
 					nodeBridge.localStorage.set('komorebi.remux', store.komorebi.remux),
 				]);
-				Popup({ message: '已将 Komorebi 预设设为全局参数（重启后仍保留）。', level: NotificationLevel.ok });
+				if (!silent) {
+					Popup({ message: '已将 Komorebi 预设设为全局参数（重启后仍保留）。', level: NotificationLevel.ok });
+				}
 				return;
 			}
 			if (store.currentServer?.data) {
@@ -587,17 +622,17 @@ export const useAppStore = defineStore('app', {
 				const ids = rawIds.filter((id) => {
 					const task = store.currentServer?.data.tasks[id];
 					if (!task || task.kind === 'ncm') return false;
-					if (target === 'all') {
-						if (!editableStatuses.has(task.status)) return false;
-						const primaryInput = task.after?.input?.files?.[0]?.filePath || '';
-						if (primaryInput && !primaryInput.startsWith('[') && !isKomorebiDroppablePath(store.komorebi.workflow, primaryInput)) {
-							return false;
-						}
+					if (!editableStatuses.has(task.status)) return false;
+					const primaryInput = task.after?.input?.files?.[0]?.filePath || '';
+					if (primaryInput && !primaryInput.startsWith('[') && !isKomorebiDroppablePath(store.komorebi.workflow, primaryInput)) {
+						return false;
 					}
 					return true;
 				});
 				if (!ids.length) {
-					Popup({ message: target === 'all' ? '没有可应用当前预设的空闲兼容任务（已跳过 NCM、运行中或不兼容格式任务）。' : '没有可更新的选中任务。', level: NotificationLevel.warning });
+					if (!silent) {
+						Popup({ message: target === 'all' ? '没有可应用当前预设的空闲兼容任务（已跳过 NCM、运行中或不兼容格式任务）。' : '没有可更新的选中任务。', level: NotificationLevel.warning });
+					}
 					return;
 				}
 				const paramsList = ids.map((id) => {
@@ -605,7 +640,7 @@ export const useAppStore = defineStore('app', {
 					const inputs = originalFiles
 						.map((file) => file.filePath)
 						.filter(Boolean) as string[];
-					const taskParams = store.buildKomorebiParamsForInputs(inputs);
+					const taskParams = store.buildKomorebiParamsForInputs(inputs, { silent });
 					if (taskParams) {
 						clearKomorebiCpuFallbackState(taskParams);
 						clearKomorebiRemuxFallbackState(taskParams);
@@ -616,26 +651,41 @@ export const useAppStore = defineStore('app', {
 					try {
 						await store.currentServer.entity.setParameters(ids, paramsList);
 					} catch (error) {
-						Popup({ message: `应用参数失败：${error instanceof Error ? error.message : String(error)}`, level: NotificationLevel.error });
+						if (!silent) {
+							Popup({ message: `应用参数失败：${error instanceof Error ? error.message : String(error)}`, level: NotificationLevel.error });
+						}
 						return;
 					}
 					ids.forEach((id, index) => {
-						if (store.currentServer?.data.tasks[id]) {
-							store.currentServer.data.tasks[id].after = paramsList[index];
+						const task = store.currentServer?.data.tasks[id];
+						if (task) {
+							task.after = paramsList[index];
+							if (task.status === TaskStatus.finished || task.status === TaskStatus.error) {
+								task.status = TaskStatus.idle;
+								task.dashboard.progress = 0;
+								task.dashboard_smooth.progress = 0;
+							}
 						}
 					});
+					store.persistKomorebiGlobalDefaults();
 					if (target === 'all') {
 						store.globalParams = params;
 						store.taskSelectionModified = false;
-						Popup({ message: `已将当前 Komorebi 预设应用到 ${ids.length} 个任务。`, level: NotificationLevel.ok });
+						if (!silent) {
+							Popup({ message: `已将当前 Komorebi 预设同步到全部 ${ids.length} 个任务。`, level: NotificationLevel.ok });
+						}
 					} else {
-						store.taskSelectionModified = true;
-						Popup({ message: '已将 Komorebi 预设应用到选中任务。', level: NotificationLevel.ok });
+						store.taskSelectionModified = false;
+						if (!silent) {
+							Popup({ message: '已将 Komorebi 预设应用到选中任务。', level: NotificationLevel.ok });
+						}
 					}
 					return;
 				}
 			}
-			Popup({ message: '没有可更新的选中任务。', level: NotificationLevel.warning });
+			if (!silent) {
+				Popup({ message: '没有可更新的选中任务。', level: NotificationLevel.warning });
+			}
 		},
 		getCurrentNcmParams(inputs: string[] = []): NcmTaskParams {
 			const store = useAppStore();
@@ -667,40 +717,60 @@ export const useAppStore = defineStore('app', {
 			}
 			return [...new Set(expanded)];
 		},
-		async applyKomorebiNcmPreset(target: 'global' | 'selected' | 'all' = 'selected'): Promise<void> {
+		async applyKomorebiNcmPreset(target: 'global' | 'selected' | 'all' = 'selected', options?: { silent?: boolean }): Promise<void> {
 			const store = useAppStore();
+			const silent = !!options?.silent;
 			if (target === 'global') {
 				await nodeBridge.localStorage.set('komorebi.ncm', store.getCurrentNcmParams());
-				Popup({ message: '已将 NCM 参数设为全局参数，之后拖入的 NCM 会使用这套设置。', level: NotificationLevel.ok });
+				if (!silent) {
+					Popup({ message: '已将 NCM 参数设为全局参数，之后拖入的 NCM 会使用这套设置。', level: NotificationLevel.ok });
+				}
 				return;
 			}
 			const candidateIds = target === 'all'
 				? Object.keys(store.currentServer?.data.tasks || {}).map(Number).filter((id) => id >= 0)
 				: [...store.selectedTask];
-			const ids = candidateIds.filter((id) => store.currentServer?.data.tasks[id]?.kind === 'ncm');
+			const ids = candidateIds.filter((id) => {
+				const t = store.currentServer?.data.tasks[id];
+				return t?.kind === 'ncm' && t.status !== TaskStatus.running;
+			});
 			if (!ids.length) {
-				Popup({ message: target === 'all' ? '当前列表中没有 NCM 任务。' : '请先选中 NCM 任务。', level: NotificationLevel.warning });
+				if (!silent) {
+					Popup({ message: target === 'all' ? '当前列表中没有 NCM 任务。' : '请先选中 NCM 任务。', level: NotificationLevel.warning });
+				}
 				return;
 			}
 			const bridge = store.currentServer?.entity;
 			if (!bridge) {
-				Popup({ message: '请先连接本地服务。', level: NotificationLevel.warning });
+				if (!silent) {
+					Popup({ message: '请先连接本地服务。', level: NotificationLevel.warning });
+				}
 				return;
 			}
 			const params = store.getCurrentNcmParams();
 			try {
 				await bridge.setNcmParameters(ids, params);
 			} catch (error) {
-				Popup({ message: `应用 NCM 参数失败：${error instanceof Error ? error.message : String(error)}`, level: NotificationLevel.error });
+				if (!silent) {
+					Popup({ message: `应用 NCM 参数失败：${error instanceof Error ? error.message : String(error)}`, level: NotificationLevel.error });
+				}
 				return;
 			}
 			ids.forEach((id) => {
 				const task = store.currentServer?.data.tasks[id];
 				if (task?.ncm) {
 					task.ncm = { ...task.ncm, ...params, inputs: task.ncm.inputs };
+					if (task.status === TaskStatus.finished || task.status === TaskStatus.error) {
+						task.status = TaskStatus.idle;
+						task.dashboard.progress = 0;
+						task.dashboard_smooth.progress = 0;
+					}
 				}
 			});
-			Popup({ message: target === 'all' ? `已将 NCM 参数应用到全部 ${ids.length} 个 NCM 任务。` : '已将 NCM 参数应用到选中任务。', level: NotificationLevel.ok });
+			store.persistKomorebiGlobalDefaults();
+			if (!silent) {
+				Popup({ message: target === 'all' ? `已将 NCM 参数应用到全部 ${ids.length} 个 NCM 任务。` : '已将 NCM 参数应用到选中任务。', level: NotificationLevel.ok });
+			}
 		},
 		async addNcmTasks(): Promise<number | undefined> {
 			const store = useAppStore();
@@ -823,6 +893,8 @@ export const useAppStore = defineStore('app', {
 				for (const id of 这.selectedTask) {
 					if (tasks[id]?.after) {
 						这.globalParams = replaceOutputParams(tasks[id].after, 这.globalParams, true);
+						clearKomorebiCpuFallbackState(这.globalParams);
+						clearKomorebiRemuxFallbackState(这.globalParams);
 					}
 				}
 			}
@@ -838,7 +910,32 @@ export const useAppStore = defineStore('app', {
 			const entity = 这.currentServer.entity;
 			这.queueTogglePending = true;
 			const operation = data.workingStatus === WorkingStatus.idle
-				? entity.queueStart()
+				? (async () => {
+					const allEntries = Object.entries(data.tasks || {})
+						.filter(([k, t]) => k !== '-1' && Boolean(t))
+						.map(([k, t]) => ({ id: Number(k), task: t }));
+					const hasReady = allEntries.some(({ task }) => [
+						TaskStatus.idle,
+						TaskStatus.idle_queued,
+						TaskStatus.paused,
+						TaskStatus.paused_queued,
+					].includes(task.status));
+					if (!hasReady) {
+						const selectedRestart = [...这.selectedTask].filter((id) => {
+							const st = data.tasks[id]?.status;
+							return st === TaskStatus.finished || st === TaskStatus.error;
+						});
+						const fallbackSingle = !selectedRestart.length && allEntries.length === 1
+							&& (allEntries[0].task.status === TaskStatus.finished || allEntries[0].task.status === TaskStatus.error)
+							? [allEntries[0].id]
+							: [];
+						const toReset = selectedRestart.length ? selectedRestart : fallbackSingle;
+						if (toReset.length) {
+							await Promise.all(toReset.map((id) => entity.taskReset(id).catch(() => {})));
+						}
+					}
+					await entity.queueStart();
+				})()
 				: entity.queuePause();
 			operation.catch((error) => {
 				console.warn('Queue toggle failed', error);
@@ -1760,7 +1857,16 @@ export const useAppStore = defineStore('app', {
 				这.cancelPowerCountdown();
 				这.powerCountdown = { action, secondsLeft: 60 };
 				(window as any).__komorebiPowerTimer = setInterval(() => {
-					if (!这.powerCountdown) {
+					const hasActiveWork = 这.servers.some((s) =>
+						s.data.workingStatus === WorkingStatus.running
+						|| Object.values(s.data.tasks || {}).some((t) => t && [
+							TaskStatus.running,
+							TaskStatus.idle_queued,
+							TaskStatus.paused_queued,
+							TaskStatus.finishing,
+						].includes(t.status)),
+					);
+					if (!这.powerCountdown || hasActiveWork) {
 						这.cancelPowerCountdown();
 						return;
 					}

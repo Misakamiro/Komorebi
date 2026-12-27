@@ -73,6 +73,9 @@ export function handleWorkingStatusUpdate(server: Server, workingStatus: 'start'
 	const serverData = server.data;
 	serverData.workingStatus = workingStatus === 'start' ? WorkingStatus.running : WorkingStatus.idle;
 	// 处理 overallProgressTimer
+	if (serverData.workingStatus === WorkingStatus.running) {
+		useAppStore().cancelPowerCountdown();
+	}
 	if (serverData.workingStatus === WorkingStatus.running && !serverData.overallProgressTimerID) {
 		let timerID = setInterval(overallProgressTimer, OVERALL_PROGRESS_INTERVAL_MS, serverData);
 		serverData.overallProgressTimerID = timerID;

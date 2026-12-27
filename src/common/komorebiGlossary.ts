@@ -352,6 +352,7 @@ const zhCN: GlossaryLocalePack = {
 		PRO_PIXFMT_CPU_FALLBACK: '4:2:2 / 4:4:4 无损色度采样超出常规消费级显卡硬件编码支持范围，已自动切换至 CPU 软件编码保真输出。',
 		HDR_TO_SDR_COLOR_TAGS: '开启 HDR→SDR 色调映射后画面已是标准 SDR 色彩，自动同步输出标签为 BT.709 避免播放器错误按 HDR 解码。',
 		CBR_DEFAULT_BITRATE: '恒定码率（CBR）必须指定目标码率，已自动填充默认码率 4000k。',
+		INVALID_CODEC_PROFILE: '所选 Profile 与当前编码器不匹配（例如将 HEVC 的 main10 用于 H.264），已自动重置为 Auto 以防编码器初始化失败。',
 		VBV_MAXRATE_ALIGNED: 'VBV 峰值码率上限不得低于目标平均码率，已自动对齐避免编码器 VBV 校验报错。',
 	},
 };
@@ -587,6 +588,7 @@ const enUS: GlossaryLocalePack = {
 		PRO_PIXFMT_CPU_FALLBACK: '4:2:2 / 4:4:4 chroma sampling exceeds consumer GPU encoder capabilities; switched to CPU software encoding.',
 		HDR_TO_SDR_COLOR_TAGS: 'HDR→SDR tone-mapping produces SDR video; color tags synced to BT.709 to prevent double tone-mapping.',
 		CBR_DEFAULT_BITRATE: 'CBR requires a target bitrate; populated safe 4000k default.',
+		INVALID_CODEC_PROFILE: 'The selected Profile is not valid for this video codec (e.g. HEVC main10 on H.264); reset to Auto.',
 		VBV_MAXRATE_ALIGNED: 'VBV maxrate cannot be lower than target average bitrate; aligned automatically.',
 	},
 };
@@ -714,6 +716,7 @@ const jaJP: GlossaryLocalePack = {
 		PRO_PIXFMT_CPU_FALLBACK: '4:2:2 / 4:4:4 サンプリングは一般 GPU エンコーダ非対応のため CPU エンコードへ切り替えました。',
 		HDR_TO_SDR_COLOR_TAGS: 'HDR→SDR 変換後の色空間タグを標準 BT.709 へ自動同期しました。',
 		CBR_DEFAULT_BITRATE: 'CBR にはビットレート指定が必須のため 4000k を自動補完しました。',
+		INVALID_CODEC_PROFILE: '選択中のプロファイルがコーデックと非互換のため Auto にリセットしました。',
 		VBV_MAXRATE_ALIGNED: 'VBV 最大レートは平均ビットレート以上が必要なため自動調整しました。',
 	},
 };

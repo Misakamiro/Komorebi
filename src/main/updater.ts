@@ -639,6 +639,10 @@ export class KomorebiUpdater {
 		if (this.state.status === 'checking' || this.state.status === 'downloading') {
 			return this.getState();
 		}
+		const prevDownloadedVersion = this.state.status === 'downloaded' ? this.state.latestVersion : '';
+		const prevDownloadedPath = this.state.status === 'downloaded' ? this.state.downloadedFilePath : '';
+		const prevAssetName = this.state.status === 'downloaded' ? this.state.assetName : '';
+		const prevVerifiedPath = this.verifiedDownloadedPath;
 		this.setState({ status: 'checking', errorMessage: '' });
 		try {
 			const rawJson = await fetchText(
@@ -668,6 +672,36 @@ export class KomorebiUpdater {
 					publishedAt: release.published_at || '',
 					assetName: primary?.name || '',
 					assetSize: primary?.size || 0,
+					checkedAt: Date.now(),
+					errorMessage: '',
+				});
+			}
+
+			// Preserve already-downloaded & verified installer when re-checking the exact same version
+			const stillDownloaded = Boolean(
+				prevDownloadedVersion
+				&& prevDownloadedVersion === latestVersion
+				&& prevAssetName === (primary?.name || '')
+				&& prevDownloadedPath
+				&& prevVerifiedPath === prevDownloadedPath
+				&& fs.existsSync(prevDownloadedPath),
+			);
+			if (stillDownloaded) {
+				const st = fs.statSync(prevDownloadedPath);
+				return this.setState({
+					status: 'downloaded',
+					latestVersion,
+					releaseName: release.name || `Komorebi ${latestVersion}`,
+					releaseNotes: String(release.body || '').slice(0, 8000),
+					releaseUrl: release.html_url || 'https://github.com/Misakamiro/Komorebi/releases',
+					publishedAt: release.published_at || '',
+					assetName: primary?.name || '',
+					assetSize: primary?.size || st.size,
+					downloadedBytes: st.size,
+					totalBytes: st.size,
+					downloadPercent: 100,
+					bytesPerSecond: 0,
+					downloadedFilePath: prevDownloadedPath,
 					checkedAt: Date.now(),
 					errorMessage: '',
 				});
@@ -710,7 +744,6 @@ export class KomorebiUpdater {
 		this.abortController = new AbortController();
 		const signal = this.abortController.signal;
 		const safeName = sanitizeUpdateFileName(this.state.assetName);
-		await fsPromises.mkdir(this.downloadDir, { recursive: true });
 		const finalPath = path.join(this.downloadDir, safeName);
 		const partPath = `${finalPath}.part`;
 
@@ -725,6 +758,7 @@ export class KomorebiUpdater {
 		});
 
 		try {
+			await fsPromises.mkdir(this.downloadDir, { recursive: true });
 			let expectedCheck: { algorithm: 'sha256' | 'sha512'; encoding: 'hex' | 'base64'; digest: string } | null = null;
 			if (this.expectedSha256) {
 				expectedCheck = { algorithm: 'sha256', encoding: 'hex', digest: this.expectedSha256 };

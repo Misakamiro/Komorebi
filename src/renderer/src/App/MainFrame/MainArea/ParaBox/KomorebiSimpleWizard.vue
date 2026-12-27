@@ -3,7 +3,7 @@ import { computed, ref } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { getKomorebiGlossaryPack } from '@common/komorebiGlossary';
 import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
-import { defaultKomorebiVideoPreset, type KomorebiWorkflow } from '@common/komorebiPresets';
+import { defaultKomorebiVideoPreset, parseKomorebiResolution, type KomorebiWorkflow } from '@common/komorebiPresets';
 import { getFileExtension, getKomorebiInputKind, isKomorebiDroppablePath } from '@common/mediaExtensions';
 import i11n from '@common/i11n/i11n';
 import nodeBridge from '@renderer/bridges/nodeBridge';
@@ -69,14 +69,20 @@ const safeSwitchWorkflow = (target: KomorebiWorkflow): boolean => {
 
 const autoApplyNormal = (label: string) => {
 	emit('validate');
-	const scope = props.selectedTaskCount > 0 ? 'selected' : 'global';
-	appStore.applyKomorebiNormalPreset(scope);
+	if (props.selectedTaskCount > 0) {
+		void appStore.applyKomorebiNormalPreset('selected', { silent: true });
+	} else {
+		appStore.persistKomorebiGlobalDefaults();
+	}
 	Popup({ message: pack.value.wizard.appliedNote(label), level: 1 });
 };
 
 const autoApplyNcm = (label: string) => {
-	const scope = props.selectedNcmTaskCount > 0 ? 'selected' : 'global';
-	appStore.applyKomorebiNcmPreset(scope);
+	if (props.selectedNcmTaskCount > 0) {
+		void appStore.applyKomorebiNcmPreset('selected', { silent: true });
+	} else {
+		appStore.persistKomorebiGlobalDefaults();
+	}
 	Popup({ message: pack.value.wizard.appliedNote(label), level: 1 });
 };
 
@@ -98,7 +104,24 @@ const pickVideoGoal = (id: string, label: string) => {
 	} else if (id === 'discord10') {
 		Object.assign(appStore.komorebi.video, { ...defaultKomorebiVideoPreset, ...keepVisuals, scene: 'social', codec: 'h264', container: 'mp4', pixelFormat: '8bit', resolution: '720p', rateControlMode: 'target-size', targetSizeMB: 9.5, faststart: true });
 	} else if (id === 'douyin') {
-		Object.assign(appStore.komorebi.video, { ...defaultKomorebiVideoPreset, ...keepVisuals, scene: 'social', codec: 'h264', container: 'mp4', pixelFormat: '8bit', aspectRatio: '9:16', resolution: '1080p', scaleMode: 'crop', audioLoudnorm: true, faststart: true });
+		const firstVideoStream = selectedTasks.value[0]?.before?.find((inp) => inp.streams?.some((s) => `${s.type || ''}`.toLowerCase() === 'video'))?.streams?.find((s) => `${s.type || ''}`.toLowerCase() === 'video');
+		const dims = firstVideoStream?.resolution ? parseKomorebiResolution(firstVideoStream.resolution) : { width: 0, height: 0 };
+		const useFull1080Vertical = dims.height >= 1920;
+		Object.assign(appStore.komorebi.video, {
+			...defaultKomorebiVideoPreset,
+			...keepVisuals,
+			scene: 'social',
+			codec: 'h264',
+			container: 'mp4',
+			pixelFormat: '8bit',
+			aspectRatio: '9:16',
+			resolution: useFull1080Vertical ? 'custom' : 'source',
+			customWidth: useFull1080Vertical ? 1080 : undefined,
+			customHeight: useFull1080Vertical ? 1920 : undefined,
+			scaleMode: 'crop',
+			audioLoudnorm: true,
+			faststart: true,
+		});
 	} else if (id === 'bilibili') {
 		Object.assign(appStore.komorebi.video, { ...defaultKomorebiVideoPreset, ...keepVisuals, scene: 'screen', codec: 'h264', container: 'mp4', quality: 1, resolution: '1080p', frameRate: 60, pixelFormat: '8bit', audioBitrateKbps: 192, faststart: true });
 	}
@@ -133,7 +156,7 @@ const pickNcmGoal = (id: 'direct' | 'mp3' | 'flac' | 'aac', label: string) => {
 };
 
 const chooseDir = async (target: 'video' | 'audio' | 'remux' | 'ncm') => {
-	const res = await nodeBridge.openFileDialog({ properties: ['openDirectory'] });
+	const res = await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
 	if (res?.[0]) {
 		appStore.komorebi[target].outputDir = res[0];
 	}

@@ -90,24 +90,38 @@ export function diagnoseKomorebiMedia(params: {
 	if (workflow === 'video-compress' && hints.hasVideo) {
 		const isSpecialContainer = videoPreset.container === 'gif' || videoPreset.container === 'amv';
 
-		// 1. HDR -> SDR washout guard
+		// 1. HDR -> SDR washout guard (also emit confirmation card when HDR->SDR is already active so newly dropped HDR videos always show clear status)
 		const targetOutputsSdr8Bit = !isSpecialContainer && (
 			videoPreset.codec === 'h264'
 			|| videoPreset.codec === 'mpeg4'
 			|| videoPreset.pixelFormat === '8bit'
 		);
-		if (hints.videoIsHdr && targetOutputsSdr8Bit && !videoPreset.hdrToSdr) {
-			items.push({
-				id: 'hdr-washout',
-				severity: 'warning',
-				titleKey: 'hdrWashoutTitle',
-				detailKey: 'hdrWashoutDetail',
-				learnMoreKey: 'hdrWashoutLearn',
-				actionLabelKey: 'enableHdrToSdr',
-				applyPatch: { videoPatch: { hdrToSdr: true } },
-				secondaryActionLabelKey: 'keepHdrHevc10',
-				secondaryApplyPatch: { videoPatch: { codec: 'hevc', pixelFormat: '10bit', hdrToSdr: false } },
-			});
+		if (hints.videoIsHdr && !isSpecialContainer) {
+			if (videoPreset.hdrToSdr) {
+				items.push({
+					id: 'hdr-tonemap-active',
+					severity: 'opportunity',
+					titleKey: 'hdrActiveTitle',
+					detailKey: 'hdrActiveDetail',
+					learnMoreKey: 'hdrWashoutLearn',
+					actionLabelKey: 'keepHdrHevc10',
+					applyPatch: { videoPatch: { codec: 'hevc', pixelFormat: '10bit', hdrToSdr: false } },
+					secondaryActionLabelKey: 'disableHdrToSdr',
+					secondaryApplyPatch: { videoPatch: { hdrToSdr: false } },
+				});
+			} else if (targetOutputsSdr8Bit) {
+				items.push({
+					id: 'hdr-washout',
+					severity: 'warning',
+					titleKey: 'hdrWashoutTitle',
+					detailKey: 'hdrWashoutDetail',
+					learnMoreKey: 'hdrWashoutLearn',
+					actionLabelKey: 'enableHdrToSdr',
+					applyPatch: { videoPatch: { hdrToSdr: true } },
+					secondaryActionLabelKey: 'keepHdrHevc10',
+					secondaryApplyPatch: { videoPatch: { codec: 'hevc', pixelFormat: '10bit', hdrToSdr: false } },
+				});
+			}
 		}
 
 		// 2. Interlaced footage combing guard

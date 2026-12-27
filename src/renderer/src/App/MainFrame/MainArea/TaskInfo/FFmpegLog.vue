@@ -42,14 +42,14 @@ const applyFailureFix = async () => {
 		let updatedPreset: KomorebiVideoPreset = { ...basePreset };
 
 		if (diag.actionKind === 'change-output-dir') {
-			const picked = await nodeBridge.openFileDialog({ properties: ['openDirectory'] });
+			const picked = await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
 			if (!picked?.[0]) {
 				return;
 			}
 			updatedPreset.outputDir = picked[0];
 			appStore.komorebi.video.outputDir = picked[0];
 		} else if (diag.actionKind === 'convert-subtitle-utf8' && basePreset.externalSubtitlePath) {
-			const res = await server.bridge.convertSubtitleToUtf8(basePreset.externalSubtitlePath);
+			const res = await server.entity.convertSubtitleToUtf8(basePreset.externalSubtitlePath);
 			updatedPreset.externalSubtitlePath = res.utf8Path;
 			appStore.komorebi.video.externalSubtitlePath = res.utf8Path;
 			Popup({ message: fdText.value.subtitleConverted(res.detectedEncoding), level: 1 });
@@ -60,9 +60,9 @@ const applyFailureFix = async () => {
 		}
 
 		const rebuilt = buildKomorebiVideoParams(inputPaths, updatedPreset);
-		await server.bridge.setParameters([taskId], [rebuilt]);
-		await server.bridge.taskReset(taskId);
-		await server.bridge.taskStart(taskId);
+		await server.entity.setParameters([taskId], [rebuilt]);
+		await server.entity.taskReset(taskId);
+		await server.entity.taskStart(taskId);
 		Popup({ message: fdText.value.fixedAndRetrying, level: 1 });
 	} catch (err: any) {
 		Popup({ message: err?.message || String(err), level: 3 });

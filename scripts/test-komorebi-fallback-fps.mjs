@@ -177,7 +177,9 @@ test('taskReset clears the CPU fallback marker through the dedicated helper', ()
 test('backend and renderer preset application clear stale CPU fallback state', () => {
 	const setParametersSource = serviceSource.slice(serviceSource.indexOf('public async setParameters'));
 	assert.match(setParametersSource, /clearKomorebiCpuFallbackState\(param\)/);
-	const applyPresetSource = appStoreSource.slice(appStoreSource.indexOf('applyKomorebiNormalPreset'), appStoreSource.indexOf('getCurrentNcmParams'));
+	const applyStart = appStoreSource.indexOf('async applyKomorebiNormalPreset');
+	const applyEnd = appStoreSource.indexOf('getCurrentNcmParams(', applyStart);
+	const applyPresetSource = appStoreSource.slice(applyStart, applyEnd);
 	assert.match(applyPresetSource, /clearKomorebiCpuFallbackState\(taskParams\)/);
 });
 

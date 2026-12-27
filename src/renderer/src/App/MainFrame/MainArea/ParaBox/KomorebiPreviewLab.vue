@@ -59,14 +59,14 @@ const savingsPercent = computed(() => {
 
 const runPreview = async () => {
 	const server = appStore.currentServer;
-	if (!server || (!props.filePath && props.taskId === undefined)) {
+	if (!server?.entity || (!props.filePath && props.taskId === undefined)) {
 		errorText.value = t.value.needVideoTask;
 		return;
 	}
 	loading.value = true;
 	errorText.value = '';
 	try {
-		const res = await server.bridge.runPreviewEncode({
+		const res = await server.entity.runPreviewEncode({
 			taskId: props.taskId,
 			filePath: props.filePath,
 			preset: JSON.parse(JSON.stringify(appStore.komorebi.video)),
