@@ -24,6 +24,11 @@ import {
 	resolveKomorebiVideoEncoder,
 	shouldKomorebiRemuxTranscode,
 } from '@common/komorebiPresets';
+import {
+	validateAndFixKomorebiAudioPreset,
+	validateAndFixKomorebiRemuxPreset,
+	validateAndFixKomorebiVideoPreset,
+} from '@common/komorebiValidator';
 import localConfig from '@common/localConfig';
 import { parseFFmpegCodecsToCodecsList, parseFFmpegMuDeMuxersToList } from '@common/params/parser';
 import { getInitialServiceTask, TypedEventEmitter, replaceOutputParams, randomString, getOutputDuration, parseTimeString, getOutputFileTime } from '@common/utils';
@@ -295,10 +300,42 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		return args;
 	}
 
+	private sanitizeKomorebiTaskPreset(task: ServiceTask, mediaHints: ReturnType<typeof getKomorebiMediaHints>): void {
+		const extra = task.after.extra;
+		const workflow = extra?.komorebiWorkflow;
+		const preset = extra?.komorebiPreset;
+		if (!workflow || !preset || workflow === 'ncm') {
+			return;
+		}
+		const sourceDurationSec = this.getPrimaryInputInfo(task)?.duration;
+		const ctx = {
+			mediaHints,
+			availableEncoders: this.getAvailableEncoderNames(),
+			sourceDurationSec: Number.isFinite(sourceDurationSec) && sourceDurationSec! > 0 ? sourceDurationSec : undefined,
+		};
+		let result: { preset: any; corrections: Array<{ code: string; field: string; from?: string; to?: string }> } | undefined;
+		if (workflow === 'video-compress') {
+			result = validateAndFixKomorebiVideoPreset(preset, ctx);
+		} else if (workflow === 'audio-convert') {
+			result = validateAndFixKomorebiAudioPreset(preset, ctx);
+		} else if (workflow === 'remux') {
+			result = validateAndFixKomorebiRemuxPreset(preset, ctx);
+		}
+		if (result && result.corrections.length > 0) {
+			extra.komorebiPreset = result.preset;
+			const summary = result.corrections
+				.map((c) => `${c.field}${c.from ? `(${c.from}->${c.to ?? ''})` : ''}`)
+				.join(', ');
+			log.info(`任务 ${task.taskName || task.outputFiles?.[0] || 'unnamed'} 触发后端参数自动纠错: ${summary}`);
+		}
+	}
+
 	private buildTaskFFmpegArgs(task: ServiceTask, forceCpu = false): string[] {
 		const outputFile = task.outputFiles?.[0];
 		if (outputFile && task.after.extra?.komorebiWorkflow) {
-			const args = buildKomorebiFFmpegArgs(task.after, outputFile, this.getAvailableEncoderNames(), forceCpu, getKomorebiMediaHints(this.getPrimaryInputInfo(task)));
+			const mediaHints = getKomorebiMediaHints(this.getPrimaryInputInfo(task));
+			this.sanitizeKomorebiTaskPreset(task, mediaHints);
+			const args = buildKomorebiFFmpegArgs(task.after, outputFile, this.getAvailableEncoderNames(), forceCpu, mediaHints);
 			if (args) {
 				return this.applyKomorebiThreadLimit(args, task);
 			}
@@ -310,12 +347,14 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		const remoteOutputFiles = task.outputFiles.map((fileBaseName) => `${os.tmpdir()}/FFBoxDownloadCache/${fileBaseName}`);
 		const outputFile = remoteOutputFiles[0];
 		if (outputFile && task.after.extra?.komorebiWorkflow) {
+			const mediaHints = getKomorebiMediaHints(this.getPrimaryInputInfo(task));
+			this.sanitizeKomorebiTaskPreset(task, mediaHints);
 			const args = buildKomorebiFFmpegArgs(
 				task.after,
 				outputFile,
 				this.getAvailableEncoderNames(),
 				forceCpu,
-				getKomorebiMediaHints(this.getPrimaryInputInfo(task)),
+				mediaHints,
 				`${os.tmpdir()}/FFBoxUploadCache`,
 			);
 			if (args) {

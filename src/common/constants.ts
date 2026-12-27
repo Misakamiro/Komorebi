@@ -1,6 +1,6 @@
 export const version = (() => {
     const info = typeof buildInfo !== 'undefined' ? buildInfo : undefined;
-    let ret = info?.version || '5.40.3';
+    let ret = info?.version || '5.41.0';
     if (!info) {
         ret += ' *';
     } else if (info.isDev && info.gitCommit) {
@@ -8,5 +8,5 @@ export const version = (() => {
     }
     return ret;
 })();
-export const buildNumber = 22;
-//	1.0	1.1	2.0	2.1	2.2	2.3	2.4 2.5 2.6 3.0 4.0 4.1 4.2 4.3 4.4 4.5 5.0 5.1 5.2 5.3 5.40.2 5.40.3
+export const buildNumber = 23;
+//	1.0	1.1	2.0	2.1	2.2	2.3	2.4 2.5 2.6 3.0 4.0 4.1 4.2 4.3 4.4 4.5 5.0 5.1 5.2 5.3 5.40.2 5.40.3 5.41.0

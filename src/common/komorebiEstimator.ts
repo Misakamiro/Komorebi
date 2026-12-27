@@ -6,6 +6,7 @@ import {
 	getKomorebiOutputDimensions,
 	getKomorebiRecommendedFrameRate,
 	getKomorebiVideoAudioBitrateKbps,
+	getKomorebiVideoSceneDefinition,
 	isKomorebiHardwareEncoderName,
 	normalizeKomorebiVideoPreset,
 	parseKomorebiResolution,
@@ -17,6 +18,7 @@ import {
 	type KomorebiVideoPreset,
 	type KomorebiVideoScene,
 } from './komorebiPresets';
+import { parseAndValidateTrimRange } from './komorebiValidator';
 
 export interface KomorebiEstimateInput {
 	durationSec: number;
@@ -147,11 +149,9 @@ const qualitySourceScale = (
 	return ({ 1: 0.92, 2: 0.62, 3: 0.40, 4: 0.24 } as Record<KomorebiQuality, number>)[q];
 };
 
-const sceneBitrateFactor = (scene: KomorebiVideoScene): number => {
-	if (scene === 'anime') return 0.86;
-	if (scene === 'screen') return 0.78;
-	return 1.0;
-};
+const sceneBitrateFactor = (scene: KomorebiVideoScene): number => (
+	getKomorebiVideoSceneDefinition(scene).bitrateFactor
+);
 
 const containerOverhead = (container: KomorebiVideoContainer): number => {
 	switch (container) {
@@ -210,6 +210,12 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 	}
 
 	const preset = normalizeKomorebiVideoPreset(input.preset);
+	const trimRange = parseAndValidateTrimRange(preset.trimStart, preset.trimEnd, durationSec);
+	const effectiveDurationSec = trimRange.durationSec
+		? Math.min(durationSec, trimRange.durationSec)
+		: trimRange.startSec !== undefined && trimRange.startSec > 0
+			? Math.max(0.1, durationSec - trimRange.startSec)
+			: durationSec;
 	const safeSourceDims = parseKomorebiResolution(`${Math.round(input.sourceWidth)}x${Math.round(input.sourceHeight)}`);
 	const sourcePixels = Math.max(1, safeSourceDims.width * safeSourceDims.height);
 	const sourceTotalKbps = (sourceBytes * 8) / 1000 / durationSec;
@@ -314,16 +320,28 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 
 	const sourceDensity = sourceVideoKbps / Math.max(150, referenceKbps * (dstEff / Math.max(0.2, srcEff)));
 	const sourceWeight = sourceDensity < 0.65 ? 0.75 : sourceDensity > 1.65 ? 0.45 : 0.60;
-	const rawVideoKbps = sourceGuidedKbps * sourceWeight + referenceKbps * (1 - sourceWeight);
+	let rawVideoKbps = sourceGuidedKbps * sourceWeight + referenceKbps * (1 - sourceWeight);
 
-	const lowerBound = Math.max(12, referenceKbps * 0.20);
+	if (preset.rateControlMode === 'vbr' && typeof preset.targetVideoBitrateKbps === 'number' && preset.targetVideoBitrateKbps > 0) {
+		rawVideoKbps = preset.targetVideoBitrateKbps;
+	} else if (preset.rateControlMode === 'crf' && typeof preset.customCrf === 'number' && Number.isFinite(preset.customCrf)) {
+		const is63Scale = !isKomorebiHardwareEncoderName(resolvedEncoder) && (preset.codec === 'av1' || preset.codec === 'vp9');
+		const baselineCrf = is63Scale ? 30 : 23;
+		const crfDelta = baselineCrf - preset.customCrf;
+		// Empirically ~6 CRF steps ≈ 2x bitrate
+		rawVideoKbps = rawVideoKbps * Math.pow(2, clamp(crfDelta / 6, -3.5, 3.5));
+	}
+
+	const lowerBound = preset.rateControlMode === 'vbr' ? 100 : Math.max(12, referenceKbps * 0.20);
 	const maxEfficiencyMultiplier = Math.max(1.25, effRatio * 1.35);
-	const upperBound = Math.max(
-		referenceKbps * 2.2,
-		sourceVideoKbps * maxEfficiencyMultiplier * Math.pow(pixelRatio, 0.78) * Math.pow(fpsRatio, 0.55),
-	);
+	const upperBound = preset.rateControlMode === 'vbr'
+		? 150000
+		: Math.max(
+			referenceKbps * 2.2,
+			sourceVideoKbps * maxEfficiencyMultiplier * Math.pow(pixelRatio, 0.78) * Math.pow(fpsRatio, 0.55),
+		);
 	const videoKbps = clamp(rawVideoKbps, Math.min(lowerBound, upperBound), Math.max(lowerBound, upperBound));
-	const estimatedBytes = Math.max(32 * 1024, ((videoKbps + audioKbps) * overhead * durationSec * 1000) / 8);
+	const estimatedBytes = Math.max(scaledFloorBytes(sourceBytes), ((videoKbps + audioKbps) * overhead * effectiveDurationSec * 1000) / 8);
 	const growthRatio = estimatedBytes / sourceBytes;
 
 	return {

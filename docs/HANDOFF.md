@@ -2,13 +2,21 @@
 
 > 更新时间：2026-12-27  
 > 工作目录：`e:\视频转换器`  
-> 当前版本：`package.json` = `5.40.3`  
-> 分支：`main`（上一发布版本 `v5.40.2` / `7aa1e0e`）  
-> 当前状态：**已完成全项目 5 阶段安全与稳定性深度审计修复，全量 10 套自动化测试通过，准备发布 `v5.40.3`。**
+> 当前版本：`package.json` = `5.41.0`  
+> 分支：`main`（上一发布版本 `v5.40.3` / `12ab579`）  
+> 当前状态：**已完成 9 大视频场景 + 4 大音频场景、自定义方案管理、渐进式进阶自定义与前后端自动纠错引擎、GitHub Releases 自动更新系统开发，全量 13 套自动化测试通过，发布 `v5.41.0`。**
 
 ---
 
-## 0. `5.40.3` 全项目深度审计修复摘要
+## 0. `5.41.0` 功能升级与 `5.40.3` 审计修复摘要
+
+### `5.41.0` 新增核心能力
+1. **更广更科学的预设场景体系**：视频压缩场景扩展至 9 个（`general` 默认通用均衡、`anime`、`screen`、`live`、`cinema`、`social`、`lecture`、`archive`、`mastering`），音频转换新增 4 个快捷场景（`music`、`lossless`、`voice`、`compact`）；按编码器独立校准 CRF/CQ 刻度（SVT-AV1/VP9 0–63 刻度）并同步接入体积预测模型。
+2. **自定义方案管理（Profiles）**：新增 `src/common/komorebiProfiles.ts` 与 `KomorebiProfileBar.vue`，支持保存、更新、重命名、删除、恢复默认以及跨设备 JSON 导入/导出（导入自动清洗纠错）。
+3. **渐进式进阶自定义 + 前后端统一自动纠错引擎**：默认收起「进阶自定义」面板保持无脑体验；展开可精细配置码控（CRF/VBR）、8/10-bit 色深、缩放适配（填充/裁切/拉伸）与自定义宽高、HDR→SDR、去隔行、GOP、音频编解码/码率/声道/采样率/响度归一化/音量增益、字幕/元数据/`faststart`、片段裁剪与附加 FFmpeg 参数；新增 `src/common/komorebiValidator.ts` 双端覆盖 20+ 类冲突自动纠错并实时说明。
+4. **GitHub Releases 自动更新**：新增零外部依赖 `src/main/updater.ts` + `UpdateDialog.vue`，支持启动静默检查、手动检查、更新日志、自动区分安装版/便携版、实时下载进度、`SHA-256`/`SHA-512` 哈希校验，以及释放 `KomorebiService.exe` 后安全拉起安装程序。
+
+### `5.40.3` 安全与稳定性审计修复
 
 1. **Electron 主进程 & Preload 安全加固**：`contextIsolation: true` / `nodeIntegration: false` / `sandbox: true` / `webSecurity: true` + `will-navigate` 拦截；Preload 显式 IPC 白名单（移除裸 `process`/`spawn`/`exec`）；渲染进程严格 CSP 并清理旧 DOM-XSS `markdown-render/` 目录；`KOMOREBI_IPC_TOKEN` 每启动随机生成；加固 `will-download`、`openFile`、`getLocalFileChunk`、`listItemsInDirectory` 与 `localConfig`；修复 `createService()` 并发锁与异步 `getMachineId()`。
 2. **后端 API、鉴权与 SSRF 防护**：`sessionManager` 改用 256-bit `crypto.randomBytes(32)` + 24h TTL + 100 LRU 上限 + `constantTimeEqual`；`uiBridge` 移除 `CORS *`，启用 Host/Origin 校验（HTTP + WS）、`KOMOREBI_IPC_TOKEN`、登录限流、`/api/v1/auth/logout`、本地限定 NCM API、鉴权后 256 MiB multipart 上传、`resolveSafeUploadPath` 拦截 Windows 保留设备名与尾随点/空格；`webhookManager` 改用 Node 内置 `http`/`https`（无重定向 + 连接时 DNS 校验）阻断 SSRF 与 DNS Rebinding。

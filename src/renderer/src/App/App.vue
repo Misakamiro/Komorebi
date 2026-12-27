@@ -10,11 +10,13 @@ import { parseFFmpegCodecsToCodecsList, parseFFmpegFiltersToFiltersList, parseFF
 import Popup from '@renderer/components/Popup/Popup';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import MainFrame from './MainFrame/MainFrame.vue';
+import UpdateDialog from '@renderer/components/misc/UpdateDialog.vue';
 import i11n from '@common/i11n/i11n';
 
 const appStore = useAppStore();
 let colorSchemeMediaQuery: MediaQueryList | undefined;
 let colorSchemeListener: (() => void) | undefined;
+let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
 const ipcCleanups: Array<() => void> = [];
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -152,11 +154,12 @@ onMounted(async () => {
 			}
 		}
 		await appStore.hydrateKomorebiGlobalPresets();
+		appStore.hydrateKomorebiProfiles();
 		const storedFrontendSettings = await nodeBridge.localStorage.get('frontendSettings') || {};
 		if (!storedFrontendSettings.colorThemeMode && storedFrontendSettings.colorTheme) {
 			storedFrontendSettings.colorThemeMode = storedFrontendSettings.colorTheme === 'themeDark' ? 'dark' : 'light';
 		}
-		const validFrontendSettings = ['colorTheme', 'colorThemeMode', 'language', 'animationSpeed', 'useIEC', 'useVirtualTaskList'];
+		const validFrontendSettings = ['colorTheme', 'colorThemeMode', 'language', 'animationSpeed', 'useIEC', 'useVirtualTaskList', 'autoCheckUpdate', 'skippedUpdateVersion'];
 		for (const key of Object.keys(storedFrontendSettings)) {
 			if (!validFrontendSettings.includes(key)) {
 				delete storedFrontendSettings[key];
@@ -164,6 +167,24 @@ onMounted(async () => {
 		}
 		appStore.frontendSettings = Object.assign(appStore.frontendSettings, storedFrontendSettings);
 		appStore.applyFrontendSettings(false);
+
+		if (nodeBridge.env === 'electron') {
+			const unsubUpdater = nodeBridge.onUpdaterStateChange((state) => {
+				appStore.syncUpdaterState(state);
+			});
+			ipcCleanups.push(unsubUpdater);
+			nodeBridge.updaterGetState().then((initial) => {
+				if (initial) {
+					appStore.syncUpdaterState(initial);
+				}
+			}).catch(() => {});
+			if (appStore.frontendSettings.autoCheckUpdate !== false) {
+				autoUpdateTimer = setTimeout(() => {
+					autoUpdateTimer = null;
+					void appStore.checkForUpdates(false);
+				}, 3000);
+			}
+		}
 	})();
 
 	// 激活
@@ -178,6 +199,10 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+	if (autoUpdateTimer) {
+		clearTimeout(autoUpdateTimer);
+		autoUpdateTimer = null;
+	}
 	if (colorSchemeMediaQuery && colorSchemeListener) {
 		colorSchemeMediaQuery.removeEventListener?.('change', colorSchemeListener);
 	}
@@ -191,6 +216,7 @@ onUnmounted(() => {
 
 <template>
 	<MainFrame />
+	<UpdateDialog />
 </template>
 
 <style src="./theme.css"></style>

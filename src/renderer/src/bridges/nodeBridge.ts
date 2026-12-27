@@ -2,6 +2,7 @@
 import { IpcRenderer } from 'electron';
 import type { Stats } from 'fs';
 import parsePath from 'parse-path';
+import type { UpdaterState } from '@common/updaterTypes';
 import { getEnv } from '@common/utils';
 
 const cleanPathInput = (value: string) => value.trim().replace(/^["']|["']$/g, '');
@@ -319,6 +320,56 @@ const nodeBridge = {
 
 	getMachineId(): Promise<string> {
 		return window.jsb?.ipcRenderer?.invoke('getMachineId');
+	},
+
+	updaterGetState(): Promise<UpdaterState | undefined> {
+		if (!window.jsb?.ipcRenderer) {
+			return Promise.resolve(undefined);
+		}
+		return window.jsb.ipcRenderer.invoke('updaterGetState');
+	},
+
+	updaterCheck(): Promise<UpdaterState | undefined> {
+		if (!window.jsb?.ipcRenderer) {
+			return Promise.resolve(undefined);
+		}
+		return window.jsb.ipcRenderer.invoke('updaterCheck');
+	},
+
+	updaterDownload(): Promise<UpdaterState | undefined> {
+		if (!window.jsb?.ipcRenderer) {
+			return Promise.resolve(undefined);
+		}
+		return window.jsb.ipcRenderer.invoke('updaterDownload');
+	},
+
+	updaterCancel(): Promise<UpdaterState | undefined> {
+		if (!window.jsb?.ipcRenderer) {
+			return Promise.resolve(undefined);
+		}
+		return window.jsb.ipcRenderer.invoke('updaterCancel');
+	},
+
+	updaterInstall(): Promise<{ ok: boolean; action?: 'installer' | 'revealed'; error?: string }> {
+		if (!window.jsb?.ipcRenderer) {
+			return Promise.resolve({ ok: false, error: 'Desktop runtime required' });
+		}
+		return window.jsb.ipcRenderer.invoke('updaterInstall');
+	},
+
+	onUpdaterStateChange(listener: (state: UpdaterState) => void): () => void {
+		if (!window.jsb?.ipcRenderer) {
+			return () => {};
+		}
+		const wrapped = (_event: any, state: UpdaterState) => {
+			if (state) {
+				listener(state);
+			}
+		};
+		const unsubscribe = window.jsb.ipcRenderer.on('updaterStateChange', wrapped);
+		return typeof unsubscribe === 'function'
+			? unsubscribe
+			: () => window.jsb?.ipcRenderer?.removeListener('updaterStateChange', wrapped);
 	},
 
 	localConfig: {

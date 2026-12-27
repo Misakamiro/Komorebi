@@ -31,6 +31,11 @@ const INVOKE_CHANNELS = new Set([
     'readLicense',
     'getMachineId',
     'localConfig',
+    'updaterGetState',
+    'updaterCheck',
+    'updaterDownload',
+    'updaterCancel',
+    'updaterInstall',
 ]);
 
 const RECEIVE_CHANNELS = new Set([
@@ -39,6 +44,7 @@ const RECEIVE_CHANNELS = new Set([
     'downloadProgress',
     'debugMessage',
     'menuItemClicked',
+    'updaterStateChange',
 ]);
 
 // Map<channel, Map<originalListener, Set<wrappedListener>>>

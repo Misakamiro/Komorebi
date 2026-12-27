@@ -7,8 +7,24 @@ import nodeBridge from '@renderer/bridges/nodeBridge';
 import showMenu from '@renderer/components/Menu/Menu';
 import { ServiceBridgeStatus } from '@renderer/bridges/serviceBridge';
 import IconX from '@renderer/assets/×.svg?component';
+import i11n from '@common/i11n/i11n';
 
 const appStore = useAppStore();
+
+const showUpdateBadge = computed(() => {
+	const u = appStore.updater;
+	if (!u.latestVersion) return false;
+	if (u.status === 'downloading' || u.status === 'downloaded') return true;
+	return u.status === 'available' && u.latestVersion !== appStore.frontendSettings.skippedUpdateVersion;
+});
+const updateBadgeLabel = computed(() => {
+	appStore.frontendSettings.language;
+	const u = appStore.updater;
+	if (u.status === 'downloading') {
+		return `${u.downloadPercent.toFixed(0)}%`;
+	}
+	return i11n.frontend.updater.badgeAvailable(u.latestVersion);
+});
 
 const isUndoneTaskStatus = (status: TaskStatus) => [
 	TaskStatus.idle_queued,
@@ -151,6 +167,13 @@ const handleTabCloseClicked = (server: Server, event: MouseEvent) => {
 				</div>
 			</TransitionGroup>
 		</div>
+		<button
+			v-if="showUpdateBadge"
+			class="update-badge"
+			@click="appStore.showUpdateDialog = true"
+		>
+			{{ updateBadgeLabel }}
+		</button>
 	</div>
 
 </template>
@@ -160,6 +183,28 @@ const handleTabCloseClicked = (server: Server, event: MouseEvent) => {
 		position: relative;
 		height: 36px;
 		padding: 0 176px 0 92px;
+		display: flex;
+		align-items: center;
+		.update-badge {
+			flex: 0 0 auto;
+			margin-left: 8px;
+			margin-top: 4px;
+			height: 22px;
+			padding: 0 10px;
+			border-radius: 999px;
+			border: 1px solid hwb(var(--primaryColor) / 0.35);
+			background: hwb(var(--primaryColor) / 0.14);
+			color: hwb(var(--primaryColor));
+			font-size: 11.5px;
+			font-weight: 600;
+			cursor: pointer;
+			-webkit-app-region: no-drag;
+			transition: background var(--motion-standard) ease, transform var(--motion-standard) var(--ease-elegant);
+			&:hover {
+				background: hwb(var(--primaryColor) / 0.22);
+				transform: translateY(-1px);
+			}
+		}
 		.tabArea {
 			// height: 100%;
 			// box-sizing: border-box;

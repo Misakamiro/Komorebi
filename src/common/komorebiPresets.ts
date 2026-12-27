@@ -1,20 +1,45 @@
 import { defaultParams } from './defaultParams';
 import { getPathBaseName, joinPathPreserveUnc, normalizeDirectoryPathForKomorebi, normalizeFilesystemPathForKomorebi, stripOuterQuotes } from './filePath';
 import { InputInfo, NcmTaskParams, OutputParams } from './types';
+import {
+	KOMOREBI_AUDIO_SCENES,
+	KOMOREBI_VIDEO_SCENES,
+	parseAndValidateTrimRange,
+	sanitizeExtraFfmpegArgs,
+	validateAndFixKomorebiAudioPreset,
+	validateAndFixKomorebiRemuxPreset,
+	validateAndFixKomorebiVideoPreset,
+} from './komorebiValidator';
 
 export type KomorebiWorkflow = 'video-compress' | 'audio-convert' | 'remux' | 'ncm';
 export type KomorebiMode = 'normal';
-export type KomorebiVideoScene = 'anime' | 'screen' | 'live';
+export type KomorebiVideoScene =
+	| 'general'
+	| 'anime'
+	| 'screen'
+	| 'live'
+	| 'cinema'
+	| 'social'
+	| 'lecture'
+	| 'archive'
+	| 'mastering';
+export type KomorebiAudioScene = 'music' | 'lossless' | 'voice' | 'compact';
 export type KomorebiVideoCodec = 'h264' | 'hevc' | 'av1' | 'vp9' | 'mpeg4' | 'gif' | 'amv';
 export type KomorebiQuality = 1 | 2 | 3 | 4;
 export type KomorebiAudioSource = 'source' | 'none' | 'external';
 export type KomorebiVideoContainer = 'mp4' | 'mkv' | 'webm' | 'mov' | 'm4v' | 'flv' | 'ts' | 'avi' | 'gif' | 'amv';
 export type KomorebiVideoAspectRatio = 'source' | '16:9' | '4:3' | '1:1' | '9:16' | '21:9';
-export type KomorebiVideoResolution = 'source' | '72p' | '96p' | '120p' | '240p' | '480p' | '720p' | '1080p' | '1440p' | '2160p';
+export type KomorebiVideoResolution = 'source' | '72p' | '96p' | '120p' | '240p' | '480p' | '720p' | '1080p' | '1440p' | '2160p' | 'custom';
 export type KomorebiFrameRate = 'auto' | 5 | 10 | 12 | 15 | 24 | 25 | 30 | 48 | 50 | 60 | 75 | 90 | 100 | 120 | 144 | 165 | 240;
 export type KomorebiGifFps = KomorebiFrameRate;
 export type KomorebiEncodeSpeed = 'fast' | 'balanced' | 'low';
 export type KomorebiHardwareEncoder = 'auto' | 'nvidia' | 'intel' | 'amd' | 'cpu';
+export type KomorebiRateControlMode = 'auto' | 'crf' | 'vbr';
+export type KomorebiPixelFormatMode = 'auto' | '8bit' | '10bit';
+export type KomorebiScaleMode = 'pad' | 'crop' | 'stretch';
+export type KomorebiKeyintMode = 'auto' | 'short' | 'standard' | 'long';
+export type KomorebiSubtitleMode = 'auto' | 'copy' | 'none';
+export type KomorebiVideoAudioCodec = 'auto' | 'copy' | 'aac' | 'opus' | 'mp3' | 'flac' | 'ac3';
 export type KomorebiAudioFormat = 'mp3' | 'flac' | 'wav' | 'aac' | 'm4a' | 'ogg' | 'wma' | 'opus' | 'ac3' | 'mp2';
 export type KomorebiRemuxContainer = 'mp4' | 'mkv' | 'mov' | 'm4v' | 'webm' | 'flv' | 'avi' | 'ts' | 'wmv' | '3gp' | 'amv';
 
@@ -26,19 +51,50 @@ export interface KomorebiVideoPreset {
 	audioSource: KomorebiAudioSource;
 	aspectRatio?: KomorebiVideoAspectRatio;
 	resolution?: KomorebiVideoResolution;
+	customWidth?: number;
+	customHeight?: number;
+	scaleMode?: KomorebiScaleMode;
 	frameRate?: KomorebiFrameRate;
 	/** @deprecated Kept for old persisted settings. Use frameRate instead. */
 	gifFps?: KomorebiGifFps;
 	encodeSpeed?: KomorebiEncodeSpeed;
 	hardwareEncoder?: KomorebiHardwareEncoder;
+	rateControlMode?: KomorebiRateControlMode;
+	customCrf?: number;
+	targetVideoBitrateKbps?: number;
+	pixelFormat?: KomorebiPixelFormatMode;
+	hdrToSdr?: boolean;
+	deinterlace?: boolean;
+	keyintMode?: KomorebiKeyintMode;
+	audioCodec?: KomorebiVideoAudioCodec;
+	audioBitrateKbps?: number;
+	audioChannels?: 'source' | 1 | 2 | 6;
+	audioSampleRate?: 'source' | 22050 | 44100 | 48000;
+	audioLoudnorm?: boolean;
+	subtitleMode?: KomorebiSubtitleMode;
+	keepMetadata?: boolean;
+	faststart?: boolean;
+	trimStart?: string;
+	trimEnd?: string;
+	extraFfmpegArgs?: string;
 	externalAudio?: string;
 	outputDir?: string;
 	outputNameTemplate?: string;
 }
 
 export interface KomorebiAudioPreset {
+	scene?: KomorebiAudioScene;
 	format: KomorebiAudioFormat;
 	quality: KomorebiQuality;
+	customBitrateKbps?: number;
+	sampleRate?: 'source' | 22050 | 44100 | 48000 | 96000;
+	channels?: 'source' | 1 | 2 | 6;
+	loudnorm?: boolean;
+	volumeDb?: number;
+	keepMetadata?: boolean;
+	trimStart?: string;
+	trimEnd?: string;
+	extraFfmpegArgs?: string;
 	outputDir?: string;
 	outputNameTemplate?: string;
 }
@@ -50,10 +106,198 @@ export interface KomorebiRemuxPreset {
 	resolution?: KomorebiVideoResolution;
 	frameRate?: KomorebiFrameRate;
 	encodeSpeed?: KomorebiEncodeSpeed;
+	subtitleMode?: KomorebiSubtitleMode;
+	keepMetadata?: boolean;
+	faststart?: boolean;
+	trimStart?: string;
+	trimEnd?: string;
 	externalAudio?: string;
 	outputDir?: string;
 	outputNameTemplate?: string;
 }
+
+export interface KomorebiVideoSceneDefinition {
+	value: KomorebiVideoScene;
+	crfOffset: number;
+	bitrateFactor: number;
+	recommended: Partial<KomorebiVideoPreset>;
+}
+
+export interface KomorebiAudioSceneDefinition {
+	value: KomorebiAudioScene;
+	recommended: Partial<KomorebiAudioPreset>;
+}
+
+export const komorebiVideoSceneCatalog: KomorebiVideoSceneDefinition[] = [
+	{
+		value: 'general',
+		crfOffset: 0,
+		bitrateFactor: 0.94,
+		recommended: {
+			codec: 'hevc',
+			container: 'mp4',
+			quality: 2,
+			pixelFormat: 'auto',
+			frameRate: 'auto',
+			resolution: 'source',
+			keyintMode: 'auto',
+			faststart: true,
+		},
+	},
+	{
+		value: 'anime',
+		crfOffset: 0,
+		bitrateFactor: 0.86,
+		recommended: {
+			codec: 'hevc',
+			container: 'mp4',
+			quality: 2,
+			pixelFormat: 'auto',
+			frameRate: 'auto',
+			resolution: 'source',
+			keyintMode: 'auto',
+			faststart: true,
+		},
+	},
+	{
+		value: 'screen',
+		crfOffset: 0,
+		bitrateFactor: 0.78,
+		recommended: {
+			codec: 'hevc',
+			container: 'mp4',
+			quality: 2,
+			pixelFormat: 'auto',
+			frameRate: 'auto',
+			resolution: 'source',
+			keyintMode: 'standard',
+			faststart: true,
+		},
+	},
+	{
+		value: 'live',
+		crfOffset: 0,
+		bitrateFactor: 1.0,
+		recommended: {
+			codec: 'hevc',
+			container: 'mp4',
+			quality: 2,
+			pixelFormat: 'auto',
+			frameRate: 'auto',
+			resolution: 'source',
+			keyintMode: 'auto',
+			faststart: true,
+		},
+	},
+	{
+		value: 'cinema',
+		crfOffset: -2,
+		bitrateFactor: 1.15,
+		recommended: {
+			codec: 'hevc',
+			container: 'mkv',
+			quality: 1,
+			pixelFormat: '10bit',
+			frameRate: 'auto',
+			resolution: 'source',
+			subtitleMode: 'auto',
+			keyintMode: 'auto',
+		},
+	},
+	{
+		value: 'social',
+		crfOffset: 0,
+		bitrateFactor: 0.92,
+		recommended: {
+			codec: 'h264',
+			container: 'mp4',
+			quality: 2,
+			pixelFormat: '8bit',
+			frameRate: 'auto',
+			resolution: 'source',
+			audioCodec: 'aac',
+			audioBitrateKbps: 128,
+			faststart: true,
+		},
+	},
+	{
+		value: 'lecture',
+		crfOffset: 2,
+		bitrateFactor: 0.56,
+		recommended: {
+			codec: 'hevc',
+			container: 'mp4',
+			quality: 3,
+			pixelFormat: '8bit',
+			frameRate: 24,
+			resolution: 'source',
+			audioChannels: 1,
+			audioBitrateKbps: 64,
+			keyintMode: 'long',
+			faststart: true,
+		},
+	},
+	{
+		value: 'archive',
+		crfOffset: 3,
+		bitrateFactor: 0.65,
+		recommended: {
+			codec: 'hevc',
+			container: 'mp4',
+			quality: 3,
+			pixelFormat: '8bit',
+			frameRate: 'auto',
+			resolution: 'source',
+			audioBitrateKbps: 64,
+			keyintMode: 'long',
+			faststart: true,
+		},
+	},
+	{
+		value: 'mastering',
+		crfOffset: -3,
+		bitrateFactor: 1.45,
+		recommended: {
+			codec: 'h264',
+			container: 'mov',
+			quality: 1,
+			pixelFormat: '8bit',
+			frameRate: 'auto',
+			resolution: 'source',
+			audioCodec: 'aac',
+			audioBitrateKbps: 256,
+			keyintMode: 'short',
+			faststart: true,
+		},
+	},
+];
+
+export const komorebiAudioSceneCatalog: KomorebiAudioSceneDefinition[] = [
+	{
+		value: 'music',
+		recommended: { format: 'mp3', quality: 2, sampleRate: 'source', channels: 'source', loudnorm: false, customBitrateKbps: undefined },
+	},
+	{
+		value: 'lossless',
+		recommended: { format: 'flac', quality: 1, sampleRate: 'source', channels: 'source', loudnorm: false, customBitrateKbps: undefined },
+	},
+	{
+		value: 'voice',
+		recommended: { format: 'opus', quality: 3, sampleRate: 48000, channels: 1, loudnorm: true, customBitrateKbps: 64 },
+	},
+	{
+		value: 'compact',
+		recommended: { format: 'aac', quality: 3, sampleRate: 44100, channels: 2, loudnorm: false, customBitrateKbps: 96 },
+	},
+];
+
+export const getKomorebiVideoSceneDefinition = (scene?: KomorebiVideoScene): KomorebiVideoSceneDefinition => (
+	komorebiVideoSceneCatalog.find((item) => item.value === scene) || komorebiVideoSceneCatalog[0]
+);
+
+export const getKomorebiAudioSceneDefinition = (scene?: KomorebiAudioScene): KomorebiAudioSceneDefinition => (
+	komorebiAudioSceneCatalog.find((item) => item.value === scene) || komorebiAudioSceneCatalog[0]
+);
 
 export interface KomorebiMediaHints {
 	hasVideo?: boolean;
@@ -78,25 +322,50 @@ export interface KomorebiFFmpegBuildOptions {
 }
 
 export const defaultKomorebiVideoPreset: KomorebiVideoPreset = {
-	scene: 'anime',
+	scene: 'general',
 	codec: 'hevc',
 	quality: 2,
 	container: 'mp4',
 	audioSource: 'source',
 	aspectRatio: 'source',
 	resolution: 'source',
+	scaleMode: 'pad',
 	frameRate: 'auto',
 	gifFps: 'auto',
 	encodeSpeed: 'balanced',
 	hardwareEncoder: 'auto',
+	rateControlMode: 'auto',
+	pixelFormat: 'auto',
+	hdrToSdr: false,
+	deinterlace: false,
+	keyintMode: 'auto',
+	audioCodec: 'auto',
+	audioChannels: 'source',
+	audioSampleRate: 'source',
+	audioLoudnorm: false,
+	subtitleMode: 'auto',
+	keepMetadata: true,
+	faststart: true,
+	trimStart: '',
+	trimEnd: '',
+	extraFfmpegArgs: '',
 	externalAudio: '',
 	outputDir: '',
 	outputNameTemplate: '',
 };
 
 export const defaultKomorebiAudioPreset: KomorebiAudioPreset = {
+	scene: 'music',
 	format: 'mp3',
 	quality: 2,
+	sampleRate: 'source',
+	channels: 'source',
+	loudnorm: false,
+	volumeDb: 0,
+	keepMetadata: true,
+	trimStart: '',
+	trimEnd: '',
+	extraFfmpegArgs: '',
 	outputDir: '',
 	outputNameTemplate: '',
 };
@@ -108,6 +377,11 @@ export const defaultKomorebiRemuxPreset: KomorebiRemuxPreset = {
 	resolution: 'source',
 	frameRate: 'auto',
 	encodeSpeed: 'balanced',
+	subtitleMode: 'auto',
+	keepMetadata: true,
+	faststart: true,
+	trimStart: '',
+	trimEnd: '',
 	externalAudio: '',
 	outputDir: '',
 	outputNameTemplate: '',
@@ -155,7 +429,7 @@ export const komorebiVideoAudioBitratesKbps: Record<KomorebiQuality, number> = {
 };
 
 export const getKomorebiVideoAudioBitrateKbps = (
-	preset: Pick<KomorebiVideoPreset, 'container' | 'codec' | 'quality' | 'audioSource'>,
+	preset: Pick<KomorebiVideoPreset, 'container' | 'codec' | 'quality' | 'audioSource' | 'audioCodec' | 'audioBitrateKbps'>,
 	hints?: Pick<KomorebiMediaHints, 'hasAudio' | 'audioBitrate'>,
 ): number => {
 	if (preset.container === 'gif') {
@@ -169,6 +443,15 @@ export const getKomorebiVideoAudioBitrateKbps = (
 	}
 	if (preset.audioSource === 'source' && hints?.hasAudio === false) {
 		return 0;
+	}
+	if (preset.audioCodec === 'flac') {
+		return 900;
+	}
+	if (preset.audioCodec === 'copy') {
+		return Number.isFinite(hints?.audioBitrate) && hints!.audioBitrate! > 0 ? Math.round(hints!.audioBitrate!) : 192;
+	}
+	if (typeof preset.audioBitrateKbps === 'number' && Number.isFinite(preset.audioBitrateKbps) && preset.audioBitrateKbps > 0) {
+		return Math.round(preset.audioBitrateKbps);
 	}
 	const target = komorebiVideoAudioBitratesKbps[preset.quality || 2] || 128;
 	if (
@@ -330,7 +613,7 @@ const aspectRatioValues: Record<Exclude<KomorebiVideoAspectRatio, 'source'>, num
 	'21:9': 21 / 9,
 };
 
-const resolutionHeights: Record<Exclude<KomorebiVideoResolution, 'source'>, number> = {
+const resolutionHeights: Record<Exclude<KomorebiVideoResolution, 'source' | 'custom'>, number> = {
 	'72p': 72,
 	'96p': 96,
 	'120p': 120,
@@ -405,6 +688,7 @@ export const komorebiVideoResolutions: { value: KomorebiVideoResolution; label: 
 	{ value: '1080p', label: '1080p' },
 	{ value: '1440p', label: '1440p' },
 	{ value: '2160p', label: '2160p' },
+	{ value: 'custom', label: 'Custom' },
 ];
 
 export const komorebiFrameRateOptions: { value: KomorebiFrameRate; label: string }[] = [
@@ -449,9 +733,13 @@ export const getKomorebiResolutionOptions = (
 	sourceWidth = 1920,
 	sourceHeight = 1080,
 	sourceLabel = 'Source',
+	customLabel = 'Custom',
 ) => komorebiVideoResolutions.map((item) => {
 	if (item.value === 'source') {
 		return { ...item, label: sourceLabel };
+	}
+	if (item.value === 'custom') {
+		return { ...item, label: customLabel };
 	}
 	const { width, height } = getKomorebiOutputDimensions(
 		sourceWidth,
@@ -468,7 +756,7 @@ export const getKomorebiResolutionOptions = (
 export const getKomorebiOutputDimensions = (
 	sourceWidth: number,
 	sourceHeight: number,
-	preset: Pick<KomorebiVideoPreset, 'aspectRatio' | 'resolution' | 'quality'>,
+	preset: Pick<KomorebiVideoPreset, 'aspectRatio' | 'resolution' | 'quality' | 'customWidth' | 'customHeight'>,
 	mode: 'video' | 'gif' = 'video',
 ) => {
 	const safeWidth = Number.isFinite(sourceWidth) && sourceWidth > 0 ? sourceWidth : 1920;
@@ -480,6 +768,15 @@ export const getKomorebiOutputDimensions = (
 		? rawSourceRatio
 		: 16 / 9;
 	const targetRatio = aspectRatio === 'source' ? sourceRatio : aspectRatioValues[aspectRatio];
+
+	if (resolution === 'custom') {
+		const cw = Number(preset.customWidth);
+		const ch = Number(preset.customHeight);
+		return {
+			width: even(Number.isFinite(cw) && cw >= 16 ? Math.min(7680, cw) : safeWidth),
+			height: even(Number.isFinite(ch) && ch >= 16 ? Math.min(4320, ch) : safeHeight),
+		};
+	}
 
 	if (mode === 'gif' && resolution === 'source') {
 		const profile = getKomorebiGifEncodeProfile(preset.quality || 2);
@@ -511,15 +808,30 @@ const getKomorebiScaleFlags = (speed?: KomorebiEncodeSpeed) => {
 	return 'bicubic';
 };
 
-export const getKomorebiVideoTransformFilter = (preset: Pick<KomorebiVideoPreset, 'aspectRatio' | 'resolution' | 'encodeSpeed'>) => {
+export const getKomorebiVideoTransformFilter = (
+	preset: Pick<KomorebiVideoPreset, 'aspectRatio' | 'resolution' | 'encodeSpeed' | 'scaleMode' | 'customWidth' | 'customHeight'>,
+) => {
 	const aspectRatio = preset.aspectRatio || 'source';
 	const resolution = preset.resolution || 'source';
+	const scaleMode = preset.scaleMode || 'pad';
 	const scaleFlags = getKomorebiScaleFlags(preset.encodeSpeed);
+
+	if (resolution === 'custom') {
+		const { width, height } = getKomorebiOutputDimensions(1920, 1080, { ...preset, quality: 2 } as KomorebiVideoPreset, 'video');
+		if (scaleMode === 'stretch') {
+			return `scale=${width}:${height}:flags=${scaleFlags},setsar=1`;
+		}
+		if (scaleMode === 'crop') {
+			return `scale='trunc(iw*sar/2)*2':'trunc(ih/2)*2':flags=${scaleFlags},scale=${width}:${height}:force_original_aspect_ratio=increase:flags=${scaleFlags},crop=${width}:${height},setsar=1`;
+		}
+		return `scale='trunc(iw*sar/2)*2':'trunc(ih/2)*2':flags=${scaleFlags},scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=${scaleFlags},pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1`;
+	}
+
 	if (aspectRatio === 'source' && resolution === 'source') {
 		return '';
 	}
 	if (aspectRatio === 'source') {
-		const height = resolutionHeights[resolution as Exclude<KomorebiVideoResolution, 'source'>];
+		const height = resolutionHeights[resolution as Exclude<KomorebiVideoResolution, 'source' | 'custom'>];
 		if (!height) {
 			return '';
 		}
@@ -530,9 +842,18 @@ export const getKomorebiVideoTransformFilter = (preset: Pick<KomorebiVideoPreset
 		return '';
 	}
 	if (resolution === 'source') {
+		if (scaleMode === 'crop') {
+			return `scale='trunc(iw*sar/2)*2':'trunc(ih/2)*2':flags=${scaleFlags},crop=w='trunc(min(iw,ih*${ratio})/2)*2':h='trunc(min(ih,iw/${ratio})/2)*2',setsar=1`;
+		}
 		return `scale='trunc(iw*sar/2)*2':'trunc(ih/2)*2':flags=${scaleFlags},pad=w='ceil(max(iw,ih*${ratio})/2)*2':h='ceil(max(ih,iw/${ratio})/2)*2':x='(ow-iw)/2':y='(oh-ih)/2':color=black,setsar=1`;
 	}
 	const { width, height } = getKomorebiOutputDimensions(1920, 1080, { ...preset, quality: 2 } as KomorebiVideoPreset, 'video');
+	if (scaleMode === 'stretch') {
+		return `scale=${width}:${height}:flags=${scaleFlags},setsar=1`;
+	}
+	if (scaleMode === 'crop') {
+		return `scale='trunc(iw*sar/2)*2':'trunc(ih/2)*2':flags=${scaleFlags},scale=${width}:${height}:force_original_aspect_ratio=increase:flags=${scaleFlags},crop=${width}:${height},setsar=1`;
+	}
 	return `scale='trunc(iw*sar/2)*2':'trunc(ih/2)*2':flags=${scaleFlags},scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=${scaleFlags},pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1`;
 };
 
@@ -546,8 +867,10 @@ const isKomorebiEquivalentFrameRate = (left?: number, right?: number) => {
 	return Math.abs(left! - right!) <= tolerance;
 };
 
+const HDR_TO_SDR_FILTER = 'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p';
+
 export const getKomorebiVideoFilter = (
-	preset: Pick<KomorebiVideoPreset, 'container' | 'quality' | 'aspectRatio' | 'resolution' | 'frameRate' | 'gifFps' | 'encodeSpeed'>,
+	preset: Pick<KomorebiVideoPreset, 'container' | 'quality' | 'aspectRatio' | 'resolution' | 'customWidth' | 'customHeight' | 'scaleMode' | 'frameRate' | 'gifFps' | 'encodeSpeed' | 'deinterlace' | 'hdrToSdr'>,
 	sourceFps?: number,
 	mode: 'video' | 'remux' = 'video',
 ) => {
@@ -560,8 +883,10 @@ export const getKomorebiVideoFilter = (
 		? undefined
 		: targetFps;
 	return joinKomorebiVideoFilters(
+		preset.deinterlace && preset.container !== 'amv' ? 'yadif=0:-1:1' : '',
 		fps ? `fps=${fps}` : '',
 		getKomorebiVideoTransformFilter(preset),
+		preset.hdrToSdr && preset.container !== 'amv' ? HDR_TO_SDR_FILTER : '',
 	);
 };
 
@@ -570,11 +895,15 @@ const getKomorebiGifTransformFilter = (preset: KomorebiVideoPreset, sourceFps?: 
 	const aspectRatio = preset.aspectRatio || 'source';
 	const resolution = preset.resolution || 'source';
 	const scaleFlags = getKomorebiScaleFlags(preset.encodeSpeed);
+	if (resolution === 'custom') {
+		const { width, height } = getKomorebiOutputDimensions(sourceWidth, sourceHeight, preset, 'gif');
+		return `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=${scaleFlags}`;
+	}
 	if (aspectRatio === 'source' && resolution === 'source') {
 		return `scale='min(${profile.width},iw)':-2:flags=${scaleFlags}`;
 	}
 	if (aspectRatio === 'source') {
-		const height = resolutionHeights[resolution as Exclude<KomorebiVideoResolution, 'source'>];
+		const height = resolutionHeights[resolution as Exclude<KomorebiVideoResolution, 'source' | 'custom'>];
 		if (!height) {
 			return `scale='min(${profile.width},iw)':-2:flags=${scaleFlags}`;
 		}
@@ -592,6 +921,16 @@ export const getKomorebiGifFilter = (quality: KomorebiQuality, progressProbe = f
 };
 
 const sceneParams = {
+	general: {
+		x265High: 'limit-sao=1:bframes=6:aq-mode=2:aq-strength=0.9',
+		x265Low: 'limit-sao=1:bframes=6:aq-mode=2',
+		svtHigh: 'tune=0:enable-overlays=1:scd=1',
+		svtLow: 'tune=0:enable-overlays=1:scd=1',
+		hwPresetHigh: 'p4',
+		hwPresetLow: 'p3',
+		x264Tune: '',
+		defaultKeyint: 250,
+	},
 	anime: {
 		x265High: 'limit-sao=1:bframes=8:psy-rd=1.0:aq-mode=3:aq-strength=0.8:deblock=0,0',
 		x265Low: 'limit-sao=1:bframes=8:psy-rd=0.6:aq-mode=3:deblock=1,1:qcomp=0.6',
@@ -599,6 +938,8 @@ const sceneParams = {
 		svtLow: 'tune=0:enable-overlays=1:scd=1',
 		hwPresetHigh: 'p4',
 		hwPresetLow: 'p3',
+		x264Tune: 'animation',
+		defaultKeyint: 250,
 	},
 	screen: {
 		x265High: 'strong-intra-smoothing=0:rect=0:aq-mode=1:deblock=-1,-1:bframes=8:keyint=300',
@@ -607,14 +948,68 @@ const sceneParams = {
 		svtLow: 'tune=0:enable-overlays=1:scd=1:scm=2',
 		hwPresetHigh: 'p4',
 		hwPresetLow: 'p4',
+		x264Tune: '',
+		defaultKeyint: 300,
 	},
 	live: {
 		x265High: 'no-sao=1:bframes=4:psy-rd=1.5:psy-rdoq=2.0:aq-mode=2',
 		x265Low: 'limit-sao=1:bframes=4:psy-rd=1.0:aq-mode=2',
-		svtHigh: 'tune=2:film-grain=8',
+		svtHigh: 'tune=2:film-grain=6',
 		svtLow: 'tune=2:film-grain=4',
 		hwPresetHigh: 'p5',
 		hwPresetLow: 'p4',
+		x264Tune: 'film',
+		defaultKeyint: 250,
+	},
+	cinema: {
+		x265High: 'no-sao=1:bframes=6:psy-rd=1.8:psy-rdoq=2.2:aq-mode=3:aq-strength=0.9:deblock=-1,-1',
+		x265Low: 'no-sao=1:bframes=6:psy-rd=1.4:aq-mode=3:deblock=-1,-1',
+		svtHigh: 'tune=2:film-grain=8:enable-overlays=1',
+		svtLow: 'tune=2:film-grain=6:enable-overlays=1',
+		hwPresetHigh: 'p6',
+		hwPresetLow: 'p5',
+		x264Tune: 'film',
+		defaultKeyint: 240,
+	},
+	social: {
+		x265High: 'limit-sao=1:bframes=4:aq-mode=2:keyint=120',
+		x265Low: 'limit-sao=1:bframes=4:aq-mode=2:keyint=120',
+		svtHigh: 'tune=0:enable-overlays=1:scd=1',
+		svtLow: 'tune=0:enable-overlays=1:scd=1',
+		hwPresetHigh: 'p4',
+		hwPresetLow: 'p3',
+		x264Tune: '',
+		defaultKeyint: 120,
+	},
+	lecture: {
+		x265High: 'strong-intra-smoothing=0:rect=0:aq-mode=1:deblock=-1,-1:bframes=8:keyint=600',
+		x265Low: 'strong-intra-smoothing=0:rect=0:aq-mode=1:deblock=-1,-1:bframes=8:keyint=600',
+		svtHigh: 'tune=0:enable-overlays=1:scd=1:scm=2',
+		svtLow: 'tune=0:enable-overlays=1:scd=1:scm=2',
+		hwPresetHigh: 'p4',
+		hwPresetLow: 'p3',
+		x264Tune: 'stillimage',
+		defaultKeyint: 600,
+	},
+	archive: {
+		x265High: 'limit-sao=1:bframes=8:aq-mode=2:keyint=300',
+		x265Low: 'limit-sao=1:bframes=8:aq-mode=2:keyint=300',
+		svtHigh: 'tune=0:enable-overlays=1:scd=1',
+		svtLow: 'tune=0:enable-overlays=1:scd=1',
+		hwPresetHigh: 'p4',
+		hwPresetLow: 'p3',
+		x264Tune: '',
+		defaultKeyint: 300,
+	},
+	mastering: {
+		x265High: 'no-sao=1:bframes=2:psy-rd=1.6:aq-mode=2:keyint=30',
+		x265Low: 'no-sao=1:bframes=2:psy-rd=1.2:aq-mode=2:keyint=30',
+		svtHigh: 'tune=0:enable-overlays=1',
+		svtLow: 'tune=0:enable-overlays=1',
+		hwPresetHigh: 'p5',
+		hwPresetLow: 'p4',
+		x264Tune: 'film',
+		defaultKeyint: 30,
 	},
 } satisfies Record<KomorebiVideoScene, {
 	x265High: string;
@@ -623,6 +1018,8 @@ const sceneParams = {
 	svtLow: string;
 	hwPresetHigh: string;
 	hwPresetLow: string;
+	x264Tune: string;
+	defaultKeyint: number;
 }>;
 
 const cloneDefaultParams = (): OutputParams => JSON.parse(JSON.stringify(defaultParams));
@@ -748,84 +1145,35 @@ export const komorebiNcmFormats: { value: NonNullable<NcmTaskParams['targetForma
 ];
 
 export function normalizeKomorebiVideoPreset(preset: KomorebiVideoPreset): KomorebiVideoPreset {
-	const normalized = { ...defaultKomorebiVideoPreset, ...preset };
-	const parsedQuality = Math.round(Number(normalized.quality));
-	normalized.quality = (Number.isFinite(parsedQuality) ? Math.max(1, Math.min(4, parsedQuality)) : defaultKomorebiVideoPreset.quality) as KomorebiQuality;
-	if (!(['anime', 'screen', 'live'] as KomorebiVideoScene[]).includes(normalized.scene)) {
-		normalized.scene = defaultKomorebiVideoPreset.scene;
-	}
-	if (!komorebiVideoContainers.some((item) => item.value === normalized.container)) {
-		normalized.container = defaultKomorebiVideoPreset.container;
-	}
-	if (!komorebiVideoAspectRatios.some((item) => item.value === normalized.aspectRatio)) {
-		normalized.aspectRatio = 'source';
-	}
-	if (!komorebiVideoResolutions.some((item) => item.value === normalized.resolution)) {
-		normalized.resolution = 'source';
-	}
-	normalized.frameRate = normalizeKomorebiFrameRateValue(
-		normalized.frameRate,
-		normalizeKomorebiFrameRateValue(normalized.gifFps, defaultKomorebiVideoPreset.frameRate || 'auto'),
+	const merged: KomorebiVideoPreset = { ...defaultKomorebiVideoPreset, ...preset };
+	merged.frameRate = normalizeKomorebiFrameRateValue(
+		merged.frameRate,
+		normalizeKomorebiFrameRateValue(merged.gifFps, defaultKomorebiVideoPreset.frameRate || 'auto'),
 	);
-	normalized.gifFps = normalized.frameRate;
-	if (!komorebiEncodeSpeeds.some((item) => item.value === normalized.encodeSpeed)) {
-		normalized.encodeSpeed = defaultKomorebiVideoPreset.encodeSpeed;
-	}
-	if (!komorebiHardwareEncoders.some((item) => item.value === normalized.hardwareEncoder)) {
-		normalized.hardwareEncoder = defaultKomorebiVideoPreset.hardwareEncoder;
-	}
+	merged.gifFps = merged.frameRate;
+	const { preset: normalized } = validateAndFixKomorebiVideoPreset(merged);
 	if (normalized.container === 'amv') {
 		const amvProfile = getKomorebiAmvQualityProfile(normalized.quality);
-		normalized.codec = 'amv';
 		normalized.frameRate = normalized.frameRate === 'auto'
 			? amvProfile.frameRate
 			: getKomorebiAmvFrameRate(normalized.frameRate);
 		normalized.gifFps = normalized.frameRate;
-		if (normalized.audioSource === 'none') {
-			normalized.audioSource = 'source';
-		}
-	} else if (normalized.container === 'gif') {
-		normalized.codec = 'gif';
-		normalized.audioSource = 'none';
-	} else if (normalized.container === 'webm' && !['av1', 'vp9'].includes(normalized.codec)) {
-		normalized.codec = 'av1';
-	} else if (normalized.codec === 'gif' || normalized.codec === 'amv') {
-		normalized.codec = 'h264';
-	} else if (normalized.container === 'flv') {
-		normalized.codec = 'h264';
-	} else if (normalized.container === 'mov' && (normalized.codec === 'av1' || normalized.codec === 'vp9')) {
-		normalized.codec = 'h264';
-	} else if (normalized.container === 'm4v' && normalized.codec !== 'mpeg4') {
-		normalized.codec = 'h264';
-	} else if (normalized.container === 'avi') {
-		if (normalized.codec !== 'h264' && normalized.codec !== 'mpeg4') {
-			normalized.codec = 'h264';
-		}
-		if (normalized.frameRate === 'auto') {
-			normalized.frameRate = defaultKomorebiAviFrameRate;
-			normalized.gifFps = normalized.frameRate;
-		}
-	} else if (normalized.container === 'ts' && (normalized.codec === 'av1' || normalized.codec === 'vp9')) {
-		normalized.codec = 'hevc';
+	} else if (normalized.container === 'avi' && normalized.frameRate === 'auto') {
+		normalized.frameRate = defaultKomorebiAviFrameRate;
+		normalized.gifFps = normalized.frameRate;
 	}
 	return normalized;
 }
 
+export function normalizeKomorebiAudioPreset(preset: KomorebiAudioPreset): KomorebiAudioPreset {
+	const merged: KomorebiAudioPreset = { ...defaultKomorebiAudioPreset, ...preset };
+	return validateAndFixKomorebiAudioPreset(merged).preset;
+}
+
 export function normalizeKomorebiRemuxPreset(preset: KomorebiRemuxPreset): KomorebiRemuxPreset {
-	const normalized = { ...defaultKomorebiRemuxPreset, ...preset };
-	if (!komorebiRemuxContainers.some((item) => item.value === normalized.container)) {
-		normalized.container = defaultKomorebiRemuxPreset.container;
-	}
-	if (!komorebiVideoAspectRatios.some((item) => item.value === normalized.aspectRatio)) {
-		normalized.aspectRatio = 'source';
-	}
-	if (!komorebiVideoResolutions.some((item) => item.value === normalized.resolution)) {
-		normalized.resolution = 'source';
-	}
-	normalized.frameRate = normalizeKomorebiFrameRateValue(normalized.frameRate, defaultKomorebiRemuxPreset.frameRate || 'auto');
-	if (!komorebiEncodeSpeeds.some((item) => item.value === normalized.encodeSpeed)) {
-		normalized.encodeSpeed = defaultKomorebiRemuxPreset.encodeSpeed;
-	}
+	const merged: KomorebiRemuxPreset = { ...defaultKomorebiRemuxPreset, ...preset };
+	merged.frameRate = normalizeKomorebiFrameRateValue(merged.frameRate, defaultKomorebiRemuxPreset.frameRate || 'auto');
+	const { preset: normalized } = validateAndFixKomorebiRemuxPreset(merged);
 	if (normalized.container === 'amv') {
 		normalized.frameRate = getKomorebiAmvFrameRate(normalized.frameRate);
 	}
@@ -1197,6 +1545,47 @@ const canUseZeroCopyHwDecode = (
 	return undefined;
 };
 
+const svtVp9QualityCrf: Record<KomorebiQuality, number> = {
+	1: 24,
+	2: 30,
+	3: 36,
+	4: 42,
+};
+
+const resolveEffectiveCrf = (
+	preset: KomorebiVideoPreset,
+	encoder: string,
+): number => {
+	const isHw = isKomorebiHardwareEncoderName(encoder);
+	const is63Scale = !isHw && (preset.codec === 'av1' || preset.codec === 'vp9');
+	const minCrf = isHw ? 1 : 0;
+	const maxCrf = is63Scale ? 63 : 51;
+	if (preset.rateControlMode === 'crf' && typeof preset.customCrf === 'number' && Number.isFinite(preset.customCrf)) {
+		return Math.round(Math.max(minCrf, Math.min(maxCrf, preset.customCrf)));
+	}
+	const sceneDef = getKomorebiVideoSceneDefinition(preset.scene);
+	let baseCrf: number;
+	if (encoder === 'av1_nvenc') {
+		baseCrf = Number(nvencAv1CqMap[preset.quality] || '29');
+	} else if (is63Scale) {
+		baseCrf = svtVp9QualityCrf[preset.quality] || 30;
+	} else {
+		baseCrf = qualityCrf[preset.quality] || 23;
+	}
+	return Math.round(Math.max(minCrf, Math.min(maxCrf, baseCrf + sceneDef.crfOffset)));
+};
+
+const resolveEffectiveKeyint = (preset: KomorebiVideoPreset): number | undefined => {
+	if (preset.keyintMode === 'short') return 30;
+	if (preset.keyintMode === 'standard') return 150;
+	if (preset.keyintMode === 'long') return 300;
+	const scene = sceneParams[preset.scene] || sceneParams.general;
+	if (scene.defaultKeyint && scene.defaultKeyint !== 250) {
+		return scene.defaultKeyint;
+	}
+	return undefined;
+};
+
 const appendVideoEncoderArgs = (
 	args: string[],
 	preset: KomorebiVideoPreset,
@@ -1209,10 +1598,18 @@ const appendVideoEncoderArgs = (
 	},
 ) => {
 	const codec = preset.codec;
-	const crf = `${qualityCrf[preset.quality]}`;
-	const scene = sceneParams[preset.scene];
+	const scene = sceneParams[preset.scene] || sceneParams.general;
 	const highQuality = preset.quality === 1 || preset.quality === 2;
 	const encoder = options?.encoderOverride || resolveKomorebiVideoEncoder(codec, encoderNames, forceCpu, preset.hardwareEncoder || 'auto');
+	const crf = `${resolveEffectiveCrf(preset, encoder)}`;
+	const useVbr = preset.rateControlMode === 'vbr'
+		&& typeof preset.targetVideoBitrateKbps === 'number'
+		&& Number.isFinite(preset.targetVideoBitrateKbps)
+		&& preset.targetVideoBitrateKbps > 0;
+	const vbrKbps = useVbr ? Math.round(preset.targetVideoBitrateKbps!) : 0;
+	const maxrateKbps = useVbr ? Math.round(vbrKbps * 1.5) : 0;
+	const bufsizeKbps = useVbr ? Math.round(vbrKbps * 2) : 0;
+	const keyint = resolveEffectiveKeyint(preset);
 	const speed = preset.encodeSpeed || 'balanced';
 	const nvencPreset = speed === 'fast' ? 'p1' : speed === 'low' ? (highQuality ? 'p4' : 'p3') : (highQuality ? scene.hwPresetHigh : scene.hwPresetLow);
 	const qsvPreset = speed === 'fast' ? 'veryfast' : speed === 'low' ? 'fast' : 'medium';
@@ -1222,23 +1619,41 @@ const appendVideoEncoderArgs = (
 	const amfQuality = speed === 'fast' || speed === 'low' ? 'speed' : 'balanced';
 
 	if (encoder.endsWith('_nvenc')) {
-		const nvencCq = encoder === 'av1_nvenc' ? (nvencAv1CqMap[preset.quality] || '29') : crf;
-		args.push('-c:v', encoder, '-preset', nvencPreset, '-rc', 'vbr', '-cq', nvencCq, '-b:v', '0');
-		if (encoder === 'h264_nvenc' && !options?.zeroCopyFormat) {
-			args.push('-pix_fmt', 'yuv420p');
+		if (useVbr) {
+			args.push('-c:v', encoder, '-preset', nvencPreset, '-rc', 'vbr', '-b:v', `${vbrKbps}k`, '-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`);
+		} else {
+			args.push('-c:v', encoder, '-preset', nvencPreset, '-rc', 'vbr', '-cq', crf, '-b:v', '0');
+		}
+		if (!options?.zeroCopyFormat) {
+			if (encoder === 'h264_nvenc' || preset.pixelFormat === '8bit') {
+				args.push('-pix_fmt', 'yuv420p');
+			} else if (preset.pixelFormat === '10bit' && (encoder === 'hevc_nvenc' || encoder === 'av1_nvenc')) {
+				args.push('-pix_fmt', 'p010le');
+				if (encoder === 'hevc_nvenc') {
+					args.push('-profile:v', 'main10');
+				}
+			}
 		}
 		if (speed === 'fast') {
 			args.push('-multipass', 'disabled');
+		}
+		if (keyint) {
+			args.push('-g', String(keyint));
 		}
 		if (preset.scene === 'anime') {
 			args.push('-spatial-aq', '1', '-tune', 'hq');
 			if (!options?.disableNvencBFrames) {
 				args.push('-bf', '3');
 			}
-		} else if (preset.scene === 'screen') {
-			args.push('-spatial-aq', '1', '-tune', 'hq', '-g', '300');
+		} else if (preset.scene === 'screen' || preset.scene === 'lecture') {
+			args.push('-spatial-aq', '1', '-tune', 'hq');
 			if (!options?.disableNvencBFrames) {
 				args.push('-bf', '4');
+			}
+		} else if (preset.scene === 'mastering') {
+			args.push('-spatial-aq', '1', '-tune', 'hq');
+			if (!options?.disableNvencBFrames) {
+				args.push('-bf', '2');
 			}
 		} else {
 			args.push('-spatial-aq', '1', '-temporal-aq', '1', '-tune', 'hq');
@@ -1247,44 +1662,128 @@ const appendVideoEncoderArgs = (
 			}
 		}
 	} else if (encoder.endsWith('_qsv')) {
-		args.push('-c:v', encoder, '-preset', qsvPreset, '-global_quality', crf, '-async_depth', speed === 'low' ? '4' : '8');
-		if (encoder === 'h264_qsv' && !options?.zeroCopyFormat) {
-			args.push('-pix_fmt', 'nv12');
+		if (useVbr) {
+			args.push('-c:v', encoder, '-preset', qsvPreset, '-b:v', `${vbrKbps}k`, '-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`, '-async_depth', speed === 'low' ? '4' : '8');
+		} else {
+			args.push('-c:v', encoder, '-preset', qsvPreset, '-global_quality', crf, '-async_depth', speed === 'low' ? '4' : '8');
+		}
+		if (!options?.zeroCopyFormat) {
+			if (encoder === 'h264_qsv' || preset.pixelFormat === '8bit') {
+				args.push('-pix_fmt', 'nv12');
+			} else if (preset.pixelFormat === '10bit' && (encoder === 'hevc_qsv' || encoder === 'av1_qsv')) {
+				args.push('-pix_fmt', 'p010le');
+			}
+		}
+		if (keyint) {
+			args.push('-g', String(keyint));
 		}
 		if (encoder === 'h264_qsv' && speed !== 'fast') {
 			args.push('-look_ahead', '1');
 		}
 	} else if (encoder.endsWith('_amf')) {
-		args.push(
-			'-c:v', encoder,
-			'-usage', 'transcoding',
-			'-rc', 'qvbr',
-			'-qvbr_quality_level', crf,
-			'-quality', amfQuality,
-			'-async_depth', speed === 'low' ? '8' : '16',
-		);
-		if (encoder === 'h264_amf' && !options?.zeroCopyFormat) {
+		if (useVbr) {
+			args.push(
+				'-c:v', encoder,
+				'-usage', 'transcoding',
+				'-rc', 'vbr_peak',
+				'-b:v', `${vbrKbps}k`,
+				'-maxrate', `${maxrateKbps}k`,
+				'-quality', amfQuality,
+				'-async_depth', speed === 'low' ? '8' : '16',
+			);
+		} else {
+			args.push(
+				'-c:v', encoder,
+				'-usage', 'transcoding',
+				'-rc', 'qvbr',
+				'-qvbr_quality_level', crf,
+				'-quality', amfQuality,
+				'-async_depth', speed === 'low' ? '8' : '16',
+			);
+		}
+		if (!options?.zeroCopyFormat && (encoder === 'h264_amf' || preset.pixelFormat === '8bit')) {
 			args.push('-pix_fmt', 'nv12');
 		}
+		if (keyint) {
+			args.push('-g', String(keyint));
+		}
 	} else if (codec === 'av1') {
-		args.push('-c:v', 'libsvtav1', '-preset', svtPreset, '-crf', crf, '-svtav1-params', highQuality ? scene.svtHigh : scene.svtLow);
+		args.push('-c:v', 'libsvtav1', '-preset', svtPreset);
+		if (useVbr) {
+			args.push('-b:v', `${vbrKbps}k`, '-maxrate', `${maxrateKbps}k`);
+		} else {
+			args.push('-crf', crf);
+		}
+		if (preset.pixelFormat === '8bit') {
+			args.push('-pix_fmt', 'yuv420p');
+		} else if (preset.pixelFormat === '10bit') {
+			args.push('-pix_fmt', 'yuv420p10le');
+		}
+		if (keyint) {
+			args.push('-g', String(keyint));
+		}
+		args.push('-svtav1-params', highQuality ? scene.svtHigh : scene.svtLow);
 	} else if (codec === 'vp9') {
-		args.push('-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', crf, '-deadline', 'good', '-cpu-used', vp9CpuUsed);
+		args.push('-c:v', 'libvpx-vp9');
+		if (useVbr) {
+			args.push('-b:v', `${vbrKbps}k`, '-maxrate', `${maxrateKbps}k`);
+		} else {
+			args.push('-b:v', '0', '-crf', crf);
+		}
+		if (preset.pixelFormat === '8bit') {
+			args.push('-pix_fmt', 'yuv420p');
+		} else if (preset.pixelFormat === '10bit') {
+			args.push('-pix_fmt', 'yuv420p10le');
+		}
+		if (keyint) {
+			args.push('-g', String(keyint));
+		}
+		args.push('-deadline', 'good', '-cpu-used', vp9CpuUsed);
 	} else if (codec === 'mpeg4') {
-		args.push('-c:v', 'mpeg4', '-q:v', komorebiMpeg4QualityQscale[preset.quality] || '7');
+		if (useVbr) {
+			args.push('-c:v', 'mpeg4', '-b:v', `${vbrKbps}k`);
+		} else {
+			args.push('-c:v', 'mpeg4', '-q:v', komorebiMpeg4QualityQscale[preset.quality] || '7');
+		}
 		if (speed !== 'fast') {
 			args.push('-mbd', 'rd', '-trellis', '1');
+		}
+		if (keyint) {
+			args.push('-g', String(keyint));
 		}
 	} else if (codec === 'amv') {
 		args.push('-c:v', 'amv', '-pix_fmt', 'yuvj420p', '-strict', '-1', '-q:v', getKomorebiAmvQualityProfile(preset.quality).qscale);
 	} else if (codec === 'hevc') {
-		args.push('-c:v', 'libx265', '-pix_fmt', 'yuv420p10le', '-preset', cpuPreset, '-crf', crf);
+		const hevcPixFmt = preset.pixelFormat === '8bit' ? 'yuv420p' : 'yuv420p10le';
+		args.push('-c:v', 'libx265', '-pix_fmt', hevcPixFmt, '-preset', cpuPreset);
+		if (useVbr) {
+			args.push('-b:v', `${vbrKbps}k`, '-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`);
+		} else {
+			args.push('-crf', crf);
+		}
 		if (preset.scene === 'anime') {
 			args.push('-tune', 'animation');
 		}
-		args.push('-x265-params', highQuality ? scene.x265High : scene.x265Low);
+		const baseX265 = highQuality ? scene.x265High : scene.x265Low;
+		const x265Params = keyint && !/\bkeyint=/.test(baseX265) ? `${baseX265}:keyint=${keyint}` : baseX265;
+		args.push('-x265-params', x265Params);
 	} else {
-		args.push('-c:v', 'libx264', '-preset', cpuPreset, '-crf', crf, '-tune', preset.scene === 'anime' ? 'animation' : 'film', '-pix_fmt', 'yuv420p');
+		args.push('-c:v', 'libx264', '-preset', cpuPreset);
+		if (useVbr) {
+			args.push('-b:v', `${vbrKbps}k`, '-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`);
+		} else {
+			args.push('-crf', crf);
+		}
+		if (scene.x264Tune) {
+			args.push('-tune', scene.x264Tune);
+		}
+		if (preset.scene === 'social') {
+			args.push('-profile:v', 'high', '-level:v', '4.1');
+		}
+		if (keyint) {
+			args.push('-g', String(keyint));
+		}
+		args.push('-pix_fmt', 'yuv420p');
 	}
 };
 
@@ -1293,8 +1792,22 @@ const appendAudioEncoderArgs = (
 	format: KomorebiAudioPreset['format'],
 	quality: KomorebiQuality,
 	mediaHints?: KomorebiMediaHints,
+	preset?: KomorebiAudioPreset,
 ) => {
-	const bitrate = audioBitrates[quality] || audioBitrates[2];
+	const bitrate = preset?.customBitrateKbps && Number.isFinite(preset.customBitrateKbps) && preset.customBitrateKbps > 0
+		? `${Math.round(preset.customBitrateKbps)}k`
+		: (audioBitrates[quality] || audioBitrates[2]);
+	const audioFilters: string[] = [];
+	if (preset?.loudnorm) {
+		audioFilters.push('loudnorm=I=-16:TP=-1.5:LRA=11');
+	}
+	if (typeof preset?.volumeDb === 'number' && Number.isFinite(preset.volumeDb) && Math.abs(preset.volumeDb) >= 0.1) {
+		audioFilters.push(`volume=${preset.volumeDb}dB`);
+	}
+	if (audioFilters.length) {
+		args.push('-af', audioFilters.join(','));
+	}
+
 	if (format === 'mp3') {
 		args.push('-c:a', 'libmp3lame', '-b:a', bitrate);
 	} else if (format === 'flac') {
@@ -1307,18 +1820,26 @@ const appendAudioEncoderArgs = (
 		args.push('-c:a', 'libopus', '-b:a', bitrate, '-vbr', 'on');
 	} else if (format === 'wma') {
 		args.push('-c:a', 'wmav2', '-b:a', bitrate);
-		if (!mediaHints?.audioChannels || mediaHints.audioChannels > 2) {
-			args.push('-ac', '2');
-		}
-		if (!mediaHints?.audioSampleRate || mediaHints.audioSampleRate > 48000) {
-			args.push('-ar', '48000');
-		}
 	} else if (format === 'ac3') {
 		args.push('-c:a', 'ac3', '-b:a', bitrate);
 	} else if (format === 'mp2') {
 		args.push('-c:a', 'mp2', '-b:a', bitrate);
 	} else {
 		args.push('-c:a', 'aac', '-b:a', bitrate);
+	}
+
+	const requestedChannels = typeof preset?.channels === 'number' ? preset.channels : undefined;
+	if (requestedChannels) {
+		args.push('-ac', String(requestedChannels));
+	} else if (format === 'wma' && (!mediaHints?.audioChannels || mediaHints.audioChannels > 2)) {
+		args.push('-ac', '2');
+	}
+
+	const requestedSampleRate = typeof preset?.sampleRate === 'number' ? preset.sampleRate : undefined;
+	if (requestedSampleRate) {
+		args.push('-ar', String(requestedSampleRate));
+	} else if (format === 'wma' && (!mediaHints?.audioSampleRate || mediaHints.audioSampleRate > 48000)) {
+		args.push('-ar', '48000');
 	}
 };
 
@@ -1644,7 +2165,26 @@ export function buildKomorebiFFmpegArgs(
 		if (!preset || !inputs[0]) {
 			return undefined;
 		}
-		const actualPreset = normalizeKomorebiVideoPreset(preset);
+		const basePreset = normalizeKomorebiVideoPreset(preset);
+		const initialEncoder = resolveKomorebiVideoEncoder(
+			basePreset.codec,
+			encoderNames,
+			forceCpu,
+			basePreset.hardwareEncoder || 'auto',
+			excludeEncoders,
+		);
+		const { preset: actualPreset } = validateAndFixKomorebiVideoPreset(basePreset, {
+			mediaHints,
+			availableEncoders: encoderNames,
+			resolvedEncoder: initialEncoder,
+		});
+		const resolvedEncoder = resolveKomorebiVideoEncoder(
+			actualPreset.codec,
+			encoderNames,
+			forceCpu,
+			actualPreset.hardwareEncoder || 'auto',
+			excludeEncoders,
+		);
 		const isAmv = actualPreset.container === 'amv';
 		const useExternalAudio = actualPreset.audioSource === 'external' && !!inputs[1];
 		const useSilentAmvAudio = isAmv && !useExternalAudio && (
@@ -1652,6 +2192,7 @@ export function buildKomorebiFFmpegArgs(
 			|| mediaHints?.hasAudio === false
 			|| !!outputParams.extra?.komorebiAmvSilentAudioFallback
 		);
+		const trimRange = parseAndValidateTrimRange(actualPreset.trimStart, actualPreset.trimEnd);
 		const baseVideoFilter = actualPreset.container === 'gif' ? '' : getKomorebiVideoFilter(actualPreset, mediaHints?.videoFps);
 		const needsEvenScale = actualPreset.container !== 'gif'
 			&& ['h264', 'hevc', 'mpeg4', 'amv'].includes(actualPreset.codec)
@@ -1661,14 +2202,7 @@ export function buildKomorebiFFmpegArgs(
 		const videoFilter = needsEvenScale
 			? joinKomorebiVideoFilters(baseVideoFilter, 'scale=trunc(iw/2)*2:trunc(ih/2)*2')
 			: baseVideoFilter;
-		const resolvedEncoder = resolveKomorebiVideoEncoder(
-			actualPreset.codec,
-			encoderNames,
-			forceCpu,
-			actualPreset.hardwareEncoder || 'auto',
-			excludeEncoders,
-		);
-		const zeroCopyFormat = actualPreset.container === 'gif' || isAmv
+		const zeroCopyFormat = actualPreset.container === 'gif' || isAmv || actualPreset.pixelFormat === '8bit' || actualPreset.pixelFormat === '10bit'
 			? undefined
 			: canUseZeroCopyHwDecode(resolvedEncoder, videoFilter, forceCpu, disableHwDecode, mediaHints);
 
@@ -1681,9 +2215,15 @@ export function buildKomorebiFFmpegArgs(
 		} else if (!forceCpu && !disableHwDecode && (actualPreset.container !== 'gif' || actualPreset.encodeSpeed !== 'low')) {
 			args.push('-hwaccel', 'auto');
 		}
+		if (trimRange.startSec !== undefined && trimRange.startSec > 0) {
+			args.push('-ss', String(trimRange.startSec));
+		}
 		inputArgs(useExternalAudio ? [inputs[0], inputs[1]] : [inputs[0]]);
 		if (useSilentAmvAudio) {
 			args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=mono:sample_rate=22050');
+		}
+		if (trimRange.durationSec !== undefined) {
+			args.push('-t', String(trimRange.durationSec));
 		}
 		if (actualPreset.container === 'gif') {
 			const gifThreads = getKomorebiGifThreadCount(actualPreset.encodeSpeed);
@@ -1701,7 +2241,9 @@ export function buildKomorebiFFmpegArgs(
 			);
 			return args;
 		}
-		const subtitleStrategy = isAmv ? 'none' : getKomorebiSubtitleStrategy(actualPreset.container, mediaHints);
+		const subtitleStrategy = isAmv || actualPreset.subtitleMode === 'none'
+			? 'none'
+			: getKomorebiSubtitleStrategy(actualPreset.container, mediaHints);
 		if (isAmv) {
 			args.push('-map', '0:V:0');
 			if (useExternalAudio) {
@@ -1740,22 +2282,48 @@ export function buildKomorebiFFmpegArgs(
 			args.push('-shortest', '-f', 'amv');
 		} else {
 			if (actualPreset.audioSource !== 'none') {
-				const audioBitrateKbps = Math.round(getKomorebiVideoAudioBitrateKbps(actualPreset, mediaHints) || 128);
-				args.push(
-					'-c:a',
-					['av1', 'vp9'].includes(actualPreset.codec) || actualPreset.container === 'webm' ? 'libopus' : 'aac',
-					'-b:a',
-					`${audioBitrateKbps}k`,
-				);
+				const requestedAudioCodec = actualPreset.audioCodec || 'auto';
+				if (requestedAudioCodec === 'copy') {
+					args.push('-c:a', 'copy');
+				} else {
+					const resolvedAudioCodec = requestedAudioCodec === 'auto'
+						? (['av1', 'vp9'].includes(actualPreset.codec) || actualPreset.container === 'webm' ? 'opus' : 'aac')
+						: requestedAudioCodec;
+					if (actualPreset.audioLoudnorm) {
+						args.push('-af', 'loudnorm=I=-16:TP=-1.5:LRA=11');
+					}
+					const audioBitrateKbps = Math.round(getKomorebiVideoAudioBitrateKbps(actualPreset, mediaHints) || 128);
+					if (resolvedAudioCodec === 'flac') {
+						args.push('-c:a', 'flac');
+					} else if (resolvedAudioCodec === 'opus') {
+						args.push('-c:a', 'libopus', '-b:a', `${audioBitrateKbps}k`, '-vbr', 'on');
+					} else if (resolvedAudioCodec === 'mp3') {
+						args.push('-c:a', 'libmp3lame', '-b:a', `${audioBitrateKbps}k`);
+					} else if (resolvedAudioCodec === 'ac3') {
+						args.push('-c:a', 'ac3', '-b:a', `${audioBitrateKbps}k`);
+					} else {
+						args.push('-c:a', 'aac', '-b:a', `${audioBitrateKbps}k`);
+					}
+					if (typeof actualPreset.audioChannels === 'number') {
+						args.push('-ac', String(actualPreset.audioChannels));
+					}
+					if (typeof actualPreset.audioSampleRate === 'number') {
+						args.push('-ar', String(actualPreset.audioSampleRate));
+					}
+				}
 			}
 			if (subtitleStrategy === 'copy') {
 				args.push('-c:s', 'copy');
 			} else if (subtitleStrategy === 'mov_text') {
 				args.push('-c:s', 'mov_text');
 			}
-			args.push('-map_metadata', '0');
-			if (['mp4', 'm4v', 'mov'].includes(actualPreset.container)) {
+			args.push('-map_metadata', actualPreset.keepMetadata === false ? '-1' : '0');
+			if (['mp4', 'm4v', 'mov'].includes(actualPreset.container) && actualPreset.faststart !== false) {
 				args.push('-movflags', '+faststart');
+			}
+			const extraTokens = sanitizeExtraFfmpegArgs(actualPreset.extraFfmpegArgs).tokens;
+			if (extraTokens.length) {
+				args.push(...extraTokens);
 			}
 		}
 		args.push(outputFile, '-y');
@@ -1767,10 +2335,23 @@ export function buildKomorebiFFmpegArgs(
 		if (!preset || !inputs[0]) {
 			return undefined;
 		}
+		const actualPreset = normalizeKomorebiAudioPreset(preset);
+		const trimRange = parseAndValidateTrimRange(actualPreset.trimStart, actualPreset.trimEnd);
+		if (trimRange.startSec !== undefined && trimRange.startSec > 0) {
+			args.push('-ss', String(trimRange.startSec));
+		}
 		inputArgs([inputs[0]]);
+		if (trimRange.durationSec !== undefined) {
+			args.push('-t', String(trimRange.durationSec));
+		}
 		args.push('-vn');
-		appendAudioEncoderArgs(args, preset.format, preset.quality, mediaHints);
-		args.push('-map_metadata', '0', outputFile, '-y');
+		appendAudioEncoderArgs(args, actualPreset.format, actualPreset.quality, mediaHints, actualPreset);
+		args.push('-map_metadata', actualPreset.keepMetadata === false ? '-1' : '0');
+		const extraTokens = sanitizeExtraFfmpegArgs(actualPreset.extraFfmpegArgs).tokens;
+		if (extraTokens.length) {
+			args.push(...extraTokens);
+		}
+		args.push(outputFile, '-y');
 		return args;
 	}
 
@@ -1781,6 +2362,7 @@ export function buildKomorebiFFmpegArgs(
 		}
 		const actualPreset = normalizeKomorebiRemuxPreset(preset);
 		const isAmv = actualPreset.container === 'amv';
+		const trimRange = parseAndValidateTrimRange(actualPreset.trimStart, actualPreset.trimEnd);
 		const useExternalAudio = actualPreset.audioSource === 'external' && !!inputs[1];
 		const useSilentAmvAudio = isAmv && !useExternalAudio && (
 			mediaHints?.hasAudio === false
@@ -1832,11 +2414,21 @@ export function buildKomorebiFFmpegArgs(
 		} else if (needsTranscode && !forceCpu && !disableHwDecode && !isAmv && mediaHints?.hasVideo !== false) {
 			args.push('-hwaccel', 'auto');
 		}
+		if (trimRange.startSec !== undefined && trimRange.startSec > 0) {
+			args.push('-ss', String(trimRange.startSec));
+		}
 		inputArgs(useExternalAudio ? [inputs[0], inputs[1]] : [inputs[0]]);
 		if (useSilentAmvAudio) {
 			args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=mono:sample_rate=22050');
 		}
-		const subtitleStrategy = isAmv ? 'none' : getKomorebiSubtitleStrategy(actualPreset.container, mediaHints);
+		if (trimRange.durationSec !== undefined) {
+			args.push('-t', String(trimRange.durationSec));
+		}
+		const subtitleStrategy = isAmv || actualPreset.subtitleMode === 'none'
+			? 'none'
+			: getKomorebiSubtitleStrategy(actualPreset.container, mediaHints);
+		const metadataFlag = actualPreset.keepMetadata === false ? '-1' : '0';
+		const allowFaststart = ['mp4', 'm4v', 'mov'].includes(actualPreset.container) && actualPreset.faststart !== false;
 		if (needsTranscode && fallbackPreset) {
 			if (mediaHints?.hasVideo === false && !isAmv) {
 				if (actualPreset.audioSource === 'external' && inputs[1]) {
@@ -1844,7 +2436,7 @@ export function buildKomorebiFFmpegArgs(
 				} else {
 					args.push('-map', '0:a?', '-dn');
 				}
-				args.push('-c:a', actualPreset.container === 'webm' ? 'libopus' : 'aac', '-b:a', '256k', '-map_metadata', '0');
+				args.push('-c:a', actualPreset.container === 'webm' ? 'libopus' : 'aac', '-b:a', '256k', '-map_metadata', metadataFlag);
 				args.push(outputFile, '-y');
 				return args;
 			}
@@ -1889,8 +2481,8 @@ export function buildKomorebiFFmpegArgs(
 				} else if (subtitleStrategy === 'mov_text') {
 					args.push('-c:s', 'mov_text');
 				}
-				args.push('-map_metadata', '0');
-				if (['mp4', 'm4v', 'mov'].includes(actualPreset.container)) {
+				args.push('-map_metadata', metadataFlag);
+				if (allowFaststart) {
 					args.push('-movflags', '+faststart');
 				}
 			}
@@ -1909,8 +2501,8 @@ export function buildKomorebiFFmpegArgs(
 			} else if (subtitleStrategy === 'copy') {
 				args.push('-c:s', 'copy');
 			}
-			args.push('-map_metadata', '0');
-			if (['mp4', 'm4v', 'mov'].includes(actualPreset.container)) {
+			args.push('-map_metadata', metadataFlag);
+			if (allowFaststart) {
 				args.push('-movflags', '+faststart');
 			}
 		} else {
@@ -1928,8 +2520,8 @@ export function buildKomorebiFFmpegArgs(
 			} else if (subtitleStrategy === 'copy') {
 				args.push('-c:s', 'copy');
 			}
-			args.push('-map_metadata', '0');
-			if (['mp4', 'm4v', 'mov'].includes(actualPreset.container)) {
+			args.push('-map_metadata', metadataFlag);
+			if (allowFaststart) {
 				args.push('-movflags', '+faststart');
 			}
 		}

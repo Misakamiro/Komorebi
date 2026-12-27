@@ -11,6 +11,20 @@ const tr = computed(() => {
 	appStore.frontendSettings.language;
 	return i11n.frontend.about;
 });
+const trUpdater = computed(() => {
+	appStore.frontendSettings.language;
+	return i11n.frontend.updater;
+});
+const updaterSummary = computed(() => {
+	const u = appStore.updater;
+	if (u.status === 'checking') return trUpdater.value.checking;
+	if (u.status === 'available') return trUpdater.value.available(u.latestVersion);
+	if (u.status === 'downloading') return trUpdater.value.downloading(u.downloadPercent.toFixed(1));
+	if (u.status === 'downloaded') return trUpdater.value.downloaded(u.latestVersion);
+	if (u.status === 'up-to-date') return trUpdater.value.upToDate(u.currentVersion);
+	if (u.status === 'error') return trUpdater.value.error(u.errorMessage);
+	return '';
+});
 </script>
 
 <template>
@@ -34,7 +48,17 @@ const tr = computed(() => {
 				</button>
 			</div>
 		</section>
-		<div class="version">Komorebi v{{ version }}</div>
+		<div class="versionBar">
+			<span class="version">Komorebi v{{ version }}</span>
+			<button
+				class="checkUpdateBtn"
+				:disabled="appStore.updater.status === 'checking'"
+				@click="appStore.updater.status === 'available' || appStore.updater.status === 'downloaded' || appStore.updater.status === 'downloading' ? (appStore.showUpdateDialog = true) : appStore.checkForUpdates(true)"
+			>
+				{{ appStore.updater.status === 'available' || appStore.updater.status === 'downloaded' ? trUpdater.downloadBtn : trUpdater.checkNow }}
+			</button>
+			<span v-if="updaterSummary" class="updaterSummary">{{ updaterSummary }}</span>
+		</div>
 	</div>
 </template>
 
@@ -101,10 +125,33 @@ const tr = computed(() => {
 			opacity: 0.72;
 			word-break: break-all;
 		}
-		.version {
+		.versionBar {
 			margin-top: 16px;
+			display: flex;
+			align-items: center;
+			gap: 12px;
+			flex-wrap: wrap;
+		}
+		.version {
 			opacity: 0.72;
 			font-size: 13px;
+		}
+		.checkUpdateBtn {
+			height: 28px;
+			padding: 0 12px;
+			border-radius: 6px;
+			border: 1px solid hwb(var(--primaryColor) / 0.32);
+			background: hwb(var(--primaryColor) / 0.1);
+			color: hwb(var(--primaryColor));
+			font-size: 12.5px;
+			cursor: pointer;
+			&:disabled {
+				opacity: 0.55;
+			}
+		}
+		.updaterSummary {
+			font-size: 12.5px;
+			color: var(--66);
 		}
 	}
 

@@ -5,7 +5,39 @@ import { FFmpegCodecDetail, FFmpegDemuxerDetail, FFmpegFilterDetail, FFmpegMuxer
 import { version } from '@common/constants'; 
 import { Server } from '@renderer/types';
 import { defaultParams } from "@common/defaultParams";
-import { buildKomorebiAudioParams, buildKomorebiRemuxParams, buildKomorebiVideoParams, clearKomorebiCpuFallbackState, clearKomorebiRemuxFallbackState, defaultKomorebiAudioPreset, defaultKomorebiRemuxPreset, defaultKomorebiVideoPreset, KomorebiAudioPreset, KomorebiMode, KomorebiRemuxPreset, KomorebiVideoPreset, KomorebiWorkflow, normalizeKomorebiRemuxPreset, normalizeKomorebiVideoPreset } from '@common/komorebiPresets';
+import {
+	buildKomorebiAudioParams,
+	buildKomorebiRemuxParams,
+	buildKomorebiVideoParams,
+	clearKomorebiCpuFallbackState,
+	clearKomorebiRemuxFallbackState,
+	defaultKomorebiAudioPreset,
+	defaultKomorebiRemuxPreset,
+	defaultKomorebiVideoPreset,
+	getKomorebiAudioSceneDefinition,
+	getKomorebiVideoSceneDefinition,
+	KomorebiAudioPreset,
+	KomorebiAudioScene,
+	KomorebiMode,
+	KomorebiRemuxPreset,
+	KomorebiVideoPreset,
+	KomorebiVideoScene,
+	KomorebiWorkflow,
+	normalizeKomorebiAudioPreset,
+	normalizeKomorebiRemuxPreset,
+	normalizeKomorebiVideoPreset,
+} from '@common/komorebiPresets';
+import {
+	createCustomProfile,
+	KomorebiCustomProfile,
+	KomorebiNcmProfilePreset,
+	MAX_CUSTOM_PROFILES,
+	parseAndValidateImportedProfiles,
+	sanitizeProfilePreset,
+	serializeProfilesBundle,
+	updateCustomProfile,
+} from '@common/komorebiProfiles';
+import type { UpdaterState } from '@common/updaterTypes';
 import { getPathBaseName, normalizeFilesystemPathForKomorebi } from '@common/filePath';
 import { ServiceBridge, ServiceBridgeStatus } from '@renderer/bridges/serviceBridge'
 import { LanguageCode, setLanguage } from '@common/i11n/i11n';
@@ -45,6 +77,8 @@ interface StoreState {
 		remux: KomorebiRemuxPreset;
 		ncm: KomorebiNcmPreset;
 	};
+	komorebiProfiles: KomorebiCustomProfile[];
+	activeKomorebiProfileId: Record<KomorebiWorkflow, string>;
 	draggerPos: number,
 	taskViewSettings: {
 		showParams: boolean,
@@ -66,7 +100,11 @@ interface StoreState {
 		animationSpeed: 'default' | 'fast' | 'slow',
 		useIEC: boolean,
 		useVirtualTaskList: boolean,
+		autoCheckUpdate: boolean,
+		skippedUpdateVersion: string,
 	},
+	updater: UpdaterState,
+	showUpdateDialog: boolean,
 	unreadNotificationCount: number,
 	componentRefs: { [key: string]: VNodeRef | Element },
 	// 闈炵晫闈㈢被
@@ -115,6 +153,13 @@ export const useAppStore = defineStore('app', {
 					qualityMode: 'copy',
 				},
 			},
+			komorebiProfiles: [],
+			activeKomorebiProfileId: {
+				'video-compress': '',
+				'audio-convert': '',
+				remux: '',
+				ncm: '',
+			},
 			draggerPos: 0.57,
 			taskViewSettings: {
 				showParams: true,
@@ -136,7 +181,29 @@ export const useAppStore = defineStore('app', {
 				animationSpeed: 'default',
 				useIEC: false,
 				useVirtualTaskList: true,
+				autoCheckUpdate: true,
+				skippedUpdateVersion: '',
 			},
+			updater: {
+				status: 'idle',
+				currentVersion: version.replace(/\s+\*$/, ''),
+				latestVersion: '',
+				releaseName: '',
+				releaseNotes: '',
+				releaseUrl: 'https://github.com/Misakamiro/Komorebi/releases',
+				publishedAt: '',
+				installMode: 'installer',
+				assetName: '',
+				assetSize: 0,
+				downloadedBytes: 0,
+				totalBytes: 0,
+				downloadPercent: 0,
+				bytesPerSecond: 0,
+				downloadedFilePath: '',
+				errorMessage: '',
+				checkedAt: 0,
+			},
+			showUpdateDialog: false,
 			unreadNotificationCount: 0,
 			componentRefs: {},
 			// 闈炵晫闈㈢被
@@ -1320,6 +1387,261 @@ export const useAppStore = defineStore('app', {
 			window.frontendSettings.colorTheme = effectiveTheme;
 			window.frontendSettings.animationSpeed = animationSpeed;
 		},
+
+		// #region 自定义方案与场景推荐
+		hydrateKomorebiProfiles() {
+			const 这 = useAppStore();
+			try {
+				const raw = nodeBridge.localStorage.get('komorebiCustomProfiles_v1');
+				if (Array.isArray(raw)) {
+					const valid: KomorebiCustomProfile[] = [];
+					for (const item of raw) {
+						if (item && typeof item === 'object' && typeof item.id === 'string' && typeof item.name === 'string' && typeof item.workflow === 'string' && item.preset) {
+							valid.push({
+								...item,
+								preset: sanitizeProfilePreset(item.workflow as KomorebiWorkflow, item.preset),
+							});
+						}
+					}
+					这.komorebiProfiles = valid.slice(0, MAX_CUSTOM_PROFILES);
+				}
+			} catch (err) {
+				console.warn('Failed to hydrate Komorebi custom profiles:', err);
+			}
+		},
+		saveKomorebiProfiles() {
+			const 这 = useAppStore();
+			try {
+				nodeBridge.localStorage.set('komorebiCustomProfiles_v1', JSON.parse(JSON.stringify(这.komorebiProfiles)));
+			} catch (err) {
+				console.warn('Failed to save Komorebi custom profiles:', err);
+			}
+		},
+		getCurrentWorkflowProfilePayload(workflow: KomorebiWorkflow) {
+			const 这 = useAppStore();
+			if (workflow === 'video-compress') {
+				return normalizeKomorebiVideoPreset({ ...这.komorebi.video });
+			}
+			if (workflow === 'audio-convert') {
+				return normalizeKomorebiAudioPreset({ ...这.komorebi.audio });
+			}
+			if (workflow === 'remux') {
+				return normalizeKomorebiRemuxPreset({ ...这.komorebi.remux });
+			}
+			const ncm = 这.komorebi.ncm;
+			const payload: KomorebiNcmProfilePreset = {
+				outputDir: ncm.outputDir,
+				outputNameTemplate: ncm.outputNameTemplate,
+				recursive: ncm.recursive,
+				deleteSource: ncm.deleteSource,
+				targetFormat: ncm.targetFormat,
+				qualityMode: ncm.qualityMode,
+			};
+			return payload;
+		},
+		saveCurrentAsKomorebiProfile(name: string, description?: string) {
+			const 这 = useAppStore();
+			const workflow = 这.komorebi.workflow;
+			if (这.komorebiProfiles.length >= MAX_CUSTOM_PROFILES) {
+				Popup({ message: `自定义方案数量已达上限 (${MAX_CUSTOM_PROFILES})`, level: NotificationLevel.warning });
+				return undefined;
+			}
+			const payload = 这.getCurrentWorkflowProfilePayload(workflow);
+			const profile = createCustomProfile(workflow, name, payload, description);
+			这.komorebiProfiles.unshift(profile);
+			这.activeKomorebiProfileId[workflow] = profile.id;
+			这.saveKomorebiProfiles();
+			return profile;
+		},
+		updateActiveKomorebiProfile() {
+			const 这 = useAppStore();
+			const workflow = 这.komorebi.workflow;
+			const activeId = 这.activeKomorebiProfileId[workflow];
+			if (!activeId) return undefined;
+			const index = 这.komorebiProfiles.findIndex((p) => p.id === activeId && p.workflow === workflow);
+			if (index < 0) return undefined;
+			const updated = updateCustomProfile(这.komorebiProfiles[index], {
+				preset: 这.getCurrentWorkflowProfilePayload(workflow),
+			});
+			这.komorebiProfiles.splice(index, 1, updated);
+			这.saveKomorebiProfiles();
+			return updated;
+		},
+		applyKomorebiCustomProfile(profileId: string) {
+			const 这 = useAppStore();
+			const workflow = 这.komorebi.workflow;
+			if (!profileId) {
+				这.activeKomorebiProfileId[workflow] = '';
+				return;
+			}
+			const found = 这.komorebiProfiles.find((p) => p.id === profileId && p.workflow === workflow);
+			if (!found) {
+				这.activeKomorebiProfileId[workflow] = '';
+				return;
+			}
+			这.activeKomorebiProfileId[workflow] = found.id;
+			const cloned = JSON.parse(JSON.stringify(found.preset));
+			if (workflow === 'video-compress') {
+				这.komorebi.video = normalizeKomorebiVideoPreset(cloned);
+			} else if (workflow === 'audio-convert') {
+				这.komorebi.audio = normalizeKomorebiAudioPreset(cloned);
+			} else if (workflow === 'remux') {
+				这.komorebi.remux = normalizeKomorebiRemuxPreset(cloned);
+			} else if (workflow === 'ncm') {
+				这.komorebi.ncm = { ...这.komorebi.ncm, ...cloned };
+			}
+		},
+		renameKomorebiProfile(profileId: string, newName: string) {
+			const 这 = useAppStore();
+			const index = 这.komorebiProfiles.findIndex((p) => p.id === profileId);
+			if (index < 0) return undefined;
+			const updated = updateCustomProfile(这.komorebiProfiles[index], { name: newName });
+			这.komorebiProfiles.splice(index, 1, updated);
+			这.saveKomorebiProfiles();
+			return updated;
+		},
+		deleteKomorebiProfile(profileId: string) {
+			const 这 = useAppStore();
+			const index = 这.komorebiProfiles.findIndex((p) => p.id === profileId);
+			if (index < 0) return undefined;
+			const [removed] = 这.komorebiProfiles.splice(index, 1);
+			if (这.activeKomorebiProfileId[removed.workflow] === profileId) {
+				这.activeKomorebiProfileId[removed.workflow] = '';
+			}
+			这.saveKomorebiProfiles();
+			return removed;
+		},
+		resetCurrentKomorebiWorkflowToDefault() {
+			const 这 = useAppStore();
+			const workflow = 这.komorebi.workflow;
+			这.activeKomorebiProfileId[workflow] = '';
+			if (workflow === 'video-compress') {
+				这.komorebi.video = JSON.parse(JSON.stringify(defaultKomorebiVideoPreset));
+			} else if (workflow === 'audio-convert') {
+				这.komorebi.audio = JSON.parse(JSON.stringify(defaultKomorebiAudioPreset));
+			} else if (workflow === 'remux') {
+				这.komorebi.remux = JSON.parse(JSON.stringify(defaultKomorebiRemuxPreset));
+			} else {
+				这.komorebi.ncm = {
+					...这.komorebi.ncm,
+					outputDir: '',
+					outputNameTemplate: '',
+					recursive: true,
+					deleteSource: false,
+					targetFormat: 'auto',
+					qualityMode: 'copy',
+				};
+			}
+		},
+		exportKomorebiProfilesJson(): string {
+			const 这 = useAppStore();
+			return serializeProfilesBundle(这.komorebiProfiles);
+		},
+		importKomorebiProfilesJson(rawJson: string): { importedCount: number; error?: string } {
+			const 这 = useAppStore();
+			const res = parseAndValidateImportedProfiles(rawJson, 这.komorebiProfiles);
+			if (res.error) {
+				return { importedCount: 0, error: res.error };
+			}
+			if (res.imported.length > 0) {
+				这.komorebiProfiles = [...res.imported, ...这.komorebiProfiles].slice(0, MAX_CUSTOM_PROFILES);
+				这.saveKomorebiProfiles();
+			}
+			return { importedCount: res.imported.length };
+		},
+		applyKomorebiVideoSceneDefaults(scene: KomorebiVideoScene) {
+			const 这 = useAppStore();
+			const def = getKomorebiVideoSceneDefinition(scene);
+			const current = 这.komorebi.video;
+			const next: KomorebiVideoPreset = {
+				...current,
+				scene: def.value,
+				...def.recommended,
+				// Preserve user paths & explicit external audio
+				outputDir: current.outputDir,
+				outputNameTemplate: current.outputNameTemplate,
+				externalAudio: current.externalAudio,
+				audioSource: current.audioSource,
+				hardwareEncoder: current.hardwareEncoder,
+				encodeSpeed: current.encodeSpeed,
+			};
+			这.komorebi.video = normalizeKomorebiVideoPreset(next);
+		},
+		applyKomorebiAudioSceneDefaults(scene: KomorebiAudioScene) {
+			const 这 = useAppStore();
+			const def = getKomorebiAudioSceneDefinition(scene);
+			const current = 这.komorebi.audio;
+			这.komorebi.audio = normalizeKomorebiAudioPreset({
+				...current,
+				scene: def.value,
+				...def.recommended,
+				outputDir: current.outputDir,
+				outputNameTemplate: current.outputNameTemplate,
+			});
+		},
+		// #endregion 自定义方案与场景推荐
+
+		// #region 软件自动更新
+		syncUpdaterState(nextState?: UpdaterState) {
+			const 这 = useAppStore();
+			if (!nextState) return;
+			这.updater = { ...nextState };
+			if (nextState.latestVersion) {
+				这.latestVersion = nextState.latestVersion;
+			}
+		},
+		async checkForUpdates(manual = false) {
+			const 这 = useAppStore();
+			if (nodeBridge.env !== 'electron') {
+				if (manual) {
+					Popup({ message: '请在桌面端使用自动更新功能。', level: NotificationLevel.info });
+				}
+				return;
+			}
+			const state = await nodeBridge.updaterCheck();
+			if (state) {
+				这.syncUpdaterState(state);
+				if (manual) {
+					if (state.status === 'available' || state.status === 'downloaded') {
+						这.showUpdateDialog = true;
+					} else if (state.status === 'up-to-date') {
+						Popup({ message: `当前已是最新版本 (v${state.currentVersion})`, level: NotificationLevel.ok });
+					} else if (state.status === 'error') {
+						Popup({ message: `检查更新失败：${state.errorMessage}`, level: NotificationLevel.warning });
+					}
+				}
+			}
+		},
+		async downloadAppUpdate() {
+			const 这 = useAppStore();
+			const state = await nodeBridge.updaterDownload();
+			if (state) {
+				这.syncUpdaterState(state);
+			}
+		},
+		async cancelAppUpdateDownload() {
+			const 这 = useAppStore();
+			const state = await nodeBridge.updaterCancel();
+			if (state) {
+				这.syncUpdaterState(state);
+			}
+		},
+		async installAppUpdate() {
+			const res = await nodeBridge.updaterInstall();
+			if (!res.ok) {
+				Popup({ message: res.error || '安装更新失败', level: NotificationLevel.error });
+			} else if (res.action === 'revealed') {
+				Popup({ message: '已打开新版便携压缩包所在文件夹，请解压覆盖使用。', level: NotificationLevel.ok });
+			}
+			return res;
+		},
+		skipUpdateVersion(ver: string) {
+			const 这 = useAppStore();
+			这.frontendSettings.skippedUpdateVersion = ver;
+			这.showUpdateDialog = false;
+			这.applyFrontendSettings(true);
+		},
+		// #endregion 软件自动更新
 		
 		// #endregion 鍏朵粬
 	},

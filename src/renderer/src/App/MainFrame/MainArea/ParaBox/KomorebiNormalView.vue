@@ -6,6 +6,9 @@ import { formatSize } from '@common/utils';
 import { TaskStatus, type InputInfo, type StreamInfo } from '@common/types';
 import i11n from '@common/i11n/i11n';
 import {
+	defaultKomorebiAudioPreset,
+	defaultKomorebiRemuxPreset,
+	defaultKomorebiVideoPreset,
 	getKomorebiMediaHints,
 	getKomorebiEffectiveFrameRate,
 	getKomorebiEffectiveGifFps,
@@ -17,7 +20,9 @@ import {
 	defaultKomorebiAviFrameRate,
 	defaultKomorebiAviResolution,
 	getKomorebiAmvQualityProfile,
+	komorebiAudioSceneCatalog,
 	komorebiGifMaxFps,
+	komorebiVideoSceneCatalog,
 	isKomorebiAmvFrameRate,
 	isKomorebiAudioFormatAvailable,
 	isKomorebiRemuxContainerAvailable,
@@ -33,13 +38,22 @@ import {
 	komorebiVideoContainers,
 	getKomorebiResolutionText,
 	parseKomorebiResolution,
+	type KomorebiAudioScene,
 	type KomorebiFrameRate,
 	type KomorebiVideoPreset,
 	type KomorebiVideoResolution,
+	type KomorebiVideoScene,
 	normalizeKomorebiRemuxPreset,
 	normalizeKomorebiVideoPreset,
 } from '@common/komorebiPresets';
+import {
+	type KomorebiCorrectionItem,
+	validateAndFixKomorebiAudioPreset,
+	validateAndFixKomorebiRemuxPreset,
+	validateAndFixKomorebiVideoPreset,
+} from '@common/komorebiValidator';
 import { estimateKomorebiVideoOutput } from '@common/komorebiEstimator';
+import KomorebiProfileBar from './KomorebiProfileBar.vue';
 
 const appStore = useAppStore();
 
@@ -186,7 +200,7 @@ const appliedVideoPresetKey = computed(() => {
 });
 const currentTaskCpuFallback = computed(() => !!firstSelectedTask.value?.after?.extra?.komorebiCpuFallbackTried);
 const isResolutionAboveSource = (resolution: KomorebiVideoResolution, aspectRatio = 'source') => {
-	if (resolution === 'source') {
+	if (resolution === 'source' || resolution === 'custom') {
 		return false;
 	}
 	if (videoSourceResolutionPending.value) {
@@ -204,7 +218,7 @@ const isResolutionAboveSource = (resolution: KomorebiVideoResolution, aspectRati
 	);
 	return target.width > source.width + 1 || target.height > source.height + 1;
 };
-const buildResolutionOptions = (aspectRatio = 'source') => {
+const buildResolutionOptions = (aspectRatio = 'source', includeCustom = true) => {
 	const sourceLabel = videoSourceResolutionKnown.value
 		? `${tr.value.options.resolutionSource} (${videoSourceResolutionText.value})`
 		: tr.value.options.resolutionSource;
@@ -213,7 +227,8 @@ const buildResolutionOptions = (aspectRatio = 'source') => {
 		videoSourceDimensions.value.width,
 		videoSourceDimensions.value.height,
 		sourceLabel,
-	).map((item) => {
+		tr.value.advanced.customResolution,
+	).filter((item) => includeCustom || item.value !== 'custom').map((item) => {
 		const disabled = isResolutionAboveSource(item.value, aspectRatio);
 		return {
 			...item,
@@ -224,8 +239,8 @@ const buildResolutionOptions = (aspectRatio = 'source') => {
 		};
 	});
 };
-const videoResolutionOptions = computed(() => buildResolutionOptions(currentVideoPreset.value.aspectRatio || 'source'));
-const remuxResolutionOptions = computed(() => buildResolutionOptions(currentRemuxPreset.value.aspectRatio || 'source'));
+const videoResolutionOptions = computed(() => buildResolutionOptions(currentVideoPreset.value.aspectRatio || 'source', true));
+const remuxResolutionOptions = computed(() => buildResolutionOptions(currentRemuxPreset.value.aspectRatio || 'source', false));
 const encodeSpeedOptions = computed(() => komorebiEncodeSpeeds.map((item) => ({
 	...item,
 	label: item.value === 'fast'
@@ -726,25 +741,239 @@ watch(
 	},
 	{ immediate: true },
 );
+
+// 进阶自定义展开状态与自动纠错反馈
+const showAdvancedVideo = ref(false);
+const showAdvancedAudio = ref(false);
+const showAdvancedRemux = ref(false);
+const activeCorrections = ref<KomorebiCorrectionItem[]>([]);
+let applyingAutoFix = false;
+
+const currentVideoSceneHint = computed(() => {
+	const scene = appStore.komorebi.video.scene || 'general';
+	return (tr.value.sceneHints as Record<string, string>)[scene] || tr.value.sceneHints.general;
+});
+
+const handleVideoSceneChange = (event: Event) => {
+	const nextScene = (event.target as HTMLSelectElement).value as KomorebiVideoScene;
+	replayInteractionPulse();
+	if (!appStore.activeKomorebiProfileId['video-compress']) {
+		appStore.applyKomorebiVideoSceneDefaults(nextScene);
+	} else {
+		appStore.komorebi.video.scene = nextScene;
+	}
+};
+
+const handleAudioSceneChange = (event: Event) => {
+	const nextScene = (event.target as HTMLSelectElement).value as KomorebiAudioScene;
+	replayInteractionPulse();
+	appStore.applyKomorebiAudioSceneDefaults(nextScene);
+};
+
+const videoAdvancedModifiedCount = computed(() => {
+	const v = appStore.komorebi.video;
+	let count = 0;
+	if (v.rateControlMode && v.rateControlMode !== 'auto') count++;
+	if (v.pixelFormat && v.pixelFormat !== 'auto') count++;
+	if (v.scaleMode && v.scaleMode !== 'pad') count++;
+	if (v.resolution === 'custom') count++;
+	if (v.hdrToSdr) count++;
+	if (v.deinterlace) count++;
+	if (v.keyintMode && v.keyintMode !== 'auto') count++;
+	if (v.audioCodec && v.audioCodec !== 'auto') count++;
+	if (v.audioBitrateKbps) count++;
+	if (v.audioChannels && v.audioChannels !== 'source') count++;
+	if (v.audioSampleRate && v.audioSampleRate !== 'source') count++;
+	if (v.audioLoudnorm) count++;
+	if (v.subtitleMode && v.subtitleMode !== 'auto') count++;
+	if (v.keepMetadata === false) count++;
+	if (v.faststart === false) count++;
+	if (v.trimStart?.trim() || v.trimEnd?.trim()) count++;
+	if (v.extraFfmpegArgs?.trim()) count++;
+	return count;
+});
+
+const audioAdvancedModifiedCount = computed(() => {
+	const a = appStore.komorebi.audio;
+	let count = 0;
+	if (a.customBitrateKbps) count++;
+	if (a.sampleRate && a.sampleRate !== 'source') count++;
+	if (a.channels && a.channels !== 'source') count++;
+	if (a.loudnorm) count++;
+	if (a.volumeDb && Math.abs(a.volumeDb) >= 0.1) count++;
+	if (a.keepMetadata === false) count++;
+	if (a.trimStart?.trim() || a.trimEnd?.trim()) count++;
+	if (a.extraFfmpegArgs?.trim()) count++;
+	return count;
+});
+
+const remuxAdvancedModifiedCount = computed(() => {
+	const r = appStore.komorebi.remux;
+	let count = 0;
+	if (r.subtitleMode && r.subtitleMode !== 'auto') count++;
+	if (r.keepMetadata === false) count++;
+	if (r.faststart === false) count++;
+	if (r.trimStart?.trim() || r.trimEnd?.trim()) count++;
+	return count;
+});
+
+const resetVideoAdvanced = () => {
+	Object.assign(appStore.komorebi.video, {
+		rateControlMode: defaultKomorebiVideoPreset.rateControlMode,
+		customCrf: undefined,
+		targetVideoBitrateKbps: undefined,
+		pixelFormat: defaultKomorebiVideoPreset.pixelFormat,
+		scaleMode: defaultKomorebiVideoPreset.scaleMode,
+		customWidth: undefined,
+		customHeight: undefined,
+		hdrToSdr: false,
+		deinterlace: false,
+		keyintMode: defaultKomorebiVideoPreset.keyintMode,
+		audioCodec: defaultKomorebiVideoPreset.audioCodec,
+		audioBitrateKbps: undefined,
+		audioChannels: defaultKomorebiVideoPreset.audioChannels,
+		audioSampleRate: defaultKomorebiVideoPreset.audioSampleRate,
+		audioLoudnorm: false,
+		subtitleMode: defaultKomorebiVideoPreset.subtitleMode,
+		keepMetadata: true,
+		faststart: true,
+		trimStart: '',
+		trimEnd: '',
+		extraFfmpegArgs: '',
+	});
+	if (appStore.komorebi.video.resolution === 'custom') {
+		appStore.komorebi.video.resolution = 'source';
+	}
+	activeCorrections.value = [];
+};
+
+const resetAudioAdvanced = () => {
+	Object.assign(appStore.komorebi.audio, {
+		customBitrateKbps: undefined,
+		sampleRate: 'source',
+		channels: 'source',
+		loudnorm: false,
+		volumeDb: 0,
+		keepMetadata: true,
+		trimStart: '',
+		trimEnd: '',
+		extraFfmpegArgs: '',
+	});
+	activeCorrections.value = [];
+};
+
+const resetRemuxAdvanced = () => {
+	Object.assign(appStore.komorebi.remux, {
+		subtitleMode: 'auto',
+		keepMetadata: true,
+		faststart: true,
+		trimStart: '',
+		trimEnd: '',
+	});
+	activeCorrections.value = [];
+};
+
+const formatCorrectionText = (item: KomorebiCorrectionItem): string => {
+	const fn = (tr.value.corrections as Record<string, any>)[item.messageKey];
+	if (typeof fn === 'function') {
+		return fn(item.params || {});
+	}
+	return `${item.field}: ${item.from || ''} → ${item.to || ''}`;
+};
+
+const runAutoCorrectionForCurrentWorkflow = () => {
+	if (applyingAutoFix) return;
+	const wf = appStore.komorebi.workflow;
+	const sourceDurationSec = currentInputInfo.value?.duration;
+	const ctx = {
+		mediaHints: hasKnownInput.value ? mediaHints.value : undefined,
+		availableEncoders: availableHardwareEncoders.value,
+		sourceDurationSec: Number.isFinite(sourceDurationSec) && sourceDurationSec! > 0 ? sourceDurationSec : undefined,
+	};
+	if (wf === 'video-compress') {
+		const res = validateAndFixKomorebiVideoPreset(appStore.komorebi.video, ctx);
+		if (res.corrections.length > 0) {
+			applyingAutoFix = true;
+			Object.assign(appStore.komorebi.video, res.preset);
+			activeCorrections.value = res.corrections;
+			nextTick(() => { applyingAutoFix = false; });
+		}
+	} else if (wf === 'audio-convert') {
+		const res = validateAndFixKomorebiAudioPreset(appStore.komorebi.audio, ctx);
+		if (res.corrections.length > 0) {
+			applyingAutoFix = true;
+			Object.assign(appStore.komorebi.audio, res.preset);
+			activeCorrections.value = res.corrections;
+			nextTick(() => { applyingAutoFix = false; });
+		}
+	} else if (wf === 'remux') {
+		const res = validateAndFixKomorebiRemuxPreset(appStore.komorebi.remux, ctx);
+		if (res.corrections.length > 0) {
+			applyingAutoFix = true;
+			Object.assign(appStore.komorebi.remux, res.preset);
+			activeCorrections.value = res.corrections;
+			nextTick(() => { applyingAutoFix = false; });
+		}
+	}
+};
+
+watch(
+	() => [
+		appStore.komorebi.workflow,
+		appStore.komorebi.video.container,
+		appStore.komorebi.video.codec,
+		appStore.komorebi.video.hardwareEncoder,
+		appStore.komorebi.video.rateControlMode,
+		appStore.komorebi.video.pixelFormat,
+		appStore.komorebi.video.audioSource,
+		appStore.komorebi.video.audioCodec,
+		appStore.komorebi.video.audioChannels,
+		appStore.komorebi.video.audioSampleRate,
+		appStore.komorebi.video.audioLoudnorm,
+		appStore.komorebi.video.subtitleMode,
+		appStore.komorebi.audio.format,
+		appStore.komorebi.audio.sampleRate,
+		appStore.komorebi.audio.channels,
+		appStore.komorebi.remux.container,
+		appStore.komorebi.remux.subtitleMode,
+	],
+	() => {
+		runAutoCorrectionForCurrentWorkflow();
+	},
+);
+watch(() => appStore.komorebi.workflow, () => {
+	activeCorrections.value = [];
+});
 </script>
 
 <template>
 	<div class="komorebi-normal">
+		<KomorebiProfileBar />
 		<Transition name="hintPulse" mode="out-in">
 			<div class="compat-hint" :key="`${appStore.frontendSettings.language}-${selectionHint}`">{{ selectionHint }}</div>
 		</Transition>
+		<div v-if="activeCorrections.length" class="correction-banner">
+			<div class="correction-head">
+				<span>{{ tr.corrections.title(activeCorrections.length) }}</span>
+				<button class="correction-close" @click="activeCorrections = []">×</button>
+			</div>
+			<ul>
+				<li v-for="item in activeCorrections" :key="`${item.code}-${item.field}`">{{ formatCorrectionText(item) }}</li>
+			</ul>
+		</div>
 		<section v-if="appStore.komorebi.workflow === 'video-compress'" class="panel">
 			<Transition name="estimatePulse" mode="out-in">
 				<div class="estimate summary" :class="{ warning: estimateVideoDisplay.isLargeGrowth }" :key="`${estimateVideoSize}-${interactionPulseKey}`">{{ estimateVideoSize }}</div>
 			</Transition>
 			<div v-if="estimateVideoDisplay.isLargeGrowth" class="estimate-warning">{{ tr.notes.sizeGrowWarning }}</div>
+			<div class="scene-hint">{{ currentVideoSceneHint }}</div>
 			<div class="grid">
 				<label>
 					<span>{{ tr.fields.scene }}</span>
-					<select v-model="appStore.komorebi.video.scene" @change="replayInteractionPulse">
-						<option value="anime">{{ tr.options.sceneAnime }}</option>
-						<option value="screen">{{ tr.options.sceneScreen }}</option>
-						<option value="live">{{ tr.options.sceneLive }}</option>
+					<select :value="appStore.komorebi.video.scene" @change="handleVideoSceneChange">
+						<option v-for="item in komorebiVideoSceneCatalog" :key="item.value" :value="item.value">
+							{{ (tr.scenes as Record<string, string>)[item.value] || item.value }}
+						</option>
 					</select>
 				</label>
 				<label>
@@ -826,10 +1055,160 @@ watch(
 					<input v-model="appStore.komorebi.video.outputNameTemplate" :placeholder="tr.placeholders.videoOutputName" @input="pulseInteraction" />
 				</label>
 			</div>
+
+			<div class="advanced-bar">
+				<button class="advanced-toggle" @click="showAdvancedVideo = !showAdvancedVideo">
+					<span>{{ showAdvancedVideo ? tr.advanced.toggleHide : tr.advanced.toggleShow }}</span>
+					<span v-if="videoAdvancedModifiedCount > 0" class="advanced-badge">{{ tr.advanced.modifiedCount(videoAdvancedModifiedCount) }}</span>
+				</button>
+				<button v-if="videoAdvancedModifiedCount > 0" class="advanced-reset" @click="resetVideoAdvanced">{{ tr.advanced.reset }}</button>
+			</div>
+
+			<div v-if="showAdvancedVideo" class="advanced-panel grid">
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
+					<span>{{ tr.advanced.rateControl }}</span>
+					<select v-model="appStore.komorebi.video.rateControlMode" :disabled="isGifVideoContainer || isAmvVideoContainer" @change="runAutoCorrectionForCurrentWorkflow">
+						<option value="auto">{{ tr.advanced.rateControlAuto }}</option>
+						<option value="crf" :disabled="appStore.komorebi.video.codec === 'mpeg4'">{{ tr.advanced.rateControlCrf }}</option>
+						<option value="vbr">{{ tr.advanced.rateControlVbr }}</option>
+					</select>
+				</label>
+				<label v-if="appStore.komorebi.video.rateControlMode === 'crf'" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
+					<span>{{ tr.advanced.customCrf }}</span>
+					<input type="number" v-model.number="appStore.komorebi.video.customCrf" min="0" max="63" placeholder="23" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label v-if="appStore.komorebi.video.rateControlMode === 'vbr'" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
+					<span>{{ tr.advanced.targetBitrate }}</span>
+					<input type="number" v-model.number="appStore.komorebi.video.targetVideoBitrateKbps" min="100" max="150000" step="100" placeholder="4000" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
+					<span>{{ tr.advanced.pixelFormat }}</span>
+					<select v-model="appStore.komorebi.video.pixelFormat" :disabled="isGifVideoContainer || isAmvVideoContainer">
+						<option value="auto">{{ tr.advanced.pixelFormatAuto }}</option>
+						<option value="8bit">{{ tr.advanced.pixelFormat8bit }}</option>
+						<option value="10bit">{{ tr.advanced.pixelFormat10bit }}</option>
+					</select>
+				</label>
+				<label>
+					<span>{{ tr.advanced.scaleMode }}</span>
+					<select v-model="appStore.komorebi.video.scaleMode">
+						<option value="pad">{{ tr.advanced.scaleModePad }}</option>
+						<option value="crop">{{ tr.advanced.scaleModeCrop }}</option>
+						<option value="stretch">{{ tr.advanced.scaleModeStretch }}</option>
+					</select>
+				</label>
+				<label v-if="appStore.komorebi.video.resolution === 'custom'">
+					<span>{{ tr.advanced.customWidth }}</span>
+					<input type="number" v-model.number="appStore.komorebi.video.customWidth" min="16" max="7680" step="2" placeholder="1920" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label v-if="appStore.komorebi.video.resolution === 'custom'">
+					<span>{{ tr.advanced.customHeight }}</span>
+					<input type="number" v-model.number="appStore.komorebi.video.customHeight" min="16" max="4320" step="2" placeholder="1080" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
+					<span>{{ tr.advanced.keyintMode }}</span>
+					<select v-model="appStore.komorebi.video.keyintMode" :disabled="isGifVideoContainer || isAmvVideoContainer">
+						<option value="auto">{{ tr.advanced.keyintAuto }}</option>
+						<option value="short">{{ tr.advanced.keyintShort }}</option>
+						<option value="standard">{{ tr.advanced.keyintStandard }}</option>
+						<option value="long">{{ tr.advanced.keyintLong }}</option>
+					</select>
+				</label>
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' }">
+					<span>{{ tr.advanced.audioCodec }}</span>
+					<select v-model="appStore.komorebi.video.audioCodec" :disabled="isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none'">
+						<option value="auto">{{ tr.advanced.audioCodecAuto }}</option>
+						<option value="copy">{{ tr.advanced.audioCodecCopy }}</option>
+						<option value="aac">AAC</option>
+						<option value="opus">Opus</option>
+						<option value="mp3">MP3</option>
+						<option value="flac">FLAC</option>
+						<option value="ac3">AC3</option>
+					</select>
+				</label>
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' || appStore.komorebi.video.audioCodec === 'copy' || appStore.komorebi.video.audioCodec === 'flac' }">
+					<span>{{ tr.advanced.audioBitrate }}</span>
+					<select v-model="appStore.komorebi.video.audioBitrateKbps" :disabled="isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' || appStore.komorebi.video.audioCodec === 'copy' || appStore.komorebi.video.audioCodec === 'flac'" @change="runAutoCorrectionForCurrentWorkflow">
+						<option :value="undefined">{{ tr.advanced.audioBitrateAuto }}</option>
+						<option :value="64">64 kbps</option>
+						<option :value="96">96 kbps</option>
+						<option :value="128">128 kbps</option>
+						<option :value="192">192 kbps</option>
+						<option :value="256">256 kbps</option>
+						<option :value="320">320 kbps</option>
+					</select>
+				</label>
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' }">
+					<span>{{ tr.advanced.audioChannels }}</span>
+					<select v-model="appStore.komorebi.video.audioChannels" :disabled="isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none'">
+						<option value="source">{{ tr.advanced.audioChannelsSource }}</option>
+						<option :value="1">{{ tr.advanced.audioChannelsMono }}</option>
+						<option :value="2">{{ tr.advanced.audioChannelsStereo }}</option>
+						<option :value="6">{{ tr.advanced.audioChannels51 }}</option>
+					</select>
+				</label>
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' }">
+					<span>{{ tr.advanced.audioSampleRate }}</span>
+					<select v-model="appStore.komorebi.video.audioSampleRate" :disabled="isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none'">
+						<option value="source">{{ tr.advanced.audioSampleRateSource }}</option>
+						<option :value="22050">22050 Hz</option>
+						<option :value="44100">44100 Hz</option>
+						<option :value="48000">48000 Hz</option>
+					</select>
+				</label>
+				<label :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
+					<span>{{ tr.advanced.subtitleMode }}</span>
+					<select v-model="appStore.komorebi.video.subtitleMode" :disabled="isGifVideoContainer || isAmvVideoContainer">
+						<option value="auto">{{ tr.advanced.subtitleAuto }}</option>
+						<option value="copy">{{ tr.advanced.subtitleCopy }}</option>
+						<option value="none">{{ tr.advanced.subtitleNone }}</option>
+					</select>
+				</label>
+				<label>
+					<span>{{ tr.advanced.trimStart }}</span>
+					<input v-model="appStore.komorebi.video.trimStart" :placeholder="tr.advanced.trimPlaceholder" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label>
+					<span>{{ tr.advanced.trimEnd }}</span>
+					<input v-model="appStore.komorebi.video.trimEnd" :placeholder="tr.advanced.trimPlaceholder" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label>
+					<span>{{ tr.advanced.extraFfmpegArgs }}</span>
+					<input v-model="appStore.komorebi.video.extraFfmpegArgs" :placeholder="tr.advanced.extraArgsPlaceholder" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label class="check" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
+					<input type="checkbox" v-model="appStore.komorebi.video.hdrToSdr" :disabled="isGifVideoContainer || isAmvVideoContainer" />
+					<span>{{ tr.advanced.hdrToSdr }}</span>
+				</label>
+				<label class="check" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer }">
+					<input type="checkbox" v-model="appStore.komorebi.video.deinterlace" :disabled="isGifVideoContainer || isAmvVideoContainer" />
+					<span>{{ tr.advanced.deinterlace }}</span>
+				</label>
+				<label class="check" :class="{ disabled: isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none' }">
+					<input type="checkbox" v-model="appStore.komorebi.video.audioLoudnorm" :disabled="isGifVideoContainer || isAmvVideoContainer || appStore.komorebi.video.audioSource === 'none'" />
+					<span>{{ tr.advanced.audioLoudnorm }}</span>
+				</label>
+				<label class="check">
+					<input type="checkbox" v-model="appStore.komorebi.video.keepMetadata" />
+					<span>{{ tr.advanced.keepMetadata }}</span>
+				</label>
+				<label class="check" :class="{ disabled: !['mp4', 'm4v', 'mov'].includes(appStore.komorebi.video.container) }">
+					<input type="checkbox" v-model="appStore.komorebi.video.faststart" :disabled="!['mp4', 'm4v', 'mov'].includes(appStore.komorebi.video.container)" />
+					<span>{{ tr.advanced.faststart }}</span>
+				</label>
+			</div>
 		</section>
 
 		<section v-else-if="appStore.komorebi.workflow === 'audio-convert'" class="panel">
 			<div class="grid">
+				<label>
+					<span>{{ tr.advanced.audioScene }}</span>
+					<select :value="appStore.komorebi.audio.scene || 'music'" @change="handleAudioSceneChange">
+						<option v-for="item in komorebiAudioSceneCatalog" :key="item.value" :value="item.value">
+							{{ (tr.audioScenes as Record<string, string>)[item.value] || item.value }}
+						</option>
+					</select>
+				</label>
 				<label>
 					<span>{{ tr.fields.targetFormat }}</span>
 					<select v-model="appStore.komorebi.audio.format" @change="replayInteractionPulse">
@@ -855,6 +1234,64 @@ watch(
 				<label>
 					<span>{{ tr.fields.outputName }}</span>
 					<input v-model="appStore.komorebi.audio.outputNameTemplate" :placeholder="tr.placeholders.audioOutputName" @input="pulseInteraction" />
+				</label>
+			</div>
+
+			<div class="advanced-bar">
+				<button class="advanced-toggle" @click="showAdvancedAudio = !showAdvancedAudio">
+					<span>{{ showAdvancedAudio ? tr.advanced.toggleHide : tr.advanced.toggleShow }}</span>
+					<span v-if="audioAdvancedModifiedCount > 0" class="advanced-badge">{{ tr.advanced.modifiedCount(audioAdvancedModifiedCount) }}</span>
+				</button>
+				<button v-if="audioAdvancedModifiedCount > 0" class="advanced-reset" @click="resetAudioAdvanced">{{ tr.advanced.reset }}</button>
+			</div>
+
+			<div v-if="showAdvancedAudio" class="advanced-panel grid">
+				<label :class="{ disabled: appStore.komorebi.audio.format === 'flac' || appStore.komorebi.audio.format === 'wav' }">
+					<span>{{ tr.advanced.audioBitrate }}</span>
+					<input type="number" v-model.number="appStore.komorebi.audio.customBitrateKbps" :disabled="appStore.komorebi.audio.format === 'flac' || appStore.komorebi.audio.format === 'wav'" min="32" max="640" step="16" placeholder="192" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label>
+					<span>{{ tr.advanced.audioSampleRate }}</span>
+					<select v-model="appStore.komorebi.audio.sampleRate">
+						<option value="source">{{ tr.advanced.audioSampleRateSource }}</option>
+						<option :value="22050">22050 Hz</option>
+						<option :value="44100">44100 Hz</option>
+						<option :value="48000">48000 Hz</option>
+						<option :value="96000">96000 Hz</option>
+					</select>
+				</label>
+				<label>
+					<span>{{ tr.advanced.audioChannels }}</span>
+					<select v-model="appStore.komorebi.audio.channels">
+						<option value="source">{{ tr.advanced.audioChannelsSource }}</option>
+						<option :value="1">{{ tr.advanced.audioChannelsMono }}</option>
+						<option :value="2">{{ tr.advanced.audioChannelsStereo }}</option>
+						<option :value="6">{{ tr.advanced.audioChannels51 }}</option>
+					</select>
+				</label>
+				<label>
+					<span>{{ tr.advanced.volumeDb }}</span>
+					<input type="number" v-model.number="appStore.komorebi.audio.volumeDb" min="-30" max="30" step="0.5" placeholder="0" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label>
+					<span>{{ tr.advanced.trimStart }}</span>
+					<input v-model="appStore.komorebi.audio.trimStart" :placeholder="tr.advanced.trimPlaceholder" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label>
+					<span>{{ tr.advanced.trimEnd }}</span>
+					<input v-model="appStore.komorebi.audio.trimEnd" :placeholder="tr.advanced.trimPlaceholder" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label>
+					<span>{{ tr.advanced.extraFfmpegArgs }}</span>
+					<input v-model="appStore.komorebi.audio.extraFfmpegArgs" :placeholder="tr.advanced.extraArgsPlaceholder" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label class="check">
+					<input type="checkbox" v-model="appStore.komorebi.audio.loudnorm" />
+					<span>{{ tr.advanced.audioLoudnorm }}</span>
+				</label>
+				<label class="check">
+					<input type="checkbox" v-model="appStore.komorebi.audio.keepMetadata" />
+					<span>{{ tr.advanced.keepMetadata }}</span>
 				</label>
 			</div>
 		</section>
@@ -915,6 +1352,39 @@ watch(
 				<label>
 					<span>{{ tr.fields.outputName }}</span>
 					<input v-model="appStore.komorebi.remux.outputNameTemplate" :placeholder="tr.placeholders.remuxOutputName" @input="pulseInteraction" />
+				</label>
+			</div>
+			<div class="advanced-bar">
+				<button class="advanced-toggle" @click="showAdvancedRemux = !showAdvancedRemux">
+					<span>{{ showAdvancedRemux ? tr.advanced.toggleHide : tr.advanced.toggleShow }}</span>
+					<span v-if="remuxAdvancedModifiedCount > 0" class="advanced-badge">{{ tr.advanced.modifiedCount(remuxAdvancedModifiedCount) }}</span>
+				</button>
+				<button v-if="remuxAdvancedModifiedCount > 0" class="advanced-reset" @click="resetRemuxAdvanced">{{ tr.advanced.reset }}</button>
+			</div>
+			<div v-if="showAdvancedRemux" class="advanced-panel grid">
+				<label>
+					<span>{{ tr.advanced.subtitleMode }}</span>
+					<select v-model="appStore.komorebi.remux.subtitleMode">
+						<option value="auto">{{ tr.advanced.subtitleAuto }}</option>
+						<option value="copy">{{ tr.advanced.subtitleCopy }}</option>
+						<option value="none">{{ tr.advanced.subtitleNone }}</option>
+					</select>
+				</label>
+				<label>
+					<span>{{ tr.advanced.trimStart }}</span>
+					<input v-model="appStore.komorebi.remux.trimStart" :placeholder="tr.advanced.trimPlaceholder" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label>
+					<span>{{ tr.advanced.trimEnd }}</span>
+					<input v-model="appStore.komorebi.remux.trimEnd" :placeholder="tr.advanced.trimPlaceholder" @blur="runAutoCorrectionForCurrentWorkflow" />
+				</label>
+				<label class="check">
+					<input type="checkbox" v-model="appStore.komorebi.remux.keepMetadata" />
+					<span>{{ tr.advanced.keepMetadata }}</span>
+				</label>
+				<label class="check" :class="{ disabled: !['mp4', 'm4v', 'mov'].includes(appStore.komorebi.remux.container) }">
+					<input type="checkbox" v-model="appStore.komorebi.remux.faststart" :disabled="!['mp4', 'm4v', 'mov'].includes(appStore.komorebi.remux.container)" />
+					<span>{{ tr.advanced.faststart }}</span>
 				</label>
 			</div>
 			<Transition name="hintPulse" mode="out-in">
@@ -1160,6 +1630,99 @@ watch(
 		background: rgba(217, 119, 6, 0.09);
 		border: 1px solid rgba(217, 119, 6, 0.28);
 		color: #b45309;
+	}
+	.scene-hint {
+		margin: -6px 0 12px;
+		padding: 6px 10px;
+		border-radius: 6px;
+		font-size: 12px;
+		line-height: 18px;
+		text-align: left;
+		color: var(--55);
+		background: hwb(var(--bg96) / 0.65);
+		border: 1px solid hwb(var(--bg90) / 0.45);
+	}
+	.correction-banner {
+		max-width: 1120px;
+		margin: 0 auto 10px;
+		padding: 8px 12px;
+		border-radius: 8px;
+		background: rgba(14, 165, 233, 0.09);
+		border: 1px solid rgba(14, 165, 233, 0.3);
+		color: var(--33);
+		text-align: left;
+		font-size: 12px;
+		line-height: 18px;
+		.correction-head {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			font-weight: 600;
+			color: #0369a1;
+			margin-bottom: 4px;
+		}
+		.correction-close {
+			border: none;
+			background: transparent;
+			color: inherit;
+			font-size: 15px;
+			cursor: pointer;
+			padding: 0 4px;
+		}
+		ul {
+			margin: 0;
+			padding-left: 18px;
+		}
+	}
+	.advanced-bar {
+		margin-top: 14px;
+		padding-top: 12px;
+		border-top: 1px dashed hwb(var(--bg85) / 0.6);
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+	}
+	.advanced-toggle {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		height: 28px;
+		padding: 0 12px;
+		border-radius: 6px;
+		border: 1px solid hwb(var(--primaryColor) / 0.28);
+		background: hwb(var(--primaryColor) / 0.07);
+		color: hwb(var(--primaryColor));
+		font-size: 12.5px;
+		font-weight: 600;
+		cursor: pointer;
+	}
+	.advanced-badge {
+		padding: 1px 6px;
+		border-radius: 999px;
+		background: hwb(var(--primaryColor) / 0.16);
+		font-size: 11px;
+	}
+	.advanced-reset {
+		height: 26px;
+		padding: 0 10px;
+		border-radius: 6px;
+		border: 1px solid hwb(var(--bg85) / 0.7);
+		background: transparent;
+		color: var(--66);
+		font-size: 12px;
+		cursor: pointer;
+		&:hover {
+			color: hwb(var(--primaryColor));
+			border-color: hwb(var(--primaryColor) / 0.35);
+		}
+	}
+	.advanced-panel {
+		margin-top: 12px;
+		padding: 12px;
+		border-radius: 8px;
+		background: hwb(var(--bg96) / 0.55);
+		border: 1px solid hwb(var(--bg90) / 0.5);
 	}
 	.actions {
 		max-width: 1120px;

@@ -14,6 +14,7 @@ import { getFileExtension } from '@common/mediaExtensions';
 import { convertFFBoxMenuToElectronMenuTemplate, getOs } from './utils';
 import osBridge from './osBridge';
 import * as mica from './mica';
+import { KomorebiUpdater } from './updater';
 
 const APP_NAME = 'Komorebi';
 const MAX_LOCAL_CHUNK_BYTES = 16 * 1024 * 1024;
@@ -71,8 +72,17 @@ class ElectronApp {
 	blockWindowClose = true;
 	isQuitting = false;
 	downloadMap: Map<string, DownloadMap> = new Map();
+	updater: KomorebiUpdater;
 
 	constructor() {
+		this.updater = new KomorebiUpdater({
+			onStateChange: (state) => {
+				const win = this.getActiveWindow();
+				if (win) {
+					win.webContents.send('updaterStateChange', state);
+				}
+			},
+		});
 		this.mountAppEvents();
 	}
 
@@ -975,6 +985,42 @@ class ElectronApp {
 		ipcMain.handle('getMachineId', async (event) => {
 			if (!this.isTrustedIpcEvent(event)) return '';
 			return getMachineId();
+		});
+
+		// GitHub Releases 自动更新
+		ipcMain.handle('updaterGetState', (event) => {
+			if (!this.isTrustedIpcEvent(event)) return undefined;
+			return this.updater.getState();
+		});
+		ipcMain.handle('updaterCheck', async (event) => {
+			if (!this.isTrustedIpcEvent(event)) return undefined;
+			return this.updater.checkForUpdates();
+		});
+		ipcMain.handle('updaterDownload', async (event) => {
+			if (!this.isTrustedIpcEvent(event)) return undefined;
+			return this.updater.downloadUpdate();
+		});
+		ipcMain.handle('updaterCancel', (event) => {
+			if (!this.isTrustedIpcEvent(event)) return undefined;
+			return this.updater.cancelDownload();
+		});
+		ipcMain.handle('updaterInstall', async (event) => {
+			if (!this.isTrustedIpcEvent(event)) return { ok: false, error: 'Untrusted caller' };
+			return this.updater.installUpdate({
+				onBeforeInstallerLaunch: async () => {
+					this.isQuitting = true;
+					this.blockWindowClose = false;
+					await this.shutdownService();
+				},
+				onRevealPortableFile: (filePath) => {
+					shell.showItemInFolder(filePath);
+				},
+				onRequestAppExit: () => {
+					setTimeout(() => {
+						app.exit(0);
+					}, 200);
+				},
+			});
 		});
 
 		// 半透明窗体
