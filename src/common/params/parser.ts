@@ -43,7 +43,7 @@ export function parseSingleOption(option: EncoderDetail['options'][number]): Par
 			description: option.description,
 			optional: true,
 			mode: 'combo',
-			items: option.options.map((option) => ({
+			items: (option.options || []).map((option) => ({
 				type: 'normal',
 				value: option.value as string,
 				label: option.value as string,
@@ -51,13 +51,7 @@ export function parseSingleOption(option: EncoderDetail['options'][number]): Par
 			default: option.default,
 		});
 	} else if (['int', 'int64'].includes(option.type)) {
-		/**
-		 * int 类型具有最多的目的
-		 * 如果是间距为 1 或 0 的等差数列，可以认为是挡位调节（如 preset）（适用 slider），也有可能是枚举（如 tune）（适用 dropdownInput）。从 slider 占用和容纳空间考虑，设定为上下限差 4~10 之间的使用 slider，否则使用 dropwownInput
-		 * 如果不等差，基本可以认定是枚举（适用 dropdownInput）
-		 * 如果没有选项，有可能是可调节范围（适用 slider），或者是别的(适用 NormalInput)
-		 */
-		if (option.options) {
+		if (option.options?.length) {
 			const options = option.options;
 			const isEqualDiff = options.map((o) => +o.value).every((option, index, array) => index === 0 || Math.abs(option - array[index - 1]) <= 1);
 			const minmaxDiff4to10 = isEqualDiff && Math.abs(+options[0].value - +options[options.length - 1].value) >= 4 && Math.abs(+options[0].value - +options[options.length - 1].value) <= 10;
@@ -123,7 +117,8 @@ export function parseSingleOption(option: EncoderDetail['options'][number]): Par
 			}
 		}
 	} else if (['float', 'double'].includes(option.type)) {
-		if (Math.abs(option.max - option.min) < 1000) {
+		const range = Math.abs(option.max - option.min);
+		if (range > 0 && range < 1000) {
 			return ({
 				parameter: option.name,
 				display: option.name,
@@ -132,7 +127,7 @@ export function parseSingleOption(option: EncoderDetail['options'][number]): Par
 				mode: 'slider',
 				min: option.min,
 				max: option.max,
-				arrowKeyStep: (Math.abs(option.max - option.min)) / (10 ** (Math.round(Math.log10(Math.abs(option.max - option.min) / 2)) - 2)),	// 控制步长方便操作
+				arrowKeyStep: range / (10 ** (Math.round(Math.log10(range / 2)) - 2)),	// 控制步长方便操作
 				tags: new Map([[option.min, option.min + ''], [option.max, option.max + ''], [+option.default, '默认值']]),
 				sliderMode: 'number',
 				default: option.default as number,	// 已在 FFmpegInvoke 将字符串表示的默认值匹配到对应数字

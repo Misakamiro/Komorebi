@@ -5,6 +5,16 @@ import parsePath from 'parse-path';
 import { getEnv } from '@common/utils';
 
 const cleanPathInput = (value: string) => value.trim().replace(/^["']|["']$/g, '');
+const FORBIDDEN_PATH_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const hasUnsafePathKey = (keys: string[]) => keys.some((part) => FORBIDDEN_PATH_KEYS.has(part));
+const isSafeExternalUrl = (url: string) => {
+	try {
+		const parsed = new URL(url);
+		return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+	} catch {
+		return false;
+	}
+};
 const isLikelyLocalFilesystemPath = (value: string) =>
 	/^\\\\[^\\]+\\[^\\]+/.test(value) ||
 	/^[a-zA-Z]:[\\/]/.test(value) ||
@@ -27,6 +37,10 @@ const nodeBridge = {
 					if (key.indexOf('.') > -1) {
 						// 若存在多级则进行特殊处理
 						const keys = key.split('.');
+						if (hasUnsafePathKey(keys)) {
+							resolve(undefined);
+							return;
+						}
 						const keyInLS = keys[0];
 						let storedValue;
 						try {
@@ -61,6 +75,10 @@ const nodeBridge = {
 					if (key.indexOf('.') > -1) {
 						// 若存在多级则进行特殊处理
 						const keys = key.split('.');
+						if (hasUnsafePathKey(keys)) {
+							resolve(undefined);
+							return;
+						}
 						const keyInLS = keys[0];
 						let storedValue;
 						try {
@@ -91,6 +109,10 @@ const nodeBridge = {
 					if (key.indexOf('.') > -1) {
 						// 若存在多级则进行特殊处理
 						const keys = key.split('.');
+						if (hasUnsafePathKey(keys)) {
+							resolve(undefined);
+							return;
+						}
 						const keyInLS = keys[0];
 						let storedValue;
 						try {
@@ -132,9 +154,9 @@ const nodeBridge = {
 	// },
 
 	get os(): 'Windows' | 'Linux' | 'MacOS' | 'Unix' | 'Android' | 'iPadOS' | 'iOS' | 'unknown' {
-		if (this.env === 'electron' && typeof process !== 'undefined' && process.platform) {
+		const platform = window.jsb?.platform;
+		if (this.env === 'electron' && platform) {
 			// electron 环境
-			let platform : NodeJS.Platform = process.platform
 			switch (platform) {
 				case 'win32':
 					return 'Windows';
@@ -175,16 +197,16 @@ const nodeBridge = {
 	jumpToUrl(url: string): void {
 		if (window.jsb?.ipcRenderer) {
 			window.jsb?.ipcRenderer.send('jumpToUrl', url);
-		} else {
-			window.open(url);
+		} else if (isSafeExternalUrl(url)) {
+			window.open(url, '_blank', 'noopener,noreferrer');
 		}
 	},
 
 	openFile(url: string): void {
 		if (window.jsb?.ipcRenderer) {
 			window.jsb?.ipcRenderer.send('openFile', url);
-		} else {
-			window.open(url);
+		} else if (isSafeExternalUrl(url)) {
+			window.open(url, '_blank', 'noopener,noreferrer');
 		}
 	},
 
@@ -252,6 +274,13 @@ const nodeBridge = {
 		return window.jsb?.ipcRenderer?.invoke('startService');
 	},
 
+	getLocalServiceToken(): Promise<string> {
+		if (!window.jsb?.ipcRenderer) {
+			return Promise.resolve('');
+		}
+		return window.jsb.ipcRenderer.invoke('getLocalServiceToken');
+	},
+
 	setBlurBehindWindow(on = true): void {
 		window.jsb?.ipcRenderer?.send('setBlurBehindWindow', on);
 	},
@@ -290,14 +319,6 @@ const nodeBridge = {
 
 	getMachineId(): Promise<string> {
 		return window.jsb?.ipcRenderer?.invoke('getMachineId');
-	},
-
-	request(url: string, options?: { method?: string; body?: any; headers?: Record<string, string> }) {
-		return window.jsb?.ipcRenderer?.invoke('request', url, options);
-	},
-
-	spawn(url: string, args?: string[], options?: any) {
-		window.jsb?.ipcRenderer?.send('spawn', url, args, options);
 	},
 
 	localConfig: {

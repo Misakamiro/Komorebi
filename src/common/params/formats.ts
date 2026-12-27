@@ -535,7 +535,7 @@ export function getMuxFFmpegParam(muxParams: OutputParams_mux, filedir: string, 
 		if (!formatItem) {
 			formatItem = getMenuItemByValue(allMuxers, muxParams.format) as any;
 		}
-		let extension;
+		let extension = '';
 		if (formatItem) {
 			const match = (formatItem.value as string).match(/(.+) \((.+)\)/);
 			extension = match?.[1] ?? muxParams.format;
@@ -615,9 +615,9 @@ export function getMuxFFmpegParam(muxParams: OutputParams_mux, filedir: string, 
 			outputFilePath = overrideFilePath;
 		} else {
 			outputFilePath = muxParams.filePath;
-			outputFilePath = outputFilePath.replace(/\[filedir\]/g, filedir);
-			outputFilePath = outputFilePath.replace(/\[filename\]/g, fileName);
-			outputFilePath = outputFilePath.replace(/\[fileext\]/g, extension);
+			outputFilePath = outputFilePath.replace(/\[filedir\]/g, () => filedir);
+			outputFilePath = outputFilePath.replace(/\[filename\]/g, () => fileName);
+			outputFilePath = outputFilePath.replace(/\[fileext\]/g, () => String(extension || ''));
 			outputFilePath = normalizeFilesystemPathForKomorebi(outputFilePath);
 		}
 		if (withQuotes) {
@@ -631,7 +631,8 @@ export function getMuxFFmpegParam(muxParams: OutputParams_mux, filedir: string, 
 		// ret.push('-benchmark')   // 可有可无
 	}
 	if (muxParams.custom) {
-		ret.push(...muxParams.custom.split(' '));
+		const tokens = muxParams.custom.match(/"[^"]*"|'[^']*'|\S+/g) || [];
+		ret.push(...tokens.map((t) => t.replace(/^["']|["']$/g, '')).filter(Boolean));
 	}
 	return ret;
 }
@@ -655,9 +656,10 @@ export function getInputFFmpegParam(inputParams: OutputParams_input, withQuotes 
 			ret.push('-f');
 			ret.push(file.demuxer);
 		}
-		// custom 参数（字符串直接拆分）
+		// custom 参数（支持引号并过滤空项）
 		if (file.custom) {
-			ret.push(...file.custom.split(' '));
+			const tokens = file.custom.match(/"[^"]*"|'[^']*'|\S+/g) || [];
+			ret.push(...tokens.map((t) => t.replace(/^["']|["']$/g, '')).filter(Boolean));
 		}	
 		// hwaccel 参数
 		if (file.hwaccel && file.hwaccel !== '不使用') {
@@ -679,9 +681,12 @@ export function getInputFFmpegParam(inputParams: OutputParams_input, withQuotes 
 			ret.push('-to');
 			ret.push(file.end);
 		}
-		// 输入路径
+		// 输入路径（若指定了远端缓存目录 inputDir，只允许 basename 防止路径穿越）
+		const safeRemoteInput = inputDir
+			? `${inputDir}/${String(file.filePath || '').replace(/\\/g, '/').split('/').pop() || ''}`
+			: file.filePath;
 		ret.push('-i');
-		ret.push(quoteStr + (inputDir ? `${inputDir}/` : '') + file.filePath + quoteStr);
+		ret.push(quoteStr + safeRemoteInput + quoteStr);
 	}
 	return ret;
 }
@@ -702,9 +707,9 @@ export function getOutputFileBaseName(muxParams: OutputParams_mux, fileName: str
 	}
 
 	let outputFilePath = muxParams.filePath;
-	outputFilePath = outputFilePath.replace(/\[filedir\]/g, '');
-	outputFilePath = outputFilePath.replace(/\[filename\]/g, fileName);
-	outputFilePath = outputFilePath.replace(/\[fileext\]/g, extension);
+	outputFilePath = outputFilePath.replace(/\[filedir\]/g, () => '');
+	outputFilePath = outputFilePath.replace(/\[filename\]/g, () => fileName);
+	outputFilePath = outputFilePath.replace(/\[fileext\]/g, () => extension);
 	outputFilePath = outputFilePath.replace(/^[/\\]+/, "");	// 去除开头斜杠
 	return outputFilePath;
 }

@@ -15,6 +15,7 @@ import i11n from '@common/i11n/i11n';
 const appStore = useAppStore();
 let colorSchemeMediaQuery: MediaQueryList | undefined;
 let colorSchemeListener: (() => void) | undefined;
+const ipcCleanups: Array<() => void> = [];
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -60,12 +61,19 @@ onMounted(async () => {
 	}
 
 	// 挂载退出确认
-	nodeBridge.ipcRenderer?.on("exitConfirm", () => {
+	const registerIpc = (channel: string, listener: (...args: any[]) => void) => {
+		const cleanup = (nodeBridge.ipcRenderer as any)?.on(channel, listener);
+		if (typeof cleanup === 'function') {
+			ipcCleanups.push(cleanup);
+		}
+	};
+
+	registerIpc("exitConfirm", () => {
 		handleCloseConfirm();
 	});
 
 	// 挂载下载进度指示
-	nodeBridge.ipcRenderer?.on("downloadStatusChange", (event, params: { url: string, status: 'started' | 'interrupted' | 'completed' | 'cancelled', finalFilePath?: string }) => {
+	registerIpc("downloadStatusChange", (event, params: { url: string, status: 'started' | 'interrupted' | 'completed' | 'cancelled', finalFilePath?: string }) => {
 		const serverId = appStore.downloadMap.get(params.url);
 		const server = appStore.servers.find((server) => server.data.id === serverId);
 		if (!server) {
@@ -94,7 +102,7 @@ onMounted(async () => {
 			downloadFile.finalFilePath = params.finalFilePath;
 		}
 	});
-	nodeBridge.ipcRenderer?.on("downloadProgress", (event, params: { url: string, loaded: number, total: number }) => {
+	registerIpc("downloadProgress", (event, params: { url: string, loaded: number, total: number }) => {
 		const serverId = appStore.downloadMap.get(params.url);
 		const server = appStore.servers.find((server) => server.data.id === serverId);
 		if (!server) {
@@ -108,7 +116,7 @@ onMounted(async () => {
 	});
 
 	// 挂载主进程 console 信息回传
-	nodeBridge.ipcRenderer?.on("debugMessage", (event, ...message) => {
+	registerIpc("debugMessage", (event, ...message) => {
 		console.log(...message);
 	});
 
@@ -143,6 +151,7 @@ onMounted(async () => {
 				appStore.globalParams = globalParams;
 			}
 		}
+		await appStore.hydrateKomorebiGlobalPresets();
 		const storedFrontendSettings = await nodeBridge.localStorage.get('frontendSettings') || {};
 		if (!storedFrontendSettings.colorThemeMode && storedFrontendSettings.colorTheme) {
 			storedFrontendSettings.colorThemeMode = storedFrontendSettings.colorTheme === 'themeDark' ? 'dark' : 'light';
@@ -171,6 +180,11 @@ onMounted(async () => {
 onUnmounted(() => {
 	if (colorSchemeMediaQuery && colorSchemeListener) {
 		colorSchemeMediaQuery.removeEventListener?.('change', colorSchemeListener);
+	}
+	while (ipcCleanups.length) {
+		try {
+			ipcCleanups.pop()?.();
+		} catch {}
 	}
 });
 </script>

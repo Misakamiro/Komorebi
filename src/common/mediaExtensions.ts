@@ -16,6 +16,7 @@ export const komorebiVideoInputExtensions = [
 	'.dvr-ms',
 	'.f4v',
 	'.flv',
+	'.gif',
 	'.h264',
 	'.h265',
 	'.hevc',
@@ -111,8 +112,11 @@ export const komorebiWorkflowInputExtensions: Record<KomorebiWorkflow, string[]>
 	ncm: unique(komorebiNcmInputExtensions),
 };
 
+const hasUrlProtocol = (value: string) => /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value);
+
 export const getFileExtension = (filePath: string) => {
-	const cleaned = filePath.trim().replace(/^["']|["']$/g, '').split(/[?#]/, 1)[0];
+	const stripped = filePath.trim().replace(/^["']|["']$/g, '');
+	const cleaned = hasUrlProtocol(stripped) ? stripped.split(/[?#]/, 1)[0] : stripped;
 	const slashIndex = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
 	const dotIndex = cleaned.lastIndexOf('.');
 	if (dotIndex <= slashIndex) {

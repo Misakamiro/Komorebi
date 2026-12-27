@@ -1,10 +1,13 @@
 import crypto from 'crypto';
+import dns from 'dns';
+import http from 'http';
+import https from 'https';
+import net from 'net';
 import {
 	Webhook,
 	WebhookEventType,
 	WebhookPayload,
 	WebhookEventDataMap,
-	WebhookFilter,
 	CreateWebhookRequest,
 	UpdateWebhookRequest,
 	TaskEventType,
@@ -20,6 +23,136 @@ const MAX_RETRIES = 3;
 const BASE_DELAY = 5000;    // 基础延迟 5 秒
 const MAX_DELAY = 60000;    // 最大延迟 60 秒
 const TIMEOUT = 10000;      // 请求超时 10 秒
+
+function isPrivateOrRestrictedIPv4(ip: string): boolean {
+	const parts = ip.split('.').map((part) => Number(part));
+	if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+		return true;
+	}
+	const [a, b] = parts;
+	if (a === 0 || a === 10 || a === 127) return true;
+	if (a === 169 && b === 254) return true;
+	if (a === 172 && b >= 16 && b <= 31) return true;
+	if (a === 192 && b === 168) return true;
+	if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+	if (a >= 224) return true; // Multicast / reserved
+	return false;
+}
+
+export function isPrivateOrRestrictedIP(rawAddress: string): boolean {
+	const addr = rawAddress.trim().toLowerCase().replace(/^\[|\]$/g, '');
+	const ipVersion = net.isIP(addr);
+	if (ipVersion === 4) {
+		return isPrivateOrRestrictedIPv4(addr);
+	}
+	if (ipVersion === 6) {
+		if (addr === '::' || addr === '::1') return true;
+		if (addr.startsWith('fe80:') || addr.startsWith('fe9') || addr.startsWith('fea') || addr.startsWith('feb')) return true; // link-local
+		if (addr.startsWith('fc') || addr.startsWith('fd')) return true; // ULA
+		if (addr.startsWith('ff')) return true; // multicast
+		if (addr.startsWith('::ffff:')) {
+			const mapped = addr.slice(7);
+			if (net.isIP(mapped) === 4) {
+				return isPrivateOrRestrictedIPv4(mapped);
+			}
+			const hexMatch = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+			if (hexMatch) {
+				const hi = parseInt(hexMatch[1], 16);
+				const lo = parseInt(hexMatch[2], 16);
+				return isPrivateOrRestrictedIPv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+			}
+		}
+		return false;
+	}
+	return true;
+}
+
+export function validateWebhookUrlSyntax(rawUrl: string): URL {
+	let parsed: URL;
+	try {
+		parsed = new URL(String(rawUrl || '').trim());
+	} catch {
+		throw new Error('无效的 Webhook URL');
+	}
+	if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+		throw new Error('Webhook 仅支持 http 或 https 协议');
+	}
+	const host = parsed.hostname.toLowerCase();
+	if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+		throw new Error('禁止将 Webhook 指向本机或局域网保留地址');
+	}
+	if (net.isIP(host.replace(/^\[|\]$/g, '')) && isPrivateOrRestrictedIP(host)) {
+		throw new Error('禁止将 Webhook 指向回环、内网或链路本地 IP 地址');
+	}
+	return parsed;
+}
+
+export async function assertSafeWebhookUrl(rawUrl: string): Promise<URL> {
+	const parsed = validateWebhookUrlSyntax(rawUrl);
+	const bareHost = parsed.hostname.replace(/^\[|\]$/g, '');
+	if (net.isIP(bareHost)) {
+		if (isPrivateOrRestrictedIP(bareHost)) {
+			throw new Error('禁止将 Webhook 指向回环、内网或链路本地 IP 地址');
+		}
+		return parsed;
+	}
+	const records = await dns.promises.lookup(bareHost, { all: true });
+	if (!records.length || records.some((rec) => isPrivateOrRestrictedIP(rec.address))) {
+		throw new Error('Webhook 目标域名解析到了受限的内网或回环地址');
+	}
+	return parsed;
+}
+
+function postJsonNoRedirect(parsedUrl: URL, body: string, headers: Record<string, string>, timeoutMs: number): Promise<number> {
+	return new Promise((resolve, reject) => {
+		const isHttps = parsedUrl.protocol === 'https:';
+		const transport = isHttps ? https : http;
+		const bodyBuffer = Buffer.from(body, 'utf8');
+		const req = transport.request(
+			{
+				protocol: parsedUrl.protocol,
+				hostname: parsedUrl.hostname.replace(/^\[|\]$/g, ''),
+				port: parsedUrl.port ? Number(parsedUrl.port) : (isHttps ? 443 : 80),
+				path: `${parsedUrl.pathname}${parsedUrl.search}`,
+				method: 'POST',
+				headers: {
+					...headers,
+					'Content-Length': String(bodyBuffer.length),
+				},
+				timeout: timeoutMs,
+				lookup: (hostname, options, callback) => {
+					const cb = typeof options === 'function' ? options : callback;
+					const wantAll = typeof options === 'object' && options !== null && !!(options as dns.LookupAllOptions).all;
+					dns.lookup(hostname, { all: true }, (err, records) => {
+						if (err) {
+							cb(err, '' as any, 0);
+							return;
+						}
+						if (!records.length || records.some((rec) => isPrivateOrRestrictedIP(rec.address))) {
+							cb(new Error('Webhook 目标域名解析到了受限的内网或回环地址'), '' as any, 0);
+							return;
+						}
+						if (wantAll) {
+							(cb as (err: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void)(null, records);
+						} else {
+							cb(null, records[0].address, records[0].family);
+						}
+					});
+				},
+			},
+			(res) => {
+				res.resume();
+				res.on('end', () => resolve(res.statusCode || 0));
+			},
+		);
+		req.on('timeout', () => {
+			req.destroy(new Error('Webhook request timed out'));
+		});
+		req.on('error', reject);
+		req.write(bodyBuffer);
+		req.end();
+	});
+}
 
 function sleep(ms: number): Promise<void> {
 	return new Promise(resolve => setTimeout(resolve, ms));
@@ -67,13 +200,14 @@ export class WebhookManager {
 	// #region CRUD 操作
 
 	create(data: CreateWebhookRequest): Webhook {
+		validateWebhookUrlSyntax(data.url);
 		const id = crypto.randomUUID();
 		const webhook: Webhook = {
 			id,
-			name: data.name,
-			url: data.url,
+			name: String(data.name || ''),
+			url: String(data.url).trim(),
 			secret: data.secret,
-			events: data.events,
+			events: Array.isArray(data.events) ? data.events : [],
 			filter: data.filter,
 			enabled: data.enabled ?? true,
 			createdAt: Date.now(),
@@ -96,15 +230,18 @@ export class WebhookManager {
 	update(id: string, data: UpdateWebhookRequest): Webhook | undefined {
 		const webhook = this.webhooks.get(id);
 		if (!webhook) return undefined;
+		if (data.url !== undefined) {
+			validateWebhookUrlSyntax(data.url);
+		}
 
 		// 先从索引中移除
 		this.removeFromIndex(id, webhook);
 
 		// 更新字段
 		if (data.name !== undefined) webhook.name = data.name;
-		if (data.url !== undefined) webhook.url = data.url;
+		if (data.url !== undefined) webhook.url = String(data.url).trim();
 		if (data.secret !== undefined) webhook.secret = data.secret;
-		if (data.events !== undefined) webhook.events = data.events;
+		if (data.events !== undefined) webhook.events = Array.isArray(data.events) ? data.events : [];
 		if (data.filter !== undefined) webhook.filter = data.filter;
 		if (data.enabled !== undefined) webhook.enabled = data.enabled;
 
@@ -130,7 +267,7 @@ export class WebhookManager {
 
 	private rebuildIndex(id: string, webhook: Webhook): void {
 		// 更新事件索引
-		for (const event of webhook.events) {
+		for (const event of Array.isArray(webhook.events) ? webhook.events : []) {
 			if (!this.eventIndex.has(event)) {
 				this.eventIndex.set(event, new Set());
 			}
@@ -138,7 +275,7 @@ export class WebhookManager {
 		}
 
 		// 更新任务索引
-		if (webhook.filter?.task_id) {
+		if (Array.isArray(webhook.filter?.task_id)) {
 			for (const taskId of webhook.filter.task_id) {
 				if (!this.taskIndex.has(taskId)) {
 					this.taskIndex.set(taskId, new Set());
@@ -153,12 +290,12 @@ export class WebhookManager {
 
 	private removeFromIndex(id: string, webhook: Webhook): void {
 		// 从事件索引移除
-		for (const event of webhook.events) {
+		for (const event of Array.isArray(webhook.events) ? webhook.events : []) {
 			this.eventIndex.get(event)?.delete(id);
 		}
 
 		// 从任务索引移除
-		if (webhook.filter?.task_id) {
+		if (Array.isArray(webhook.filter?.task_id)) {
 			for (const taskId of webhook.filter.task_id) {
 				this.taskIndex.get(taskId)?.delete(id);
 			}
@@ -253,6 +390,13 @@ export class WebhookManager {
 	 * 发送 webhook 请求
 	 */
 	private async send(webhook: Webhook, payload: WebhookPayload): Promise<boolean> {
+		let parsedUrl: URL;
+		try {
+			parsedUrl = await assertSafeWebhookUrl(webhook.url);
+		} catch (error) {
+			log.warn('[WebhookManager] 拦截不安全的 Webhook 目标地址', webhook.id, error instanceof Error ? error.message : String(error));
+			return false;
+		}
 		const body = JSON.stringify(payload);
 		const headers: Record<string, string> = {
 			'Content-Type': 'application/json',
@@ -264,21 +408,11 @@ export class WebhookManager {
 			headers['X-FFBox-Signature'] = `sha256=${this.sign(body, webhook.secret)}`;
 		}
 
-		const controller = new AbortController();
-		const timeoutId = setTimeout(() => controller.abort(), TIMEOUT);
 		try {
-			const response = await fetch(webhook.url, {
-				method: 'POST',
-				headers,
-				body,
-				signal: controller.signal,
-			});
-
-			return response.ok;
-		} catch (error) {
+			const statusCode = await postJsonNoRedirect(parsedUrl, body, headers, TIMEOUT);
+			return statusCode >= 200 && statusCode < 300;
+		} catch {
 			return false;
-		} finally {
-			clearTimeout(timeoutId);
 		}
 	}
 
@@ -374,11 +508,16 @@ export class WebhookManager {
 	 * 验证签名（供客户端使用）
 	 */
 	static verifySignature(payload: string, signature: string, secret: string): boolean {
-		const expectedSignature = crypto
+		const expectedSignature = `sha256=${crypto
 			.createHmac('sha256', secret)
 			.update(payload)
-			.digest('hex');
-		return `sha256=${expectedSignature}` === signature;
+			.digest('hex')}`;
+		const expectedBuf = Buffer.from(expectedSignature, 'utf8');
+		const actualBuf = Buffer.from(String(signature || ''), 'utf8');
+		if (expectedBuf.length !== actualBuf.length) {
+			return false;
+		}
+		return crypto.timingSafeEqual(expectedBuf, actualBuf);
 	}
 
 	// #endregion

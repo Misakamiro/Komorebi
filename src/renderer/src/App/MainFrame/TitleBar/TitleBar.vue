@@ -94,9 +94,9 @@ const handleTabMouseUp = (server: Server, event: MouseEvent) => {
 }
 
 const handleTabContextMenu = (event: MouseEvent, server: Server) => {
-	let tabElem = event.target;
-	while (tabElem.className.includes('tab')) {
-		tabElem = tabElem.parentElement;
+	const tabElem = (event.currentTarget as HTMLElement | null) || (event.target as Element | null)?.closest?.('.tab') || (event.target as Element | null);
+	if (!tabElem) {
+		return;
 	}
 	const rect = tabElem.getBoundingClientRect();
 	showMenu({

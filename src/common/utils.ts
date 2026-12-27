@@ -62,6 +62,9 @@ export function parseTimeString(timeString: string): number {
  * 将字节大小转换为人类可读数字
  */
 export function formatSize(B: number, useIEC?: boolean) {
+	if (!Number.isFinite(B) || B < 0) {
+		return '-';
+	}
 	if (useIEC) {
 		if (B >= 10 * 1024 ** 3) {
 			return (B / 1024 ** 3).toFixed(1) + ' GiB';
@@ -133,13 +136,15 @@ export function selectString(text: string, pre: string, post = '', begin = 0, in
  * @param {number} end   识别结束的位置
  * @returns {string} 替换后的字符串
  */
-export function replaceString(text: string, searchValue: string, replaceValue: string, start: number, end: number): string {
-	const front = text.slice(0, start);
-	let mid = text.slice(start, end);
-	while (mid.indexOf(searchValue) != -1) {
-		mid = mid.replace(searchValue, replaceValue);
+export function replaceString(text: string, searchValue: string, replaceValue: string, start = 0, end = text.length): string {
+	if (!searchValue) {
+		return text;
 	}
-	const rear = text.slice(end);
+	const safeStart = Math.max(0, Math.min(text.length, start));
+	const safeEnd = Math.max(safeStart, Math.min(text.length, end));
+	const front = text.slice(0, safeStart);
+	const mid = text.slice(safeStart, safeEnd).split(searchValue).join(replaceValue);
+	const rear = text.slice(safeEnd);
 	return front + mid + rear;
 }
 
@@ -224,6 +229,7 @@ export function scanf(input: string, format: string, splitter = ' '): Array<any>
 							break;
 					}
 				}
+				break;
 			case 2:			// 数字匹配
 				while (true) {	// 清除前置空白符
 					c = input[i++];
@@ -243,14 +249,24 @@ export function scanf(input: string, format: string, splitter = ' '): Array<any>
 								str += c;
 								break;
 							}
+							returnList.push(str.includes('.') ? parseFloat(str) : parseInt(str, 10));
+							str = '';
+							status = 0;
+							i--;
+							break;
 						case 'N':		// NaN | N/A
-							str += c + input[i] + input[i + 1]
-							if (str == 'NaN' || str == 'N/A') {
+							if (str === '' && (input.slice(i - 1, i + 2) === 'NaN' || input.slice(i - 1, i + 2) === 'N/A')) {
 								returnList.push(NaN);
-								str = "";
+								str = '';
 								status = 0;
-								i++;
-								i++;
+								i += 2;
+							} else if (str !== '') {
+								returnList.push(str.includes('.') ? parseFloat(str) : parseInt(str, 10));
+								str = '';
+								status = 0;
+								i--;
+							} else {
+								status = 4;
 							}
 							break;
 						default:		// 否则当作非数字处理，input 回退一位
@@ -261,7 +277,7 @@ export function scanf(input: string, format: string, splitter = ' '): Array<any>
 								if (str.includes('.')) {
 									returnList.push(parseFloat(str));
 								} else {
-									returnList.push(parseInt(str));
+									returnList.push(parseInt(str, 10));
 								}
 								str = "";
 								status = 0;
@@ -270,6 +286,7 @@ export function scanf(input: string, format: string, splitter = ' '): Array<any>
 							break;
 					}
 				}
+				break;
 			default:
 				break;
 		}
@@ -429,7 +446,7 @@ export function getOutputFileTime(task: Task, index: number) {
 
 	if (mux.keepFileTime === 'original') {
 	} else {
-		const startTime1 = parseTimeString(task.after.input.files[0].begin);
+		const startTime1 = parseTimeString(task.after.input.files[0]?.begin);
 		const startTime2 = parseTimeString(mux.begin);
 		const startTime = ((startTime1 === -1 ? 0 : startTime1) + (startTime2 === -1 ? 0 : startTime2)) * 1000;
 		const duration = (getOutputDuration(task) || 0) * 1000; // 假设 getOutputDuration 可接收 index
@@ -444,11 +461,12 @@ export function getOutputFileTime(task: Task, index: number) {
 			const newModifyTime = modifyTime - originalDuration * 1000 + startTime + duration;
 			[createTime, modifyTime] = [newCreateTime, newModifyTime];
 		} else if (mux.keepFileTime === 'fixByFilenameAndShift') {
-			const originalFilePath = task.after.input.files[0]?.filePath;
+			const originalFilePath = task.after.input.files[0]?.filePath || '';
+			const fileBaseName = originalFilePath.split(/[\\/]/).pop() || originalFilePath;
 			// 根据文件名修正新文件时间。用于修复文件时间丢失的问题，将通过文件名作为创建时间，根据剪裁位置自动调整后进行修改
 			const regExp1 = /(\d\d\d\d).?([01]\d).?([0123]\d).?([012]\d).?([0-5]\d).?([0-5]\d)?/;
 			const regExp2 = /(\d\d\d\d) ?年? ?([01]?\d) ?月? ?([0123]?\d) ?日? ?([012]?\d) ?时? ?([0-5]?\d) ?分? ?([0-5]?\d)? ?秒? ?/;
-			const r = originalFilePath.match(regExp1) || originalFilePath.match(regExp2);
+			const r = fileBaseName.match(regExp1) || fileBaseName.match(regExp2);
 			if (r) {
 				const oldCreateTime = new Date(`${r[1]}-${r[2]}-${r[3]} ${r[4]}:${r[5]}:${r[6] || 0}`);
 				if (!isNaN(oldCreateTime.getTime())) {

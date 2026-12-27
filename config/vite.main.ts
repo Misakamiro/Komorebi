@@ -11,7 +11,7 @@ export default defineConfig({
 		outDir: '../app/main',
 		emptyOutDir: true,
 		minify: process.env./* from mode option */NODE_ENV === 'production' || false,
-		sourcemap: true,
+		sourcemap: process.env.NODE_ENV === 'development',
 		lib: {
 			entry: '../src/main/index.ts',
 			formats: ['cjs'],
@@ -51,8 +51,8 @@ export default defineConfig({
 	resolve: {
 		extensions: ['.ts', '.js'],
 		alias: {
-			'@common': path.resolve('src/common'),
-			'@main': path.resolve('src/main'),
+			'@common': path.resolve(__dirname, '../src/common'),
+			'@main': path.resolve(__dirname, '../src/main'),
 		},
 	},
 	define: {

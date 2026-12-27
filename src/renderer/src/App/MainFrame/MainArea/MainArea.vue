@@ -81,7 +81,7 @@ const handleDrop = () => {
 									<ImageLoading style="width: 48px;" />
 								</div>
 							</div>
-							<p>Komorebi 正在准备内置 FFmpeg、ffprobe 与 ncmdump。</p>
+							<p>Komorebi 正在准备内置 FFmpeg 与 ncmdump。</p>
 						</div>
 					</div>
 				</Transition>

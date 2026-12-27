@@ -23,7 +23,7 @@ const sortedTags = computed(() => {
 	if (props.tags instanceof Map) {
 		return [...props.tags.entries()].sort((a, b) => a[0] - b[0]);
 	} else if (Array.isArray(props.tags)) {
-		return props.tags.sort((a, b) => a[0] - b[0]);
+		return [...props.tags].sort((a, b) => a[0] - b[0]);
 	} else {
 		return undefined;
 	}
@@ -54,7 +54,7 @@ const valueToDisplayConverter = (setting?: Props['valueToDisplay']) => {
 	} else if (setting) {
 		if (setting.type === 'bitrate') {
 			const bps = Math.round((setting.base ?? 0) * 2 ** (props.value as number));
-			if (window.frontendSettings.useIEC) {
+			if (appStore.frontendSettings.useIEC) {
 				if (bps >= 10 * 1024 ** 2) {
 					return (bps / 1024 ** 2).toFixed(1) + ' Mibps';
 				} else {

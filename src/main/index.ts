@@ -1,13 +1,11 @@
 import { app, dialog, BrowserWindow, ipcMain, Menu, session, shell } from 'electron';
-// import ElectronStore from 'electron-store';
-import { spawn, SpawnOptions } from 'child_process';
+import crypto from 'crypto';
 import net from 'net';
 import path from 'path';
 import parsePath from 'parse-path';
-import CryptoJS from 'crypto-js';
 import { utimes } from 'utimes';
 import fs from 'fs/promises';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { getMachineId } from './utils';
 import ProcessInstance from '@common/processInstance';
 import localConfig from '@common/localConfig';
@@ -16,10 +14,35 @@ import { getFileExtension } from '@common/mediaExtensions';
 import { convertFFBoxMenuToElectronMenuTemplate, getOs } from './utils';
 import osBridge from './osBridge';
 import * as mica from './mica';
-// import { FFBoxService } from './service/FFBoxService';
 
 const APP_NAME = 'Komorebi';
+const MAX_LOCAL_CHUNK_BYTES = 16 * 1024 * 1024;
+const MAX_LIST_DEPTH = 32;
+const MAX_LIST_ENTRIES = 20000;
+const ALLOWED_LOCAL_CONFIG_KEYS = new Set(['service', 'service.users']);
+const DANGEROUS_OPEN_EXTENSIONS = new Set([
+	'.exe', '.bat', '.cmd', '.com', '.msi', '.msp', '.scr',
+	'.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.ps1',
+	'.lnk', '.reg', '.hta', '.pif', '.cpl', '.dll',
+]);
 const cleanPathInput = (value: string) => value.trim().replace(/^["']|["']$/g, '');
+const isHttpUrl = (value: string) => {
+	try {
+		const parsed = new URL(value);
+		return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+	} catch {
+		return false;
+	}
+};
+const sanitizeDownloadFilename = (value?: string): string => {
+	const base = path.basename(String(value ?? '').replace(/\\/g, '/'))
+		.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+		.replace(/[. ]+$/, '');
+	if (!base || base === '.' || base === '..' || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(base)) {
+		return 'download';
+	}
+	return base;
+};
 const isLikelyLocalFilesystemPath = (value: string) =>
 	/^\\\\[^\\]+\\[^\\]+/.test(value) ||
 	/^[a-zA-Z]:[\\/]/.test(value) ||
@@ -32,6 +55,9 @@ interface DownloadMap {
 	dir?: string;	// 批量下载前指定文件夹，这样每个文件下载时就不弹窗
 	fileTime?: { accessTime: number, createTime: number, modifyTime: number };
 	sessionId?: string;
+	lastState?: string;
+	lastSavePath?: string;
+	cleanupTimer?: ReturnType<typeof setTimeout>;
 }
 
 class ElectronApp {
@@ -39,6 +65,8 @@ class ElectronApp {
 	// electronStore: ElectronStore;
 	service: ProcessInstance | null = null;
 	servicePort = 33269;
+	serviceStartPromise: Promise<number> | null = null;
+	localServiceToken: string = crypto.randomBytes(32).toString('hex');
 	shutdownPromise: Promise<void> | null = null;
 	blockWindowClose = true;
 	isQuitting = false;
@@ -70,15 +98,25 @@ class ElectronApp {
 
 		// 发现本程序启动了第二个实例的时候，弹出主窗口
 		app.on('second-instance', () => {
-			if (this.mainWindow) {
-				this.mainWindow.focus();
+			const win = this.getActiveWindow();
+			if (win) {
+				if (win.isMinimized()) {
+					win.restore();
+				}
+				win.show();
+				win.focus();
 			}
 		});
 		// macOS dock 操作相关适配，未验证
 		app.on('activate', () => {
-			if (BrowserWindow.getAllWindows().length > 0) {
-				this.mainWindow?.focus();
-			} else {
+			const win = this.getActiveWindow();
+			if (win) {
+				if (win.isMinimized()) {
+					win.restore();
+				}
+				win.show();
+				win.focus();
+			} else if (BrowserWindow.getAllWindows().length === 0) {
 				this.createMainWindow();
 			}
 		});
@@ -108,7 +146,37 @@ class ElectronApp {
 		// });
 	}
 
+	private getActiveWindow(): BrowserWindow | null {
+		if (!this.mainWindow || this.mainWindow.isDestroyed()) {
+			return null;
+		}
+		return this.mainWindow;
+	}
+
+	private isAllowedAppNavigation(targetUrl: string): boolean {
+		try {
+			const parsed = new URL(targetUrl);
+			const rendererDirUrl = pathToFileURL(path.resolve(__dirname, '../renderer') + path.sep).href;
+			if (parsed.protocol === 'file:') {
+				return parsed.href.toLowerCase().startsWith(rendererDirUrl.toLowerCase());
+			}
+			const devPort = process.env['VITE_DEV_SERVER_PORT'];
+			if (!app.isPackaged && devPort && parsed.protocol === 'http:') {
+				return (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') && parsed.port === String(devPort);
+			}
+			return false;
+		} catch {
+			return false;
+		}
+	}
+
+	private isTrustedIpcEvent(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean {
+		const senderUrl = event.senderFrame?.url || event.sender?.getURL?.() || '';
+		return this.isAllowedAppNavigation(senderUrl);
+	}
+
 	createMainWindow(): void {
+		this.blockWindowClose = true;
 		const mainWindow = new BrowserWindow({
 			title: APP_NAME,
 			width: buildInfo.isDev ? 1440 : 1080,
@@ -119,131 +187,91 @@ class ElectronApp {
 			resizable: true,
 			maximizable: true,
 			center: true,
-			// transparent: true,
 			backgroundColor: '#00ffffff',
 			frame: false,
 			hasShadow: true,
-			// titleBarOverlay: {
-			// 	color: '#444444'
-			// },
-			// titleBarStyle: 'hidden',
-			// autoHideMenuBar: true,
-			...(process.platform === 'linux' ? { icon: path.join(__dirname, '../../build/icon.png') } : {}),
 			webPreferences: {
 				preload: path.join(__dirname, '../preload/index.cjs'),
 				backgroundThrottling: false,
-				// nodeIntegration: true,
-				// contextIsolation: false,
+				contextIsolation: true,
+				nodeIntegration: false,
+				sandbox: true,
+				webSecurity: true,
 			},
 		});
 		this.mainWindow = mainWindow;
 
 		// 设置默认使用外部应用（浏览器）打开链接
 		mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-			try {
-				const parsedUrl = new URL(url);
-				if (['https:', 'http:'].includes(parsedUrl.protocol)) {
-					shell.openExternal(parsedUrl.toString());
-				}
-			} catch {
-				// Ignore malformed URLs from renderer-created windows.
+			if (isHttpUrl(url)) {
+				shell.openExternal(url);
 			}
 			return { action: 'deny' };
 		});
 
-		mainWindow.once('ready-to-show', () => {
-			mainWindow!.show();
-			osBridge.sendLoadStatus('show');
+		const guardNavigation = (event: Electron.Event, navUrl: string) => {
+			if (this.isAllowedAppNavigation(navUrl)) {
+				return;
+			}
+			event.preventDefault();
+			if (isHttpUrl(navUrl)) {
+				shell.openExternal(navUrl);
+			}
+		};
+		mainWindow.webContents.on('will-navigate', guardNavigation);
+		mainWindow.webContents.on('will-redirect', guardNavigation);
+		mainWindow.webContents.on('render-process-gone', () => {
+			this.blockWindowClose = false;
 		});
 
-		// HMR for renderer base on electron-vite cli.
-		// Load the remote URL for development or the local html file for production.
-		// if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-		// 	mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL']);
-		// } else {
-		// 	mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
-		// }
-		if (app.isPackaged) {
-			mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'))
-		} else {
-			// 环境变量来自 build.mjs 传入
-			const url = `http://localhost:${process.env['VITE_DEV_SERVER_PORT']}`;
+		mainWindow.once('ready-to-show', () => {
+			if (!mainWindow.isDestroyed()) {
+				mainWindow.show();
+				osBridge.sendLoadStatus('show');
+			}
+		});
 
+		const devPort = process.env['VITE_DEV_SERVER_PORT'];
+		if (app.isPackaged || !devPort) {
+			mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
+		} else {
+			const url = `http://localhost:${devPort}`;
 			mainWindow.loadURL(url);
 			mainWindow.webContents.openDevTools();
 		}
-	
+
 		mainWindow.on('close', (e) => {
-			if (!this.isQuitting && this.blockWindowClose) {
+			if (!this.isQuitting && this.blockWindowClose && !mainWindow.isDestroyed()) {
 				e.preventDefault();
-				mainWindow!.webContents.send('exitConfirm');
+				mainWindow.webContents.send('exitConfirm');
 			}
 		});
 
-		mainWindow.webContents.session.on('will-download', (event, item, webContents) => {
-			const url = item.getURL();
-			const map = this.downloadMap.get(url);
-			if (!map || map?.item) return;
-			map.item = item;
-			const finalFileBaseName = map.finalFileBaseName || item.getFilename() || 'download';
-
-			if (map.dir) {
-				item.setSavePath(path.join(map.dir, finalFileBaseName));
-			} else {
-				item.setSaveDialogOptions({ defaultPath: finalFileBaseName });
+		mainWindow.on('closed', () => {
+			mica.destroy(mainWindow);
+			if (this.mainWindow === mainWindow) {
+				this.mainWindow = null;
 			}
-			mainWindow.webContents.send('downloadStatusChange', { url: url, status: 'started' });
-			item.on('updated', (event, state) => {
-				if (state === 'interrupted') {
-					console.log(url, '下载取消');
-				} else if (state === 'progressing') {
-					if (item.isPaused()) {
-						console.log(url, '下载暂停');
-					} else {
-						mainWindow.webContents.send('downloadProgress', { url: url, loaded: item.getReceivedBytes(), total: item.getTotalBytes() });
-					}
-				}
-				if (item.getSavePath()) {
-					mainWindow.webContents.send('downloadStatusChange', { url: url, status: state, finalFilePath: item.getSavePath() });
-				}
-			});
-			item.once('done', async (event, state) => {
-				console.log(url, `下载${state === 'completed' ? '完成' : state}`);
-				mainWindow.webContents.send('downloadStatusChange', { url: url, status: state, finalFilePath: item.getSavePath() });
-				if (state === 'completed') {
-					let finalPath = item.getSavePath();
-					// if (map.finalFileName) {
-					// 	const destPath = finalPath;
-					// 	const destDir = path.parse(destPath).dir;
-					// 	finalPath = path.resolve(destDir, map.finalFileName);
-					// 	await fs.rename(destPath, finalPath);
-					// }
-					if (map.fileTime) {
-						const { accessTime, createTime, modifyTime } = map.fileTime;
-						utimes(finalPath, { atime: accessTime || undefined, btime: createTime || undefined, mtime: modifyTime || undefined });
-					}
-				}
-				this.downloadMap.delete(url);
-			});
 		});
 
 		// 应用菜单
 		const initialMenuTemplate = [
 			{ label: 'Komorebi' },
 			{ label: '加载中' }
-		]
-		
+		];
+
 		const menu = Menu.buildFromTemplate(initialMenuTemplate as any);
 		Menu.setApplicationMenu(menu);
-
-		// this.electronStore = new ElectronStore();
 	}
 
 	private async firstExecutable(candidates: string[]): Promise<string> {
 		for (const candidate of [...new Set(candidates.filter(Boolean))]) {
 			try {
 				await fs.access(candidate, fs.constants.X_OK);
-				return candidate;
+				const stat = await fs.stat(candidate);
+				if (stat.isFile()) {
+					return candidate;
+				}
 			} catch {}
 		}
 		return '';
@@ -253,7 +281,10 @@ class ElectronApp {
 		for (const candidate of [...new Set(candidates.filter(Boolean))]) {
 			try {
 				await fs.access(candidate, fs.constants.R_OK);
-				return candidate;
+				const stat = await fs.stat(candidate);
+				if (stat.isFile()) {
+					return candidate;
+				}
 			} catch {}
 		}
 		return '';
@@ -267,6 +298,23 @@ class ElectronApp {
 					tester.close(() => resolve(true));
 				})
 				.listen(port, '127.0.0.1');
+		});
+	}
+
+	private async canConnectPort(port: number, timeoutMs = 250): Promise<boolean> {
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (ok: boolean) => {
+				if (settled) return;
+				settled = true;
+				socket.destroy();
+				resolve(ok);
+			};
+			const socket = net.connect({ host: '127.0.0.1', port });
+			socket.setTimeout(timeoutMs);
+			socket.once('connect', () => finish(true));
+			socket.once('timeout', () => finish(false));
+			socket.once('error', () => finish(false));
 		});
 	}
 
@@ -284,78 +332,128 @@ class ElectronApp {
 		if (this.service) {
 			return this.servicePort;
 		}
-		let servicePath = '';
-		if (getOs() === 'Windows') {
-			servicePath = await this.firstExecutable([
-				path.join(path.dirname(process.execPath), 'KomorebiService.exe'),
-				process.resourcesPath ? path.join(process.resourcesPath, '..', 'KomorebiService.exe') : '',
-				process.resourcesPath ? path.join(process.resourcesPath, 'KomorebiService.exe') : '',
-				path.join(process.cwd(), 'KomorebiService.exe'),
-				path.join(process.cwd(), 'app', 'backend', 'index.exe'),
-				path.join(__dirname, '..', 'backend', 'index.exe'),
-			]);
-		} else if (getOs() === 'MacOS') {
-			servicePath = await this.firstExecutable([
-				path.join(process.resourcesPath, 'KomorebiService'),
-				path.join(path.dirname(process.execPath), 'KomorebiService'),
-				path.join(process.cwd(), 'KomorebiService'),
-			]);
-		} else if (getOs() === 'Linux') {
-			servicePath = await this.firstExecutable([
-				path.join(process.cwd(), 'KomorebiService'),
-				path.join(path.dirname(process.execPath), 'KomorebiService'),
-				path.join(process.cwd(), 'app', 'backend', 'index'),
-				path.join(__dirname, '..', 'backend', 'index'),
-			]);
+		if (this.serviceStartPromise) {
+			return this.serviceStartPromise;
 		}
-		// this.mainWindow.webContents.send('debugMessage', '选出路径', servicePath);
-		if (!servicePath) {
-			throw new Error('KomorebiService executable was not found.');
-		}
-		const service = new ProcessInstance();
-		const port = await this.getAvailableServicePort();
-		this.service = service;
-		this.servicePort = port;
-		return new Promise((resolve, reject) => {
-			let settled = false;
-			const finish = (error?: Error) => {
-				if (settled) {
-					return;
-				}
-				settled = true;
-				if (error) {
-					if (this.service === service) {
-						this.service = null;
+		this.serviceStartPromise = (async () => {
+			if (this.isQuitting) {
+				throw new Error('Application is quitting.');
+			}
+			let servicePath = '';
+			if (getOs() === 'Windows') {
+				servicePath = await this.firstExecutable([
+					path.join(path.dirname(process.execPath), 'KomorebiService.exe'),
+					process.resourcesPath ? path.join(process.resourcesPath, '..', 'KomorebiService.exe') : '',
+					process.resourcesPath ? path.join(process.resourcesPath, 'KomorebiService.exe') : '',
+					path.join(process.cwd(), 'KomorebiService.exe'),
+					path.join(process.cwd(), 'app', 'backend', 'index.exe'),
+					path.join(__dirname, '..', 'backend', 'index.exe'),
+				]);
+			} else if (getOs() === 'MacOS') {
+				servicePath = await this.firstExecutable([
+					path.join(process.resourcesPath, 'KomorebiService'),
+					path.join(path.dirname(process.execPath), 'KomorebiService'),
+					path.join(process.cwd(), 'KomorebiService'),
+				]);
+			} else if (getOs() === 'Linux') {
+				servicePath = await this.firstExecutable([
+					path.join(process.cwd(), 'KomorebiService'),
+					path.join(path.dirname(process.execPath), 'KomorebiService'),
+					path.join(process.cwd(), 'app', 'backend', 'index'),
+					path.join(__dirname, '..', 'backend', 'index'),
+				]);
+			}
+			if (this.isQuitting) {
+				throw new Error('Application is quitting.');
+			}
+			if (!servicePath) {
+				throw new Error('KomorebiService executable was not found.');
+			}
+			const port = await this.getAvailableServicePort();
+			if (this.isQuitting) {
+				throw new Error('Application is quitting.');
+			}
+			const service = new ProcessInstance();
+			this.service = service;
+			this.servicePort = port;
+			return new Promise<number>((resolve, reject) => {
+				let settled = false;
+				let pollTimer: ReturnType<typeof setTimeout> | null = null;
+				const clearPoll = () => {
+					if (pollTimer) {
+						clearTimeout(pollTimer);
+						pollTimer = null;
 					}
-					reject(error);
-				} else {
-					osBridge.sendLoadStatus('service');
-					resolve(port);
-				}
-			};
-			service.start(servicePath, ['--port', String(port)], { cwd: path.dirname(servicePath) }).then(() => {
-				service.once('escaped', ({ code }) => {
-					finish(new Error(`KomorebiService exited with code ${code}.`));
-				});
-				service.once('closed', () => {
-					if (this.service === service) {
-						this.service = null;
+				};
+				const finish = (error?: Error) => {
+					if (settled) {
+						return;
 					}
+					settled = true;
+					clearPoll();
+					if (error) {
+						if (this.service === service) {
+							this.service = null;
+						}
+						reject(error);
+					} else {
+						osBridge.sendLoadStatus('service');
+						resolve(port);
+					}
+				};
+				service.start(servicePath, ['--port', String(port)], {
+					cwd: path.dirname(servicePath),
+					windowsHide: true,
+					env: {
+						...process.env,
+						KOMOREBI_IPC_TOKEN: this.localServiceToken,
+					},
+				}).then(() => {
+					if (this.isQuitting) {
+						void service.killTree().catch(() => {});
+						finish(new Error('Application is quitting.'));
+						return;
+					}
+					service.once('escaped', ({ code }) => {
+						finish(new Error(`KomorebiService exited with code ${code}.`));
+					});
+					service.once('closed', () => {
+						if (this.service === service) {
+							this.service = null;
+						}
+						finish(new Error('KomorebiService closed before becoming ready.'));
+					});
+					service.on('stderr', ({ content }) => {
+						console.warn(`KomorebiService stderr: ${content}`);
+					});
+					const deadline = Date.now() + 8000;
+					const probeReady = async () => {
+						if (settled) return;
+						if (this.isQuitting) {
+							void service.killTree().catch(() => {});
+							finish(new Error('Application is quitting.'));
+							return;
+						}
+						const ready = await this.canConnectPort(port);
+						if (ready || Date.now() >= deadline) {
+							finish();
+							return;
+						}
+						pollTimer = setTimeout(() => {
+							void probeReady();
+						}, 80);
+					};
+					pollTimer = setTimeout(() => {
+						void probeReady();
+					}, 60);
+				}).catch((error) => {
+					finish(error instanceof Error ? error : new Error(String(error)));
 				});
-				service.on('stderr', ({ content }) => {
-					console.warn(`KomorebiService stderr: ${content}`);
-				});
-				// 需要加一点延迟才报告成功，主要是因为 service 启动 server 需要一定时间，待 server 启动好之后才让 renderer 去连接
-				// 在 Windows 中可能不需要加这个延时，但是在 macOS 和 Linux 上似乎都是需要的
-				// 另外，调试过程中发现，如果尝试使用 debugMessage 把调试消息发送给 renderer，当程序忙的时候 renderer 并不一定会按实际顺序去显示，因此需要适当增加延时以验证 Promise 正常工作
-				// 150ms 延迟在 Linux 上很可能不够。但目前的设计是在 renderer 那边自动重试，主进程尽快报告完成。
-				setTimeout(() => {
-					finish();
-				}, 300);
-			}).catch((error) => {
-				finish(error instanceof Error ? error : new Error(String(error)));
 			});
+		})().finally(() => {
+			this.serviceStartPromise = null;
 		});
+		return this.serviceStartPromise;
 	}
 
 	private shutdownService(): Promise<void> {
@@ -382,6 +480,27 @@ class ElectronApp {
 		return this.shutdownPromise;
 	}
 
+	private registerDownloadEntry(url: string, entry: DownloadMap) {
+		const existing = this.downloadMap.get(url);
+		if (existing?.cleanupTimer) {
+			clearTimeout(existing.cleanupTimer);
+		}
+		entry.cleanupTimer = setTimeout(() => {
+			const current = this.downloadMap.get(url);
+			if (current === entry && !current.item) {
+				this.downloadMap.delete(url);
+			}
+		}, 30000);
+		this.downloadMap.set(url, entry);
+	}
+
+	private sendToMainWindow(channel: string, ...args: any[]) {
+		const win = this.getActiveWindow();
+		if (win && !win.webContents.isDestroyed()) {
+			win.webContents.send(channel, ...args);
+		}
+	}
+
 	mountIpcEvents(): void {
 		session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
 			const download = this.downloadMap.get(details.url);
@@ -391,45 +510,122 @@ class ElectronApp {
 			callback({ requestHeaders: details.requestHeaders });
 		});
 
+		session.defaultSession.on('will-download', (_event, item) => {
+			const chain = item.getURLChain();
+			const matchedUrl = chain.find((candidate) => this.downloadMap.has(candidate)) || item.getURL();
+			const map = this.downloadMap.get(matchedUrl);
+			if (!map || map.item) return;
+			if (map.cleanupTimer) {
+				clearTimeout(map.cleanupTimer);
+				map.cleanupTimer = undefined;
+			}
+			map.item = item;
+			map.sessionId = undefined;
+			const finalFileBaseName = sanitizeDownloadFilename(map.finalFileBaseName || item.getFilename() || 'download');
+
+			if (map.dir) {
+				const resolvedDir = path.resolve(map.dir);
+				const resolvedTarget = path.resolve(resolvedDir, finalFileBaseName);
+				const dirPrefix = resolvedDir.endsWith(path.sep) ? resolvedDir : `${resolvedDir}${path.sep}`;
+				if (resolvedTarget.toLowerCase().startsWith(dirPrefix.toLowerCase())) {
+					item.setSavePath(resolvedTarget);
+				} else {
+					item.cancel();
+					this.downloadMap.delete(matchedUrl);
+					return;
+				}
+			} else {
+				item.setSaveDialogOptions({ defaultPath: finalFileBaseName });
+			}
+			this.sendToMainWindow('downloadStatusChange', { url: matchedUrl, status: 'started' });
+			item.on('updated', (_ev, state) => {
+				if (state === 'progressing' && !item.isPaused()) {
+					this.sendToMainWindow('downloadProgress', { url: matchedUrl, loaded: item.getReceivedBytes(), total: item.getTotalBytes() });
+				}
+				const savePath = item.getSavePath();
+				if (savePath && (state !== map.lastState || savePath !== map.lastSavePath)) {
+					map.lastState = state;
+					map.lastSavePath = savePath;
+					this.sendToMainWindow('downloadStatusChange', { url: matchedUrl, status: state, finalFilePath: savePath });
+				}
+			});
+			item.once('done', async (_ev, state) => {
+				const finalPath = item.getSavePath();
+				this.sendToMainWindow('downloadStatusChange', { url: matchedUrl, status: state, finalFilePath: finalPath });
+				if (state === 'completed' && finalPath && map.fileTime) {
+					const { accessTime, createTime, modifyTime } = map.fileTime;
+					await utimes(finalPath, {
+						atime: accessTime || undefined,
+						btime: createTime || undefined,
+						mtime: modifyTime || undefined,
+					}).catch((err) => {
+						console.warn(`Failed to apply file timestamps to ${finalPath}:`, err);
+					});
+				}
+				this.downloadMap.delete(matchedUrl);
+			});
+		});
+
 		// 最小化按钮
-		ipcMain.on('minimize', () => {
-			this.mainWindow.minimize();
+		ipcMain.on('minimize', (event) => {
+			if (!this.isTrustedIpcEvent(event)) return;
+			this.getActiveWindow()?.minimize();
 		});
 
 		// 窗口模式按钮
-		ipcMain.on('windowmode', () => {
-			if (this.mainWindow.isMaximized()) {
-				this.mainWindow.unmaximize();
+		ipcMain.on('windowmode', (event) => {
+			if (!this.isTrustedIpcEvent(event)) return;
+			const win = this.getActiveWindow();
+			if (!win) return;
+			if (win.isMaximized()) {
+				win.unmaximize();
 			} else {
-				this.mainWindow.maximize();
+				win.maximize();
 			}
 		});
 
 		// 窗口主动发送的确认关闭通知
-		ipcMain.on('exitConfirm', () => {
+		ipcMain.on('exitConfirm', (event) => {
+			if (!this.isTrustedIpcEvent(event)) return;
 			this.blockWindowClose = false;
 		});
 
 		// 窗口主动发送的关闭通知
-		ipcMain.on('close', () => {
-			this.mainWindow!.close();
+		ipcMain.on('close', (event) => {
+			if (!this.isTrustedIpcEvent(event)) return;
+			this.getActiveWindow()?.close();
 		});
 
 		// 打开 url
 		ipcMain.on('jumpToUrl', (event, url: string) => {
-			try {
-				const parsedUrl = new URL(url);
-				if (['https:', 'http:'].includes(parsedUrl.protocol)) {
-					shell.openExternal(parsedUrl.toString());
-				}
-			} catch {}
+			if (!this.isTrustedIpcEvent(event)) return;
+			if (isHttpUrl(url)) {
+				shell.openExternal(new URL(url).toString());
+			}
 		});
 
-		// 打开文件
-		ipcMain.on('openFile', (event, url: string) => {
+		// 打开文件（拦截 UNC 路径与可执行/脚本文件）
+		ipcMain.on('openFile', async (event, url: string) => {
+			if (!this.isTrustedIpcEvent(event)) return;
 			const targetPath = cleanPathInput(String(url ?? ''));
-			if (targetPath) {
-				shell.openPath(targetPath);
+			if (!targetPath || /^\\\\/.test(targetPath) || /^\/\//.test(targetPath)) {
+				return;
+			}
+			const resolved = path.resolve(targetPath);
+			try {
+				const stat = await fs.stat(resolved);
+				if (stat.isDirectory()) {
+					await shell.openPath(resolved);
+					return;
+				}
+				const ext = path.extname(resolved).toLowerCase();
+				if (DANGEROUS_OPEN_EXTENSIONS.has(ext)) {
+					shell.showItemInFolder(resolved);
+					return;
+				}
+				await shell.openPath(resolved);
+			} catch {
+				// Ignore missing/inaccessible paths
 			}
 		});
 
@@ -499,7 +695,26 @@ class ElectronApp {
 		 * @params fullPath 是否返回完整的绝对路径
 		 */
 		ipcMain.handle('listItemsInDirectory', async (event, options) => {
-			async function dfs(basePath: string, recursive = false, fullPath = false) {
+			if (!this.isTrustedIpcEvent(event) || !options?.path) {
+				return [];
+			}
+			const visited = new Set<string>();
+			let collectedCount = 0;
+			async function dfs(basePath: string, recursive = false, fullPath = false, depth = 0): Promise<string[]> {
+				if (depth > MAX_LIST_DEPTH || collectedCount >= MAX_LIST_ENTRIES) {
+					return [];
+				}
+				let canonical = '';
+				try {
+					canonical = (await fs.realpath(basePath)).toLowerCase();
+				} catch {
+					return [];
+				}
+				if (visited.has(canonical)) {
+					return [];
+				}
+				visited.add(canonical);
+
 				const resultArr: Array<string> = [];
 				const directoriesArr: Array<string> = [];
 				const filesArr: Array<string> = [];
@@ -507,16 +722,21 @@ class ElectronApp {
 				try {
 					fnd = await fs.readdir(basePath);
 				} catch {
-					return { filesArr, directoriesArr, resultArr };
+					return resultArr;
 				}
 				for (const fileName of fnd) {
+					if (collectedCount >= MAX_LIST_ENTRIES) {
+						break;
+					}
 					const filePath = path.join(basePath, fileName);
 					try {
-						const stats = await fs.stat(filePath);
-						if (stats.isFile()) {
-							filesArr.push(fullPath ? filePath : fileName);
+						const lstat = await fs.lstat(filePath);
+						if (lstat.isSymbolicLink()) {
+							continue;
 						}
-						if (stats.isDirectory()) {
+						if (lstat.isFile()) {
+							filesArr.push(fullPath ? filePath : fileName);
+						} else if (lstat.isDirectory()) {
 							directoriesArr.push(fullPath ? filePath : fileName);
 						}
 					} catch {
@@ -524,23 +744,26 @@ class ElectronApp {
 					}
 				}
 				if (options.mode === 'getFiles') {
-					resultArr.push(...filesArr);
+					const remaining = MAX_LIST_ENTRIES - collectedCount;
+					const slice = filesArr.slice(0, remaining);
+					resultArr.push(...slice);
+					collectedCount += slice.length;
 				}
 				if (options.mode === 'getDirectories') {
-					resultArr.push(...directoriesArr);
+					const remaining = MAX_LIST_ENTRIES - collectedCount;
+					const slice = directoriesArr.slice(0, remaining);
+					resultArr.push(...slice);
+					collectedCount += slice.length;
 				}
-				if (recursive) {
+				if (recursive && collectedCount < MAX_LIST_ENTRIES) {
 					for (const directory of directoriesArr) {
-						const result = await dfs(fullPath ? directory : path.join(basePath, directory), recursive, fullPath);
-						resultArr.push(...result.resultArr);
+						if (collectedCount >= MAX_LIST_ENTRIES) break;
+						const childPath = fullPath ? directory : path.join(basePath, directory);
+						const sub = await dfs(childPath, recursive, fullPath, depth + 1);
+						resultArr.push(...sub);
 					}
-					return { filesArr, directoriesArr, resultArr };
 				}
-				return {
-					filesArr, // 当前文件夹下的所有文件
-					directoriesArr, // 当前文件夹下的所有文件夹
-					resultArr, // 依据选项查找的结果
-				};
+				return resultArr;
 			}
 
 			try {
@@ -548,8 +771,7 @@ class ElectronApp {
 				if (!stats.isDirectory()) {
 					return [];
 				}
-				const result = await dfs(options.path, options.recursive, options.fullPath);
-				return result.resultArr;
+				return await dfs(options.path, options.recursive, options.fullPath, 0);
 			} catch {
 				return [];
 			}
@@ -557,28 +779,31 @@ class ElectronApp {
 
 		// 获取本地文件属性
 		ipcMain.handle('getLocalFileStats', async (event, url: string) => {
+			if (!this.isTrustedIpcEvent(event)) return undefined;
 			try {
 				const stats = await fs.stat(url);
 				if (!stats.isFile()) {
-					// 理论上不应出现对非本地文件调用此方法的现象，此处是为了避免用户手动将文件改为文件夹之类的特殊情况
 					return undefined;
 				}
-				// return { size: stats.size, mtimeMs: stats.mtimeMs };
 				return stats;
-			} catch (e) {
+			} catch {
 				return undefined;
 			}
 		});
 
 		// 获取本地文件块
 		ipcMain.handle('getLocalFileChunk', async (event, url: string, start: number, length: number) => {
+			if (!this.isTrustedIpcEvent(event)) return undefined;
+			if (!Number.isInteger(start) || start < 0 || !Number.isInteger(length) || length <= 0 || length > MAX_LOCAL_CHUNK_BYTES) {
+				return undefined;
+			}
 			let fd: Awaited<ReturnType<typeof fs.open>> | undefined;
 			try {
 				fd = await fs.open(url, 'r');
 				const buffer = new Uint8Array(length);
-				await fd.read(buffer, 0, length, start);
-				return buffer;
-			} catch (e) {
+				const { bytesRead } = await fd.read(buffer, 0, length, start);
+				return bytesRead === length ? buffer : buffer.subarray(0, bytesRead);
+			} catch {
 				return undefined;
 			} finally {
 				await fd?.close().catch(() => {});
@@ -587,71 +812,107 @@ class ElectronApp {
 
 		// 闪烁任务栏图标
 		ipcMain.on('flashFrame', (event, value) => {
-			this.mainWindow!.flashFrame(value);
+			if (!this.isTrustedIpcEvent(event)) return;
+			this.getActiveWindow()?.flashFrame(Boolean(value));
 		});
 
 		// 设置任务栏 / dock 进度状态
 		ipcMain.on('setProgressBar', (event, progress: number, options: Electron.ProgressBarOptions | undefined) => {
-			if (!this.mainWindow || this.mainWindow.isDestroyed()) {
+			if (!this.isTrustedIpcEvent(event)) return;
+			const win = this.getActiveWindow();
+			if (!win) {
 				return;
 			}
 			const mode = options?.mode || 'normal';
 			const safeProgress = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0;
 			if (mode === 'none') {
-				this.mainWindow.setProgressBar(-1, { mode: 'none' });
-				this.mainWindow.setTitle(APP_NAME);
+				win.setProgressBar(-1, { mode: 'none' });
+				win.setTitle(APP_NAME);
 				return;
 			}
-			this.mainWindow.setProgressBar(safeProgress * 0.99 + 0.01, options);
-			this.mainWindow.setTitle(`${APP_NAME}${['normal', 'paused'].includes(mode) ? ` - ${(safeProgress * 100).toFixed(0)}%` : ''}`);
+			win.setProgressBar(safeProgress * 0.99 + 0.01, options);
+			win.setTitle(`${APP_NAME}${['normal', 'paused'].includes(mode) ? ` - ${(safeProgress * 100).toFixed(0)}%` : ''}`);
 		});
 
 		// 打开开发者工具
-		ipcMain.on('openDevTools', () => {
-			this.mainWindow!.webContents.openDevTools();
+		ipcMain.on('openDevTools', (event) => {
+			if (!this.isTrustedIpcEvent(event)) return;
+			this.getActiveWindow()?.webContents.openDevTools();
 		});
 
-		/**
-		 * 启动文件下载流程：
-		 * 渲染进程发出 downloadFile 调用，传入 url。此时主进程会调用主窗口的 downloadURL，将下载任务挂到主窗口的名义上，下载任务实际上还是主进程负责
-		 * 此时 mainWindow 会触发 will-download 事件。
-		 * 收到此事件后，主进程自动打开另存为对话框，记录该 url 对应的保存位置，自动下载到本地。这一切无需代码，只需要另写代码监听这个过程即可。
-		 * 监听到下载开始后，主进程保存 url 与下载对象的 DownloadItem 关系，方便后续用 url 控制下载暂停或取消。同时，向渲染进程发送 downloadStatusChange 信号，告知主窗口改变 UI
-		 * 下载过程持续向渲染进程发送 downloadProgress
-		 * 下载完成后再次发送 downloadStatusChange 信号，告知主窗口改变 UI
-		 */
-		ipcMain.on('downloadFile', (_event, params: { url: string; sessionId: string; finalFileBaseName?: string; fileTime?: any }) => {
-			console.log('发动下载请求：', params.url);
+		ipcMain.on('downloadFile', (event, params: { url: string; sessionId: string; finalFileBaseName?: string; fileTime?: any }) => {
+			if (!this.isTrustedIpcEvent(event) || !params?.url || !isHttpUrl(params.url)) return;
+			const win = this.getActiveWindow();
+			if (!win) return;
 			const { finalFileBaseName, fileTime } = params;
-			this.downloadMap.set(params.url, { finalFileBaseName, fileTime, sessionId: params.sessionId });
-			this.mainWindow!.webContents.downloadURL(params.url);
+			this.registerDownloadEntry(params.url, { finalFileBaseName, fileTime, sessionId: params.sessionId });
+			win.webContents.downloadURL(params.url);
 		});
 
-		ipcMain.on('downloadFiles', async (_event, params: { sessionId: string; files: { url: string; finalFileBaseName?: string; fileTime?: any }[] }) => {
-			const result = await dialog.showOpenDialog(this.mainWindow, {
+		ipcMain.on('downloadFiles', async (event, params: { sessionId: string; files: { url: string; finalFileBaseName?: string; fileTime?: any }[] }) => {
+			if (!this.isTrustedIpcEvent(event) || !Array.isArray(params?.files) || params.files.length === 0) return;
+			const win = this.getActiveWindow();
+			if (!win) return;
+			const result = await dialog.showOpenDialog(win, {
 				title: `指定 ${params.files.length} 个下载文件的保存文件夹`,
 				properties: ['openDirectory', 'createDirectory']
 			});
-			if (!result.canceled) {
+			if (!result.canceled && result.filePaths[0]) {
+				const activeWin = this.getActiveWindow();
+				if (!activeWin) return;
 				for (const file of params.files) {
-					this.downloadMap.set(file.url, { finalFileBaseName: file.finalFileBaseName, fileTime: file.fileTime, dir: result.filePaths[0], sessionId: params.sessionId });
-					this.mainWindow!.webContents.downloadURL(file.url);
+					if (!file?.url || !isHttpUrl(file.url)) continue;
+					this.registerDownloadEntry(file.url, {
+						finalFileBaseName: file.finalFileBaseName,
+						fileTime: file.fileTime,
+						dir: result.filePaths[0],
+						sessionId: params.sessionId,
+					});
+					activeWin.webContents.downloadURL(file.url);
 				}
 			}
 		});
 
-		// 启动一个 ffboxService，这个 ffboxService 目前钦定监听 localhost:33269，而 serviceBridge 会连接此 service
-		ipcMain.handle('startService', () => this.createService());
+		// 启动本地 KomorebiService
+		ipcMain.handle('startService', (event) => {
+			if (!this.isTrustedIpcEvent(event)) {
+				throw new Error('Untrusted IPC sender');
+			}
+			return this.createService();
+		});
+
+		ipcMain.handle('getLocalServiceToken', (event) => {
+			if (!this.isTrustedIpcEvent(event)) {
+				return '';
+			}
+			return this.localServiceToken;
+		});
 
 		// osBridge 系列
-		ipcMain.on('triggerSystemMenu', () => osBridge.triggerSystemMenu());
-		ipcMain.on('triggerSnapLayout', () => osBridge.triggerSnapLayout());
-		ipcMain.on('appReady', () => osBridge.sendLoadStatus('app'));
-		ipcMain.on('rendererReady', () => osBridge.sendLoadStatus('renderer'));
+		ipcMain.on('triggerSystemMenu', (event) => {
+			if (!this.isTrustedIpcEvent(event)) return;
+			osBridge.triggerSystemMenu();
+		});
+		ipcMain.on('triggerSnapLayout', (event) => {
+			if (!this.isTrustedIpcEvent(event)) return;
+			osBridge.triggerSnapLayout();
+		});
+		ipcMain.on('appReady', (event) => {
+			if (!this.isTrustedIpcEvent(event)) return;
+			osBridge.sendLoadStatus('app');
+		});
+		ipcMain.on('rendererReady', (event) => {
+			if (!this.isTrustedIpcEvent(event)) return;
+			osBridge.sendLoadStatus('renderer');
+		});
 
 		// 应用菜单更新
 		ipcMain.on('setApplicationMenu', (event, menuStr: string) => {
-			const menuTemplate = convertFFBoxMenuToElectronMenuTemplate(menuStr, this.mainWindow.webContents);
+			if (!this.isTrustedIpcEvent(event)) return;
+			const win = this.getActiveWindow();
+			if (!win) return;
+			const menuTemplate = convertFFBoxMenuToElectronMenuTemplate(menuStr, win.webContents);
+			if (!menuTemplate.length) return;
 			if (process.platform === 'darwin') {
 				menuTemplate.splice(1, 0, {
 					label: i11n.frontend.applicationMenu.编辑,
@@ -668,109 +929,99 @@ class ElectronApp {
 				});
 			}
 			const menu = Menu.buildFromTemplate(menuTemplate as any);
-			Menu.setApplicationMenu(menu);	
+			Menu.setApplicationMenu(menu);
 		});
 
 		// 打开“打开文件”对话框
 		ipcMain.handle('showOpenDialog', async (event, options: Electron.OpenDialogOptions) => {
-			const result = await dialog.showOpenDialog(this.mainWindow, options);
+			if (!this.isTrustedIpcEvent(event)) return [];
+			const win = this.getActiveWindow();
+			if (!win) return [];
+			const result = await dialog.showOpenDialog(win, options);
 			return result.canceled ? [] : result.filePaths;
 		});
-		  
+
 		// 读取 LICENSE 文件
-		ipcMain.handle('readLicense', () => {
-			return new Promise(async (resolve) => {
-				let licensePath = '';
-				if (getOs() === 'Windows') {
-					licensePath = await this.firstReadable([
-						path.join(path.dirname(process.execPath), 'LICENSE'),
-						process.resourcesPath ? path.join(process.resourcesPath, '..', 'LICENSE') : '',
-						path.join(process.cwd(), 'LICENSE'),
+		ipcMain.handle('readLicense', async (event) => {
+			if (!this.isTrustedIpcEvent(event)) return undefined;
+			const candidates = getOs() === 'Windows'
+				? [
+					path.join(path.dirname(process.execPath), 'LICENSE'),
+					process.resourcesPath ? path.join(process.resourcesPath, '..', 'LICENSE') : '',
+					path.join(process.cwd(), 'LICENSE'),
+					path.join(app.getAppPath(), 'LICENSE'),
+				]
+				: getOs() === 'MacOS'
+					? [
+						process.resourcesPath ? path.join(process.resourcesPath, '../LICENSE') : '',
 						path.join(app.getAppPath(), 'LICENSE'),
-					]);
-				} else if (getOs() === 'MacOS') {
-					licensePath = path.join(process.resourcesPath, '../LICENSE');
-				} else if (getOs() === 'Linux') {
-					// this.mainWindow.webContents.send('debugMessage', 'service 路径', process.execPath, __dirname, __filename, process.cwd(), path.join(process.execPath, '../FFBoxService'));
-					await fs.access('./LICENSE', fs.constants.R_OK).then((result) => {
-						licensePath = './LICENSE'; // 通过终端直接执行
-					}).catch(() => {});
-					await fs.access(path.join(process.cwd(), 'LICENSE'), fs.constants.R_OK).then((result) => {
-						licensePath = path.join(process.cwd(), 'LICENSE'); // 无沙箱双击执行、通过终端直接执行
-					}).catch(() => {});	
-					await fs.access(path.join(process.execPath, '../LICENSE'), fs.constants.R_OK).then((result) => {
-						licensePath = path.join(process.execPath, '../LICENSE'); // AppImage 双击执行（/tmp 目录）、deb 安装后双击执行（/opt/FFBox/）
-					});
-				}		
-				fs.readFile(licensePath, { encoding: 'utf-8' }).then((data) => {
-					const cipherText = CryptoJS.SHA1(data);
-					if (['03a87d14cad233d7f57d7e3642bc8f9665df48ed', 'ae08d78587d0e2e1584981291938abdf936ca3a6'].includes(cipherText.toString())) {
-						// 两个校验码，适配 LF 换行符和 CRLF 换行符
-						resolve(data);
-					} else {
-						resolve(undefined);
-					}
-				}).catch(() => {
-					resolve(undefined);
-				});
-			});
+					]
+					: [
+						'./LICENSE',
+						path.join(process.cwd(), 'LICENSE'),
+						path.join(path.dirname(process.execPath), 'LICENSE'),
+						path.join(app.getAppPath(), 'LICENSE'),
+					];
+			const licensePath = await this.firstReadable(candidates);
+			if (!licensePath) return undefined;
+			try {
+				return await fs.readFile(licensePath, { encoding: 'utf-8' });
+			} catch {
+				return undefined;
+			}
 		});
 
 		// 获取机器码
 		ipcMain.handle('getMachineId', async (event) => {
+			if (!this.isTrustedIpcEvent(event)) return '';
 			return getMachineId();
 		});
 
-		// 代为请求
-		ipcMain.handle('request', async (event, url: string, options?: { method?: string; body?: any; headers?: Record<string, string> }) => {
-			const requestOptions: RequestInit = {
-				method: options?.method || 'GET',
-				// mode: 'cors', // 目前不需要跨域
-				headers: options?.headers || {},
-				body: options?.body,
-			};
-			const response = await fetch(url, requestOptions);
-			if (!response.ok) {
-				throw new Error(`HTTP error! status: ${response.status}`);
-			}
-			const responseData = await response.text();
-			return {
-				status: response.status,
-				statusText: response.statusText,
-				headers: Object.fromEntries(response.headers.entries()),
-				data: responseData,
-			};
-		});
-
-		// 代为启动程序
-		ipcMain.on('spawn', async (event, url: string, params?: string[], options?: SpawnOptions) => {
-			spawn(url, params || [], options).on('error', () => {});
-		});		
-
 		// 半透明窗体
 		ipcMain.on('setBlurBehindWindow', (event, on: boolean) => {
+			if (!this.isTrustedIpcEvent(event)) return;
+			const win = this.getActiveWindow();
+			if (!win) return;
 			switch (getOs()) {
 				case 'MacOS':
-					this.mainWindow.setVibrancy(on ? 'window' : 'window');
+					win.setVibrancy(on ? 'window' : null);
 					break;
 				case 'Windows':
-					// this.mainWindow.setBackgroundMaterial(on ? 'mica' : 'none');
-					// this.mainWindow.setDarkTheme();
-					// this.mainWindow.setMicaEffect();
-					mica.setBlur(this.mainWindow, on);					
+					mica.setBlur(win, on);
 					break;
 			}
 		});
 
-		// 原 electron-store 功能
-		ipcMain.handle('localConfig', (event, type: 'get' | 'set' | 'delete', key: string, value?: any) => {
+		// 限制白名单键位的本地配置读写
+		ipcMain.handle('localConfig', async (event, type: 'get' | 'set' | 'delete', key: string, value?: any) => {
+			if (!this.isTrustedIpcEvent(event) || typeof key !== 'string' || !ALLOWED_LOCAL_CONFIG_KEYS.has(key)) {
+				return undefined;
+			}
 			if (type === 'get') {
 				return localConfig.get(key);
-			} else if (type === 'set') {
-				return localConfig.set(key, value);
-			} else {
-				return localConfig.delete(key);
 			}
+			if (type === 'set') {
+				if (key === 'service' && value && typeof value === 'object') {
+					const sanitized = { ...value };
+					if (typeof sanitized.customFFmpegPath === 'string') {
+						const cleaned = cleanPathInput(sanitized.customFFmpegPath);
+						if (!cleaned) {
+							sanitized.customFFmpegPath = '';
+						} else if (/^\\\\/.test(cleaned) || /^\/\//.test(cleaned)) {
+							throw new Error('Custom FFmpeg path cannot be a network UNC path.');
+						} else {
+							const stat = await fs.stat(cleaned).catch(() => null);
+							if (!stat?.isFile()) {
+								throw new Error('Custom FFmpeg path must point to an existing file.');
+							}
+							sanitized.customFFmpegPath = cleaned;
+						}
+					}
+					return localConfig.set(key, sanitized);
+				}
+				return localConfig.set(key, value);
+			}
+			return localConfig.delete(key);
 		});
 	}
 }

@@ -3,10 +3,11 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 
 const appStore = useAppStore();
-const selectedTasks = computed(() => appStore.selectedTask.size === 0
-	? { task: undefined, count: 0 }
-	: { task: appStore.currentServer.data.tasks[[...appStore.selectedTask][0]], count: appStore.selectedTask.size }
-);
+const selectedTasks = computed(() => {
+	const targetId = appStore.showTaskInfo?.[0] ?? [...appStore.selectedTask][0];
+	const task = targetId !== undefined ? appStore.currentServer?.data.tasks[targetId] : undefined;
+	return task ? { task, count: Math.max(1, appStore.selectedTask.size) } : { task: undefined, count: 0 };
+});
 
 const cmdRef = ref<HTMLTextAreaElement>(null);
 watch(() => selectedTasks.value.task?.cmdData, () => {
@@ -34,7 +35,7 @@ onMounted(() => {
 
 <template>
 	<div class="ffmpegLog">
-		<div class="title">{{ selectedTasks.count === 0 ? '您未选择任务' : selectedTasks.task.taskName }}</div>
+		<div class="title">{{ !selectedTasks.task ? '您未选择任务' : selectedTasks.task.taskName }}</div>
 		<div class="code">
 			<textarea
 				aria-label="任务命令行"

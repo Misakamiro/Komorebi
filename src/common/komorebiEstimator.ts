@@ -80,6 +80,17 @@ const targetEncoderEfficiency = (codec: KomorebiVideoCodec, resolvedEncoder: str
 	return 0.9;
 };
 
+const normalizeQualityTier = (quality: unknown): KomorebiQuality => {
+	const parsed = Math.round(Number(quality));
+	if (!Number.isFinite(parsed)) {
+		return 2;
+	}
+	return clamp(parsed, 1, 4) as KomorebiQuality;
+};
+
+const scaledFloorBytes = (sourceBytes: number) =>
+	Math.min(32 * 1024, Math.max(4 * 1024, sourceBytes * 0.5));
+
 // Reference 1080p @ 30fps video bitrate (kbps) for normal live content,
 // calibrated against bundled FFmpeg 8.x encoders across quality tiers 1..4.
 const targetReferenceKbps1080p30 = (
@@ -87,7 +98,7 @@ const targetReferenceKbps1080p30 = (
 	resolvedEncoder: string,
 	quality: KomorebiQuality,
 ): number => {
-	const q = clamp(quality, 1, 4) as KomorebiQuality;
+	const q = normalizeQualityTier(quality);
 	const isHw = isKomorebiHardwareEncoderName(resolvedEncoder);
 	if (codec === 'av1') {
 		const table: Record<KomorebiQuality, number> = isHw
@@ -124,7 +135,7 @@ const qualitySourceScale = (
 	resolvedEncoder: string,
 	quality: KomorebiQuality,
 ): number => {
-	const q = clamp(quality, 1, 4) as KomorebiQuality;
+	const q = normalizeQualityTier(quality);
 	const isHw = isKomorebiHardwareEncoderName(resolvedEncoder);
 	if (codec === 'mpeg4') {
 		// Calibrated for mpeg4 -q:v 4 / 7 / 12 / 18
@@ -182,12 +193,13 @@ export const estimateKomorebiGifBytes = (
 	scene: KomorebiVideoScene,
 	fps: number,
 ): number => {
+	const q = normalizeQualityTier(quality);
 	const frames = Math.max(1, durationSec * fps);
 	const bytesPerPixelFrame: Record<KomorebiQuality, number> = { 1: 0.020, 2: 0.013, 3: 0.0085, 4: 0.0055 };
 	const sceneFactor = scene === 'screen' ? 0.72 : scene === 'anime' ? 0.84 : 1.0;
 	const sourceComplexity = clamp(sourceVideoKbps / 3500, 0.55, 1.35);
-	const estimated = frames * targetPixels * (bytesPerPixelFrame[quality] || 0.013) * sceneFactor * sourceComplexity;
-	const floorBytes = Math.max(32 * 1024, frames * 80);
+	const estimated = frames * targetPixels * (bytesPerPixelFrame[q] || 0.013) * sceneFactor * sourceComplexity;
+	const floorBytes = Math.max(scaledFloorBytes(sourceBytes), frames * 80);
 	return Math.max(floorBytes, estimated);
 };
 
@@ -269,7 +281,7 @@ export const estimateKomorebiVideoOutput = (input: KomorebiEstimateInput): Komor
 		const expectedSourceH264Kbps = 4000 * Math.pow(sourcePixels / (1920 * 1080), 0.8) * Math.pow(effectiveSourceFps / 30, 0.55);
 		const sourceComplexity = (sourceVideoKbps * sourceCodecEfficiency(input.sourceVideoCodec || '')) / Math.max(200, expectedSourceH264Kbps);
 		const videoKbps = estimateAmvVideoKbps(targetPixels, targetFps, qscale, preset.scene, sourceComplexity);
-		const estimatedBytes = Math.max(32 * 1024, ((videoKbps + audioKbps) * overhead * durationSec * 1000) / 8);
+		const estimatedBytes = Math.max(scaledFloorBytes(sourceBytes), ((videoKbps + audioKbps) * overhead * durationSec * 1000) / 8);
 		const growthRatio = estimatedBytes / sourceBytes;
 		return {
 			estimatedBytes,

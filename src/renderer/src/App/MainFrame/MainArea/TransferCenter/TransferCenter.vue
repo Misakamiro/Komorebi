@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { UploadFile } from '@renderer/types';
 import { useAppStore } from '@renderer/stores/appStore';
 import { formatSize } from '@common/utils';
@@ -9,7 +9,6 @@ import IconUpArrow from '../ParaBox/uparrow.svg?component';
 import IconDownload from './Download.svg';
 import IconUpload from './Upload.svg';
 import IconDownloadAllTab from './DownloadAllTab.svg';
-import IconDownloadTab from './DownloadTab.svg';
 import IconUploadAllTab from './UploadAllTab.svg';
 import IconUploadTab from './UploadTab.svg';
 
@@ -28,65 +27,72 @@ const centerDraggerPos = ref(50);
 const selectedFileIndex = ref(undefined);
 
 const uploadFileList = computed(() => {
-	// const tasks = appStore.currentServer?.data.tasks || [];
 	const serverUploadFiles = appStore.currentServer?.data.uploadFiles || [];
-	return serverUploadFiles.map((serverUploadFile) => ({
-		fileBaseName: serverUploadFile.fileBaseName,
-		taskId: serverUploadFile.taskId,
-		isCurrentTask: appStore.selectedTask.has(serverUploadFile.taskId),
-		status: serverUploadFile.status,
-		chunks: serverUploadFile.chunks,
-		size: serverUploadFile.size,
-		readProgress: serverUploadFile.chunks.reduce((prev, curr) => prev + curr.size, 0) / serverUploadFile.size,
-		hashProgress: serverUploadFile.chunks.reduce((prev, curr) => prev + (curr.hash ? curr.size : 0), 0) / serverUploadFile.size,
-		uploadProgress: serverUploadFile.chunks.reduce((prev, curr) => prev + curr.transferred, 0) / serverUploadFile.size,
-	}));
+	return serverUploadFiles.map((serverUploadFile, originalIndex) => {
+		const safeSize = serverUploadFile.size > 0 ? serverUploadFile.size : 1;
+		return {
+			originalIndex,
+			fileBaseName: serverUploadFile.fileBaseName,
+			taskId: serverUploadFile.taskId,
+			isCurrentTask: appStore.selectedTask.has(serverUploadFile.taskId),
+			status: serverUploadFile.status,
+			chunks: serverUploadFile.chunks,
+			size: serverUploadFile.size,
+			readProgress: serverUploadFile.chunks.reduce((prev, curr) => prev + curr.size, 0) / safeSize,
+			hashProgress: serverUploadFile.chunks.reduce((prev, curr) => prev + (curr.hash ? curr.size : 0), 0) / safeSize,
+			uploadProgress: serverUploadFile.chunks.reduce((prev, curr) => prev + curr.transferred, 0) / safeSize,
+		};
+	});
 });
 
 const chunkList = computed(() => {
-	const serverUploadFile = uploadFileList.value[selectedFileIndex.value];
+	const serverUploadFile = selectedFileIndex.value !== undefined ? uploadFileList.value[selectedFileIndex.value] : undefined;
 	return (serverUploadFile?.chunks || []).map((chunk) => ({
 		hash: chunk.hash,
 		status: chunk.status,
-		progress: chunk.transferred / chunk.size,
+		progress: chunk.size > 0 ? chunk.transferred / chunk.size : 0,
 	}));
 });
 
 const downloadFileList = computed(() => appStore.currentServer?.data.downloadFiles || []);
 
-const selectedTaskName = computed(() => 
-	appStore.selectedTask.size === 0 ? '您未选择任务' : 
-	appStore.selectedTask.size === 1 ? `任务「${appStore.currentServer.data.tasks[[...appStore.selectedTask][0]].taskName}」上传文件` : 
-	`${appStore.selectedTask.size} 个任务的上传文件`
-);
+const selectedTaskName = computed(() => {
+	if (appStore.selectedTask.size === 0) return '您未选择任务';
+	if (appStore.selectedTask.size === 1) {
+		const taskName = appStore.currentServer?.data.tasks[[...appStore.selectedTask][0]]?.taskName || '';
+		return `任务「${taskName}」上传文件`;
+	}
+	return `${appStore.selectedTask.size} 个任务的上传文件`;
+});
 
 const fileListStyle = computed(() => (
 	(paraSelected.value === 0 ? uploadFileList.value.length : 0) +
 	(paraSelected.value === 1 ? uploadFileList.value.filter((file) => file.isCurrentTask).length : 0) + 
 	(paraSelected.value === 2 ? downloadFileList.value.length : 0)
 ) >= 11 ? "--itemHeight: 26px" : "--itemHeight: 34px");
-const chunkListStyle = computed(() => chunkList.value ? "--itemHeight: 26px" : "--itemHeight: 34px");
+const chunkListStyle = computed(() => chunkList.value.length >= 11 ? "--itemHeight: 26px" : "--itemHeight: 34px");
 
+let activeDragCleanup: (() => void) | null = null;
 const handleDragStart = (event: MouseEvent | TouchEvent) => {
-	// event.preventDefault();
-	const deviderRect = deviderRef.value.getBoundingClientRect();	// 列表元素的 rect
-	const mainAreaRect = (appStore.componentRefs['MainArea'] as Element).getBoundingClientRect();	// 列表元素的 rect
-	const mouseY = (event as MouseEvent).pageY || (event as TouchEvent).touches[0].pageY;	// 鼠标在窗口内的 Y
-	// const inElementY = (event as MouseEvent).offsetY || (event as TouchEvent).touches[0].offsetY;	// 鼠标在元素内的 Y
-	const inElementY = mouseY - deviderRect.top;	// 不直接用 offsetY 的原因是，鼠标所在的元素不一定是 devider
-	// 添加鼠标事件捕获
+	activeDragCleanup?.();
+	const deviderRect = deviderRef.value.getBoundingClientRect();
+	const mainAreaRect = (appStore.componentRefs['MainArea'] as Element).getBoundingClientRect();
+	const mouseY = (event as MouseEvent).pageY || (event as TouchEvent).touches[0].pageY;
+	const inElementY = mouseY - deviderRect.top;
 	let handleMouseMove = (event: Partial<MouseEvent | TouchEvent>) => {
-		const mouseY = (event as MouseEvent).pageY || (event as TouchEvent).touches[0].pageY;	// 鼠标在窗口内的 Y
+		const mouseY = (event as MouseEvent).pageY || (event as TouchEvent).touches[0].pageY;
 		let listPercent = (mouseY - mainAreaRect.top - inElementY) / mainAreaRect.height;
 		listPercent = Math.min(Math.max(listPercent, 0), 1);
 		appStore.draggerPos = listPercent;
-	}
+	};
 	let handleMouseUp = () => {
 		window.removeEventListener('mousemove', handleMouseMove);
 		window.removeEventListener('touchmove', handleMouseMove);
 		window.removeEventListener('mouseup', handleMouseUp);
 		window.removeEventListener('touchend', handleMouseUp);
-	}
+		activeDragCleanup = null;
+	};
+	activeDragCleanup = handleMouseUp;
 	window.addEventListener('mousemove', handleMouseMove);
 	window.addEventListener('touchmove', handleMouseMove);
 	window.addEventListener('mouseup', handleMouseUp);
@@ -94,39 +100,45 @@ const handleDragStart = (event: MouseEvent | TouchEvent) => {
 };
 
 const handleCenterDraggerDragStart = (event: MouseEvent | TouchEvent) => {
+	activeDragCleanup?.();
 	const draggerRect = event.target.getBoundingClientRect();
 	const mainAreaRect = event.target.parentElement.getBoundingClientRect();
-	const inElementX = ((event as MouseEvent).pageX ?? (event as TouchEvent).touches[0].pageX) - draggerRect.x;	// 鼠标在元素内的 X
-	// 添加鼠标事件捕获
+	const inElementX = ((event as MouseEvent).pageX ?? (event as TouchEvent).touches[0].pageX) - draggerRect.x;
 	let handleMouseMove = (event: Partial<MouseEvent | TouchEvent>) => {
-		const mouseX = (event as MouseEvent).pageX ?? (event as TouchEvent).touches[0].pageX;	// 鼠标在窗口内的 X
+		const mouseX = (event as MouseEvent).pageX ?? (event as TouchEvent).touches[0].pageX;
 		let listPercent = (mouseX - inElementX + 8) / mainAreaRect.width;
 		listPercent = Math.min(Math.max(listPercent, 0.2), 0.8);
 		centerDraggerPos.value = listPercent * 100;
-	}
+	};
 	let handleMouseUp = () => {
 		window.removeEventListener('mousemove', handleMouseMove);
 		window.removeEventListener('touchmove', handleMouseMove);
 		window.removeEventListener('mouseup', handleMouseUp);
 		window.removeEventListener('touchend', handleMouseUp);
-	}
+		activeDragCleanup = null;
+	};
+	activeDragCleanup = handleMouseUp;
 	window.addEventListener('mousemove', handleMouseMove);
 	window.addEventListener('touchmove', handleMouseMove);
 	window.addEventListener('mouseup', handleMouseUp);
 	window.addEventListener('touchend', handleMouseUp);
 };
 
-const handleFileClick = (file: UploadFile, index: number) => {
-	selectedFileIndex.value = index;
-	appStore.selectedTask = appStore.currentServer.data.tasks[file.taskId] ? new Set([file.taskId]) : new Set();
+onBeforeUnmount(() => {
+	activeDragCleanup?.();
+});
+
+const handleFileClick = (file: UploadFile, originalIndex: number) => {
+	selectedFileIndex.value = originalIndex;
+	appStore.selectedTask = appStore.currentServer?.data.tasks[file.taskId] ? new Set([file.taskId]) : new Set();
 	appStore.taskSelectionModified = false;
 	appStore.applySelectedTask();
 };
 
 const getButtonColorStyle = (index: number) => ({ color: paraSelected.value === index ? sidebarColors.value[index] : 'hwb(0 50% 50%)' });
 
-watch(() => (appStore.currentServer?.data.uploadFiles || []).length, () => {
-	if (selectedFileIndex.value >= (appStore.currentServer?.data.uploadFiles || []).length - 1) {
+watch(() => (appStore.currentServer?.data.uploadFiles || []).length, (len) => {
+	if (selectedFileIndex.value !== undefined && selectedFileIndex.value >= len) {
 		selectedFileIndex.value = undefined;
 	}
 });
@@ -157,10 +169,11 @@ watch(() => (appStore.currentServer?.data.uploadFiles || []).length, () => {
 				<div class="listContainer" :style="fileListStyle">
 					<div
 						v-if="paraSelected !== 2"
-						v-for="(file, index) in (paraSelected == 0 ? uploadFileList : uploadFileList.filter((item) => item.isCurrentTask))"
-						class="listItem" :class="selectedFileIndex === index ? 'listItemSelected' : undefined"
+						v-for="file in (paraSelected == 0 ? uploadFileList : uploadFileList.filter((item) => item.isCurrentTask))"
+						:key="file.originalIndex"
+						class="listItem" :class="selectedFileIndex === file.originalIndex ? 'listItemSelected' : undefined"
 						:style="file.isCurrentTask ? {} : (paraSelected == 0 ? { opacity: 0.6 } : { display: 'none' })"
-						@click="handleFileClick(file as any, index)"
+						@click="handleFileClick(file as any, file.originalIndex)"
 						v-bind="useTooltip(`文件名：${file.fileBaseName}\n大小：${formatSize(file.size, appStore.frontendSettings.useIEC)}\n分段数：${file.chunks.length}\n任务 ID：${file.taskId}`, 'mtl')"
 					>
 						<div :class="`progress ${file.status === 'error' ? 'progressError' : ''}`">

@@ -88,33 +88,35 @@ const Comp = defineComponent((props: P) => {
 		});
 	};
 
+	let categorizeSerial = 0;
+	let pendingDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 	/** 不传入 event 时此函数用于刷新统计信息，传入 event 时附带修改 text.value 功能 */
 	const handleTextInputAndCategorize = (event?: Event) => {
-		if (computing.value) {
-			// 上一次请求尚未完成，则等待 33ms 再检查一遍
-			clearTimeout(computing.value);
-			computing.value = setTimeout(() => handleTextInputAndCategorize(), 33) as any;
-			return;
-		}
-		computing.value = -Math.random();
 		if (event) {
-			text.value = event.target.value;
+			text.value = (event.target as HTMLTextAreaElement).value;
 		}
-		nodeBridge.getPathsCategorized(text.value).then((result) => {
-			categorized.value.localFilesCount = result.localFilesCount;
-			categorized.value.localDirsCount = result.localDirsCount;
-			categorized.value.remotesCount = result.remotesCount;
-			categorized.value.unknownsCount = result.unknownsCount;
-			categorized.value.lineResults = result.lineResults;
-			if (computing.value > 0) {
-				// 如果有计时器正在等待，那么结束等待马上进行最后一次计算
-				clearTimeout(computing.value);
-				computing.value = 0;
-				handleTextInputAndCategorize();
-			} else {
-				computing.value = 0;
-			}
-		});
+		if (pendingDebounceTimer) {
+			clearTimeout(pendingDebounceTimer);
+		}
+		const serial = ++categorizeSerial;
+		computing.value = 1;
+		pendingDebounceTimer = setTimeout(() => {
+			pendingDebounceTimer = null;
+			nodeBridge.getPathsCategorized(text.value).then((result) => {
+				if (serial !== categorizeSerial) return;
+				categorized.value.localFilesCount = result.localFilesCount;
+				categorized.value.localDirsCount = result.localDirsCount;
+				categorized.value.remotesCount = result.remotesCount;
+				categorized.value.unknownsCount = result.unknownsCount;
+				categorized.value.lineResults = result.lineResults;
+			}).catch((err) => {
+				console.warn('getPathsCategorized failed:', err);
+			}).finally(() => {
+				if (serial === categorizeSerial) {
+					computing.value = 0;
+				}
+			});
+		}, event ? 33 : 0);
 	};
 
 	const handleTextDrop = (event: DragEvent) => {
@@ -150,7 +152,7 @@ const Comp = defineComponent((props: P) => {
 			}
 			// console.log('开始遍历');
 			const finalList: string[] = [];
-			const lines = text.value.split('\n').filter((line) => line !== '');
+			const lines = text.value.split('\n').map((line) => line.trim()).filter((line) => line !== '');
 			for (let i = 0; i < lines.length; i++) {
 				if (['lf', 'r'].includes(categorized.value.lineResults[i])) {
 					finalList.push(lines[i]);

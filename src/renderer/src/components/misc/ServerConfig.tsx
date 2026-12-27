@@ -27,13 +27,12 @@ export function showServerConfig(serverId: string) {
 				{ text: '保存', role: 'confirm', type: ButtonType.Primary, callback: async () => {
 					const result = await compFuncs.exportData();
 					const { maxThreads, customFFmpegPath, preserveUnfinishedTasks, deleteFinishedTasks } = result;
-					const originalConfig = await nodeBridge.localConfig.get('service');
-					nodeBridge.localConfig.set('service', { ...originalConfig, maxThreads, customFFmpegPath, preserveUnfinishedTasks, deleteFinishedTasks });
-					const server = appStore.servers.find((server) => server.data.id === serverId) as Server;
-					setTimeout(() => {
-						// 留时间写盘完成后再通知服务器刷新
-						server.entity.initSettings();
-					}, 40);
+					const originalConfig = await nodeBridge.localConfig.get('service') || {};
+					await nodeBridge.localConfig.set('service', { ...originalConfig, maxThreads, customFFmpegPath, preserveUnfinishedTasks, deleteFinishedTasks });
+					const server = appStore.servers.find((server) => server.data.id === serverId) as Server | undefined;
+					if (server) {
+						await server.entity.initSettings().catch(() => {});
+					}
 				} },
 				{ text: '取消', role: 'cancel' },
 			]
@@ -54,9 +53,10 @@ const Comp = defineComponent((props: P) => {
 
 	const exports = {
 		exportData: async () => {
+			const parsedThreads = parseInt(String(maxThreadsValue.value || '').trim(), 10);
 			return {
-				maxThreads: +maxThreadsValue.value,
-				customFFmpegPath: customFFmpegPathValue.value,
+				maxThreads: Number.isFinite(parsedThreads) && parsedThreads >= 1 ? parsedThreads : 1,
+				customFFmpegPath: (customFFmpegPathValue.value || '').trim(),
 				preserveUnfinishedTasks: preserveUnfinishedTasksValue.value,
 				deleteFinishedTasks: deleteFinishedTasksValue.value,
 			};

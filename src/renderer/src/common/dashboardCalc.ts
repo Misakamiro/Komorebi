@@ -127,18 +127,22 @@ const lastFiniteValue = (progressLog: SingleProgressLog) => {
 	return 0;
 };
 
-const compactValueLog = (progressLog: SingleProgressLog) => {
-	const compacted: SingleProgressLog = [];
-	for (const [time, value] of progressLog) {
+const lastDistinctPoints = (progressLog: SingleProgressLog, limit = 5): SingleProgressLog => {
+	const reversed: SingleProgressLog = [];
+	let lastPushedValue: number | undefined;
+	for (let i = progressLog.length - 1; i >= 0 && reversed.length < limit; i--) {
+		const entry = progressLog[i];
+		if (!entry) continue;
+		const [time, value] = entry;
 		if (!Number.isFinite(time) || !Number.isFinite(value) || value < 0) {
 			continue;
 		}
-		const previous = compacted[compacted.length - 1];
-		if (!previous || previous[1] !== value) {
-			compacted.push([time, value]);
+		if (lastPushedValue === undefined || value !== lastPushedValue) {
+			reversed.push([time, value]);
+			lastPushedValue = value;
 		}
 	}
-	return compacted;
+	return reversed.reverse();
 };
 
 export function dashboardTimer(task: UITask, deltaMs = 200) {
@@ -151,8 +155,8 @@ export function dashboardTimer(task: UITask, deltaMs = 200) {
 	const elapsedTime = new Date().getTime() / 1000 - progressLog.lastStarted + progressLog.elapsed;
 	const { K: frameK, B: frameB, currentValue: currentFrame } = calcDashboard(progressLog.frame.slice(-5), elapsedTime);
 	const { K: timeK, B: timeB, currentValue: currentTime } = calcDashboard(progressLog.time.slice(-5), elapsedTime);
-	const compactSizeLog = compactValueLog(progressLog.size);
-	const { K: sizeK, B: sizeB, currentValue: estimatedSize } = calcDashboard(compactSizeLog.slice(-5), elapsedTime);
+	const compactSizeTail = lastDistinctPoints(progressLog.size, 5);
+	const { K: sizeK, B: sizeB, currentValue: estimatedSize } = calcDashboard(compactSizeTail, elapsedTime);
 	const latestSize = lastFiniteValue(progressLog.size);
 	const currentSize = Math.max(latestSize, Number.isFinite(estimatedSize) && estimatedSize > 0 ? estimatedSize : 0);
 	// console.log("frameK: " + frameK + ", timeK: " + timeK + ", sizeK: " + sizeK);
@@ -202,8 +206,12 @@ export function dashboardTimer(task: UITask, deltaMs = 200) {
 		if (!Number.isFinite(size) || size < 0) { size = 0 }
 		task.dashboard_smooth = { ...task.dashboard_smooth, progress, bitrate, speed, time, frame, size };
 	} else {
-		// 进度满了就别更新了
 		task.dashboard.progress = 1;
+		const nextSmooth = smoothValue(task.dashboard_smooth.progress, 1, deltaMs, 180);
+		task.dashboard_smooth = {
+			...task.dashboard_smooth,
+			progress: Number.isFinite(nextSmooth) ? Math.min(1, Math.max(0, nextSmooth)) : 1,
+		};
 	}
 	// task.progress_smooth = Object.assign({}, task.progress_smooth); 
 }

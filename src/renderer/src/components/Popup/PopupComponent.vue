@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, Fragment, h, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import IconX from '@renderer/assets/×.svg?component';
 
@@ -53,23 +53,33 @@ const strokeColor = computed(() => {
 	}
 });
 
+let closedOnce = false;
+let countdownTimer: ReturnType<typeof setTimeout> | null = null;
+let offsetTimer: ReturnType<typeof setTimeout> | null = null;
+
 const close = (isUserInteraction?: boolean) => {
+	if (closedOnce) {
+		return;
+	}
+	closedOnce = true;
+	if (countdownTimer) {
+		clearTimeout(countdownTimer);
+		countdownTimer = null;
+	}
 	if (isUserInteraction) {
 		popupAnimateName.value = 'popupanimateUser';
 	}
 	show.value = false;
 	props.onWillClose(isUserInteraction);
-}
+};
 
 const handleMouseUp = (event: MouseEvent) => {
 	if (event.button === 1) {
 		close(true);
 	}
-}
+};
 
 onMounted(() => {
-	// 设置动画并自动退出
-	const powerSave = true;
 	show.value = true;
 	duration.value = 2500 + props.message.length * 100;
 	timeLeft.value = duration.value;
@@ -80,26 +90,39 @@ onMounted(() => {
 			timeLeft.value = timeLeft.value - (now - lastTime);
 			if (timeLeft.value <= 0) {
 				close();
+				return;
 			}
 		} else {
 			timeLeft.value += (duration.value - timeLeft.value) * 0.2;
 		}
-		if (show.value) {
-			if (powerSave) {
-				setTimeout(count, 67);
-			} else {
-				requestAnimationFrame(count);
-			}
+		if (show.value && !closedOnce) {
+			countdownTimer = setTimeout(count, 67);
 		}
 		lastTime = now;
-	}
+	};
 	count();
 });
 
 watch(() => props.verticalOffset, (newValue) => {
-	setTimeout(() => {
+	if (offsetTimer) {
+		clearTimeout(offsetTimer);
+	}
+	offsetTimer = setTimeout(() => {
 		delayedVerticalOffset.value = newValue;
+		offsetTimer = null;
 	}, 33 * props.index);
+});
+
+onBeforeUnmount(() => {
+	closedOnce = true;
+	if (countdownTimer) {
+		clearTimeout(countdownTimer);
+		countdownTimer = null;
+	}
+	if (offsetTimer) {
+		clearTimeout(offsetTimer);
+		offsetTimer = null;
+	}
 });
 
 </script>

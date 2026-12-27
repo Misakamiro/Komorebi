@@ -1,6 +1,6 @@
 {
   "name": "komorebi",
-  "version": "5.40.2",
+  "version": "5.40.3",
   "private": true,
   "description": "Komorebi Windows desktop media converter",
   "main": "app/main/index.cjs",

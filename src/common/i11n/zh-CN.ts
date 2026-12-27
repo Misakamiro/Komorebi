@@ -18,15 +18,14 @@ const lang: I11n = {
 			'☺️探访一下 FFBox 官网、作者发布媒介，或者 AI，或许就能发现激活方式了✅',
 		功能限制_滤镜图节点数上限: (maxNodeCount) => 
 			`😞节点数量达到上限了\n` +
-			`💔您的用户等级最高支持在滤镜图中放入 ${maxNodeCount} 个任务，您可以先删除一些节点再添加\n` +
-			'☺️探访一下 FFBox 官网、作者发布媒介，或者 AI，或许就能发现激活方式了✅',
+			`💔当前最多支持在滤镜图中放入 ${maxNodeCount} 个节点，您可以先删除一些节点再添加`,
 		},
 	ffmpeg: {
 		文件不存在: '输入文件不存在',
 		内存或显存不足: '内存或显存不足',
 		无硬件解码设备_nvenc: '没有可用的 NVIDIA 硬件编码设备',
 		硬件解码错误回退软件_nvenc: '硬件解码器发生错误，将使用软件解码',
-		硬件编码器不存在: 'ffmpeg 不认识所选的硬件解码器',
+		硬件编码器不存在: 'ffmpeg 不认识所选的硬件编码器',
 		硬件编码器初始化失败_amd: 'AMD 编码器初始化失败',
 		复用器不支持某编码: (codecName) => `复用器（容器/格式）不支持搭配“${codecName}”编码，请尝试更换二者的搭配`,
 		编码无法识别: '输入文件中的某些编码无法识别',
@@ -123,7 +122,7 @@ const lang: I11n = {
 			missingTitle: 'FFmpeg 依赖缺失',
 			missingTip: '请按以下步骤解决问题：',
 			stepDownload: '在 FFmpeg 官网下载适用于',
-			stepWindowsPath: '选择一：将 ffmpeg 可执行文件所在路径放至于环境变量中',
+			stepWindowsPath: '选择一：将 ffmpeg 可执行文件所在路径放置于环境变量中',
 			stepUnixPath: '选择一：将 ffmpeg 可执行文件放入 /usr/local/bin',
 			stepSameDir: '选择二：将 ffmpeg 可执行文件放入 Komorebi 可执行程序相同目录',
 			stepMacDir: (path) => `选择二：将 ffmpeg 可执行文件放入 ${path}`,

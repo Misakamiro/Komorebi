@@ -35,7 +35,7 @@ export const associateNodesAndLines = (nodes: FilterNode[], lines: FilterLine[])
 
 export const associateNodesAndDetails = (nodes: FilterNode[]) => {
 	for (const node of nodes) {
-		if (!node.name.match(/(in)?(out)?_\d+/)) {
+		if (!node.name.match(/^(?:in|out)_\d+$/)) {
 			const filterDetailItem = filtersList.find((filter) => filter.name === node.name);
 			if (filterDetailItem) {
 				node.detail = filterDetailItem;
@@ -49,7 +49,7 @@ export const getFilterParam = (nodes: FilterNode[], lines: FilterLine[]) => {
 	// 最终输出不在这个函数做，而是在后面的函数中，遍历每个输出节点，然后 -map
 	const filterLines = [];
 	for (const node of nodes) {
-		if (node.name.match(/^(in)|(out)_\d+$/)) {
+		if (node.name.match(/^(?:in|out)_\d+$/)) {
 			continue;
 		}
 		const inputLines = node.prevs.filter((prevLine) => prevLine);
@@ -128,15 +128,20 @@ export const fixNodePortPosition = (node: FilterNode) => {
  */
 export const deleteNode = (nodes: FilterNode[], lines: FilterLine[], node: FilterNode) => {
 	const nodeIndex = nodes.findIndex((n) => n.id === node.id);
+	if (nodeIndex < 0) {
+		return;
+	}
 	nodes.splice(nodeIndex, 1);
 	// 删除前连接线的同时，要把连接线前的节点的占用端口释放
-	for (const line of node.prevs) {
-		const prevNode = nodes.find((node) => node.id === line.prevNodeId);
+	for (const line of (node.prevs || []).filter(Boolean)) {
+		const prevNode = nodes.find((n) => n.id === line.prevNodeId);
+		if (!prevNode || !Array.isArray(prevNode.nexts)) continue;
 		prevNode.nexts.splice(line.prevNodePortIndex, 1);
-		let needToFixPrevNodePort = prevNode.name.match(/^in_\d+$/) || ['U', 'N'].includes(prevNode.detail.outputType[0]);	// 需要修复的第一个条件是端口数量是动态的（isPrevNodeOutputOrUN）
-		// 前连接线连接的节点的输出端口清除后，在其后面的端口会往前挪一位。这会导致这个端口往后的所有【线段】所记录的 portIndex 都 -1
+		let needToFixPrevNodePort = Boolean(prevNode.name.match(/^in_\d+$/) || ['U', 'N'].includes(prevNode.detail?.outputType?.[0] || ''));
 		for (let i = line.prevNodePortIndex; i < prevNode.nexts.length; i++) {
-			prevNode.nexts[i].prevNodePortIndex--;
+			if (prevNode.nexts[i]) {
+				prevNode.nexts[i].prevNodePortIndex--;
+			}
 			needToFixPrevNodePort = true;
 		}
 		if (needToFixPrevNodePort) {
@@ -144,13 +149,15 @@ export const deleteNode = (nodes: FilterNode[], lines: FilterLine[], node: Filte
 		}
 	}
 	// 删除后连接线的同时，要把连接线后的节点的占用端口释放
-	for (const line of node.nexts) {
-		const nextNode = nodes.find((node) => node.id === line.nextNodeId);
+	for (const line of (node.nexts || []).filter(Boolean)) {
+		const nextNode = nodes.find((n) => n.id === line.nextNodeId);
+		if (!nextNode || !Array.isArray(nextNode.prevs)) continue;
 		nextNode.prevs.splice(line.nextNodePortIndex, 1);
-		let needToFixNextNodePort = nextNode.name.match(/^out_\d+$/) || ['U', 'N'].includes(nextNode.detail.inputType[0]);	// 需要修复的第一个条件是端口数量是动态的（isNextNodeOutputOrUN）
-		// 后连接线连接的节点的输入端口清除后，在其后面的端口会往前挪一位。这会导致这个端口往后的所有【线段】所记录的 portIndex 都 -1
+		let needToFixNextNodePort = Boolean(nextNode.name.match(/^out_\d+$/) || ['U', 'N'].includes(nextNode.detail?.inputType?.[0] || ''));
 		for (let i = line.nextNodePortIndex; i < nextNode.prevs.length; i++) {
-			nextNode.prevs[i].nextNodePortIndex--;
+			if (nextNode.prevs[i]) {
+				nextNode.prevs[i].nextNodePortIndex--;
+			}
 			needToFixNextNodePort = true;
 		}
 		if (needToFixNextNodePort) {

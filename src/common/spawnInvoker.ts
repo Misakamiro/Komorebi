@@ -36,20 +36,14 @@ export function spawnInvoker(command: string, args: ReadonlyArray<string> | unde
 
 		function trySpawn(times: number): void {
 			try {
-				process = spawn(command, args || [], options);
-				process.once('spawn', () => {
-					if (process.killed) {
-						finishReject(ErrorType.DEAD);
-					} else {
-						finishResolve(process);
-					}
-				});
-				process.once('error', (e) => {
+				const spawnOptions: SpawnOptions = { windowsHide: true, ...options };
+				process = spawn(command, args || [], spawnOptions);
+				const onPreSpawnError = (e: unknown) => {
 					const err = e as any;
 					if (err.code === 'EPERM' && times > 0) {
 						setTimeout(() => {
 							trySpawn(times - 1);
-						}, 0);
+						}, 50 * (4 - times));
 						return;
 					}
 					if (err.code === 'ENOENT') {
@@ -61,7 +55,16 @@ export function spawnInvoker(command: string, args: ReadonlyArray<string> | unde
 					} else {
 						finishReject(ErrorType.DEAD);
 					}
+				};
+				process.once('spawn', () => {
+					process.removeListener('error', onPreSpawnError);
+					if (process.killed) {
+						finishReject(ErrorType.DEAD);
+					} else {
+						finishResolve(process);
+					}
 				});
+				process.once('error', onPreSpawnError);
 			} catch (e: any) {
 				if (e.code === 'EACCES' || e.code === 'EISDIR' || e.code === 'ENOEXEC') {
 					finishReject(ErrorType.NON_EXECUTABLE);
@@ -71,7 +74,7 @@ export function spawnInvoker(command: string, args: ReadonlyArray<string> | unde
 					} else {
 						setTimeout(() => {
 							trySpawn(times - 1);
-						}, 0);
+						}, 50 * (4 - times));
 					}
 				} else {
 					finishReject(ErrorType.DEAD);

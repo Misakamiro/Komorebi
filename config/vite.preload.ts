@@ -10,7 +10,7 @@ export default defineConfig({
 		outDir: '../app/preload',
 		emptyOutDir: true,
 		minify: process.env./* from mode option */NODE_ENV === 'production' || false,
-		sourcemap: true,
+		sourcemap: process.env.NODE_ENV === 'development',
 		lib: {
 			entry: '../src/preload/index.js',
 			formats: ['cjs'],
@@ -28,7 +28,7 @@ export default defineConfig({
 	resolve: {
 		extensions: ['.ts', '.js'],
 		alias: {
-			'@common': path.resolve('src/common'),
+			'@common': path.resolve(__dirname, '../src/common'),
 		},
 	},
 	define: {

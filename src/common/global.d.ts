@@ -2,4 +2,5 @@
 declare const buildInfo: {
     gitCommit: string;
     isDev: boolean;
+    version?: string;
 } | undefined;

@@ -168,8 +168,12 @@ const handleDrop = (event: DragEvent) => {
 	draggingStatus.value = undefined;
 	appStore.showDragFilesOverlay = false;
 	if (event.dataTransfer?.files?.length) {
-		const rawPaths = [...event.dataTransfer.files].map((file) => file.path).filter(Boolean);
-		addDroppedPaths(rawPaths);
+		const rawPaths = [...event.dataTransfer.files].map((file) => (file as any).path).filter(Boolean);
+		if (rawPaths.length) {
+			addDroppedPaths(rawPaths);
+		} else {
+			appStore.addTasks(event.dataTransfer.files, 'multiTask');
+		}
 	} else if (event.dataTransfer?.items) {
 		const text = event.dataTransfer?.getData('text/plain');
 		const rawPaths = text.replaceAll('\r\n', '\n').split('\n').map((line) => line.trim()).filter(Boolean);

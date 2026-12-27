@@ -9,10 +9,11 @@ import nodeBridge from '@renderer/bridges/nodeBridge';
 import Popup from '@renderer/components/Popup/Popup';
 
 const appStore = useAppStore();
-const selectedTasks = computed(() => appStore.selectedTask.size === 0
-	? { task: undefined, count: 0 }
-	: { task: appStore.currentServer.data.tasks[[...appStore.selectedTask][0]], count: appStore.selectedTask.size }
-);
+const selectedTasks = computed(() => {
+	const targetId = appStore.showTaskInfo?.[0] ?? [...appStore.selectedTask][0];
+	const task = targetId !== undefined ? appStore.currentServer?.data.tasks[targetId] : undefined;
+	return task ? { task, count: Math.max(1, appStore.selectedTask.size) } : { task: undefined, count: 0 };
+});
 
 const centerDraggerPos = ref(50);
 
@@ -22,21 +23,21 @@ const openFile = (task: Task, filePath: string, outputIndex?: number) => {
 		if (entity.ip === 'localhost') {
 			nodeBridge.openFile(filePath);
 		} else {
-			const newFileBaseName = getOutputFileBaseName(task.after.outputs[outputIndex].mux, task.taskName);
+			const output = task.after?.outputs?.[outputIndex ?? 0];
+			const newFileBaseName = output?.mux ? getOutputFileBaseName(output.mux, task.taskName) : filePath;
 			const url = `http://${entity.ip}:${entity.port}/download/${filePath}`;
 			if (nodeBridge.env === 'electron') {
 				let fileTime = undefined;
-				const output = task.after.outputs[outputIndex];
-				const mux = output.mux;
-				if (mux.keepFileTime) {
-					let { accessTime, createTime, modifyTime, ok } = getOutputFileTime(task, outputIndex);
+				if (output?.mux?.keepFileTime) {
+					let { accessTime, createTime, modifyTime } = getOutputFileTime(task, outputIndex ?? 0);
 					fileTime = { accessTime, createTime, modifyTime };
 				}
 				nodeBridge.ipcRenderer?.send('downloadFile', { url, sessionId: entity.sessionId, finalFileBaseName: newFileBaseName, fileTime });
 				appStore.downloadMap.set(url, appStore.currentServer.data.id);
 			} else {
 				const elem = document.createElement('a');
-				elem.href = `${url}?fileBaseName=${newFileBaseName}`;	// 目前只对浏览器环境添加此参数控制响应的 header。electron 环境会涉及 encodeURI 的操作，因此较方便的做法是分开处理
+				const safeUrl = `http://${entity.ip}:${entity.port}/download/${encodeURIComponent(filePath)}`;
+				elem.href = `${safeUrl}?fileBaseName=${encodeURIComponent(newFileBaseName)}`;
 				elem.click();
 			}
 		}
@@ -165,7 +166,7 @@ const handleCenterDraggerDragStart = (event: MouseEvent | TouchEvent) => {
 										<td>声道</td>
 										<td>{{ stream.channel }}</td>
 									</tr>
-									<tr v-for="[key, value] in Object.entries(stream.metadata)">
+									<tr v-for="[key, value] in Object.entries(stream.metadata || {})">
 										<td>{{ key }}</td>
 										<td>{{ value }}</td>
 									</tr>
@@ -192,7 +193,7 @@ const handleCenterDraggerDragStart = (event: MouseEvent | TouchEvent) => {
 										<td>止时</td>
 										<td>{{ chapter.end }}</td>
 									</tr>
-									<tr v-for="[key, value] in Object.entries(chapter.metadata)">
+									<tr v-for="[key, value] in Object.entries(chapter.metadata || {})">
 										<td>{{ key }}</td>
 										<td>{{ value }}</td>
 									</tr>

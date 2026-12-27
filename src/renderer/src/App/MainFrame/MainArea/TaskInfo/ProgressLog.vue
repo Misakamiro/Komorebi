@@ -9,11 +9,12 @@ import RadioList, { Props as RadioListProps } from '@renderer/components/RadioLi
 type ChartType = 'progress' | 'size' | 'bitrate' | 'speed';
 
 const appStore = useAppStore();
-const selectedTasks = computed(() => appStore.selectedTask.size === 0
-	? { task: undefined, count: 0 }
-	: { task: appStore.currentServer.data.tasks[[...appStore.selectedTask][0]], count: appStore.selectedTask.size }
-);
-const chartType = computed(() => (appStore.showTaskInfo[2] ?? 'progress') as ChartType);
+const selectedTasks = computed(() => {
+	const targetId = appStore.showTaskInfo?.[0] ?? [...appStore.selectedTask][0];
+	const task = targetId !== undefined ? appStore.currentServer?.data.tasks[targetId] : undefined;
+	return task ? { task, count: Math.max(1, appStore.selectedTask.size) } : { task: undefined, count: 0 };
+});
+const chartType = computed(() => (appStore.showTaskInfo?.[2] ?? 'progress') as ChartType);
 
 const canvasRef = ref<HTMLCanvasElement>();
 
@@ -48,11 +49,11 @@ const selectionList = computed(() => {
 });
 /** [转码时间, 媒体时间, 尺寸] */
 const dedupProgressLogSize = computed(() => {
-	const progressLog = selectedTasks.value.task.progressLog;
-	if (!progressLog.size.length) {
+	const progressLog = selectedTasks.value.task?.progressLog;
+	if (!progressLog?.size?.length || !progressLog?.time?.length) {
 		return [];
 	}
-	const ret: [number, number, number][] = [[progressLog.size[0][0], progressLog.time[0][1], progressLog.size[0][1]]];
+	const ret: [number, number, number][] = [[progressLog.size[0][0], progressLog.time[0]?.[1] ?? 0, progressLog.size[0][1]]];
 	let lastSize = progressLog.size[0][1];
 	for (let i = 1; i < progressLog.size.length; i++) {
 		const nextTime = progressLog.time[i]?.[1];
@@ -93,7 +94,7 @@ const bitrateGraphData = computed(() => {
 /** y 为 / progressLog.time[][0] 两点之间的 diff（转码这么多花费了多少实际时间，倒数就是速度），x 为 progressLog.time[][1] 两点的中间值 */
 const speedGraphData = computed(() => {
 	const data: [number, number][] = [];
-	const logTime = selectedTasks.value.task.progressLog.time;
+	const logTime = selectedTasks.value.task?.progressLog?.time || [];
 	let maxYDiff = 0;
 	for (let i = 1; i < logTime.length; i++) {
 		const xDiff = logTime[i][1] - logTime[i - 1][1];	// 两记录点之间的媒体时间差
@@ -119,7 +120,7 @@ const graphSizeFilter = (kB: number) => {
 		return '-';
 	}
 	const B = kB * 1000;
-	if (window.frontendSettings.useIEC) {
+	if (appStore.frontendSettings.useIEC) {
 		if (B >= 10 * 1024 ** 3) {
 			return (B / 1024 ** 3).toFixed(1) + ' GiB';
 		} else if (B >= 1024 ** 3) {
@@ -150,7 +151,7 @@ const beforeBitrateFilter = (kbps: number) => {
 		return '读取中';
 	} else {
 		const bps = kbps * 1000;
-		if (window.frontendSettings.useIEC) {
+		if (appStore.frontendSettings.useIEC) {
 			if (bps >= 10 * 1024 ** 2) {
 				return (bps / 1024 ** 2).toFixed(1) + ' Mibps';
 			} else {
@@ -169,7 +170,7 @@ const transferrateFilter = (Bps: number) => {
 	if (!Number.isFinite(Bps) || Bps < 0) {
 		return '-';
 	}
-	if (window.frontendSettings.useIEC) {
+	if (appStore.frontendSettings.useIEC) {
 		if (Bps >= 10 * 1024 ** 2) {
 			return (Bps / 1024 ** 2).toFixed(1) + ' MiBps';
 		} else {
@@ -442,52 +443,73 @@ const updateSize = () => {
 	render();
 };
 
+let isUnmounted = false;
+const syncRefreshTimer = () => {
+	const isRunning = selectedTasks.value.task?.status === TaskStatus.running;
+	if (isRunning && !refreshTimer && !isUnmounted) {
+		refreshTimer = setInterval(render, 50) as any;
+	} else if (!isRunning && refreshTimer) {
+		clearInterval(refreshTimer);
+		refreshTimer = 0;
+	}
+};
+
+watch(
+	() => [
+		selectedTasks.value.task?.status,
+		selectedTasks.value.task?.progressLog?.time?.length,
+		chartType.value,
+		isDark.value,
+		appStore.frontendSettings.useIEC,
+	],
+	() => {
+		syncRefreshTimer();
+		if (!isUnmounted && canvasRef.value) {
+			render();
+		}
+	},
+);
+
 onMounted(async () => {
-	// 如果打开弹窗时已经有足够数据，那么马上算一下预计转码耗时，否则保持 10s、1000B 的初始大小
+	isUnmounted = false;
 	if (selectedTasks.value.task?.progressLog.frame.length >= 5 && selectedTasks.value.task?.progressLog.size.length >= 2) {
 		const latestMaxTimeSize = getEstimatedMaxTimeSize();
 		totalTime_smooth.value = latestMaxTimeSize.time;
 		totalSize_smooth.value = latestMaxTimeSize.size;
 	}
 
-	// 窗口大小变化监听
 	await nextTick();
+	if (isUnmounted) {
+		return;
+	}
 	updateSize();
-	if (canvasRef.value) {
+	if (canvasRef.value?.parentElement) {
 		resizeObserver = new ResizeObserver(() => updateSize());
 		resizeObserver.observe(canvasRef.value.parentElement);
 	}
-	// resizeListener.value = () => {
-	// 	const bounding = canvasRef.value.parentElement.getBoundingClientRect();
-	// 	canvasRef.value.width = bounding.width * window.devicePixelRatio;
-	// 	canvasRef.value.height = bounding.height * window.devicePixelRatio;
-	// 	canvasRef.value.getContext('2d').scale(window.devicePixelRatio, window.devicePixelRatio);
-	// };
-	// window.addEventListener('resize', resizeListener.value);
-	// resizeListener.value(null);
-
-	// 刷新
-	refreshTimer = setInterval(render, 50) as any;
+	syncRefreshTimer();
 });
 
 onBeforeUnmount(() => {
-	clearInterval(refreshTimer);
-	// window.removeEventListener('resize', resizeListener.value);
-	if (resizeObserver && canvasRef.value) {
-		resizeObserver.unobserve(canvasRef.value.parentElement);
+	isUnmounted = true;
+	if (refreshTimer) {
+		clearInterval(refreshTimer);
+		refreshTimer = 0;
 	}
-})
+	resizeObserver?.disconnect();
+	resizeObserver = undefined;
+});
 
 </script>
 
 <template>
 	<div class="ffmpegLog">
-		<div class="title">{{ selectedTasks.count === 0 ? '您未选择任务' : selectedTasks.task.taskName }}</div>
+		<div class="title">{{ !selectedTasks.task ? '您未选择任务' : selectedTasks.task.taskName }}</div>
 		<div class="container">
 			<div class="canvasContainer">
 				<canvas ref="canvasRef" />
 			</div>
-			<RadioList class="radioList" :list="selectionList" :value="chartType" @change="(value: any) => appStore.showTaskInfo[2] = value" />
+			<RadioList class="radioList" :list="selectionList" :value="chartType" @change="(value: any) => { if (appStore.showTaskInfo) appStore.showTaskInfo[2] = value; }" />
 		</div>
 	</div>
 </template>

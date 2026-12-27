@@ -27,7 +27,7 @@ export function durationValidator(value: string) {
 }
 
 export function numberValidator(value: string) {
-	return value.match(/^-?\d+(.\d+)?$/) ? undefined : INVALID_TEXT;
+	return value.match(/^-?\d+(\.\d+)?$/) ? undefined : INVALID_TEXT;
 }
 numberValidator.integer = function(value: string) {
 	return value.match(/^-?\d+$/) ? undefined : INVALID_TEXT;
@@ -37,7 +37,7 @@ numberValidator.integerEmptyable = function(value: string) {
 }
 
 export function framerateValidator(value: string) {
-	return value == '' || value.match(/^\d+(.\d+)?i?$/) || value === '不改变' ? undefined : INVALID_TEXT;
+	return value == '' || value.match(/^\d+(\.\d+)?i?$/) || value === '不改变' ? undefined : INVALID_TEXT;
 }
 
 export function durationFixer(value: string) {

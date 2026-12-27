@@ -5,6 +5,7 @@
 // const scanf = utils.scanf;
 import { spawn, ChildProcess } from 'child_process';
 import EventEmitter from 'events';
+import { StringDecoder } from 'string_decoder';
 import { ChapterInfo, EncoderDetail, InputInfo, StreamInfo, Frame } from '@common/types';
 import i11n from '@common/i11n/i11n';
 import { spawnInvoker } from '@common/spawnInvoker';
@@ -262,6 +263,9 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 	private paused: boolean = false;
 	private sm: any = 0; // 状态机状态码，详见下方说明
 	private requireStop = false; // 如果请求提前停止，那就不触发 finished 事件
+	private isClosed = false;
+	private stopRequested: 'none' | 'soft' | 'force' = 'none';
+	private pauseRequested = false;
 	public messages: FFmpegMessage[] = [];
 	private encoderDetail: EncoderDetail = { options: [] };	// 同时被 codecs 和 filters 使用
 	private codecsResult: CodecsResult = { videoCodecs: [], audioCodecs: [] };
@@ -273,8 +277,22 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 	private inputsInfo: InputInfo[] = [];
 
 	private stdoutBuffer: string = '';
+	private stdoutDecoder = new StringDecoder('utf8');
+	private stderrDecoder = new StringDecoder('utf8');
 	private lastShowInfoStatusAt = 0;
 	private sawVideoFinish = false;
+
+	private pushMessage(msg: FFmpegMessage): void {
+		if (this.messages.length >= 500) {
+			const idx = this.messages.findIndex((item) => item.type !== 'error');
+			if (idx >= 0) {
+				this.messages.splice(idx, 1);
+			} else {
+				this.messages.shift();
+			}
+		}
+		this.messages.push(msg);
+	}
 
 	/**
 	 * @param mode 0: 直接执行 ffmpeg　1: 检测 ffmpeg 版本　２：多媒体文件信息读取
@@ -286,19 +304,26 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 		log.dev('启动 ffmpeg', (params || []).join(', '));
 		spawnInvoker(path, params, {
 			detached: false,
-			// shell: mode == 1 ? true : false,	// 使用命令行以获得“'ffmpeg' 不是内部或外部命令，也不是可运行的程序”这样的提示
 			shell: false,
-			// encoding: 'utf8',
+			windowsHide: true,
 		})
 			.then((_process) => {
 				log.dev(`ffmpeg 进程启动，pid：${_process.pid}`);
 				this.process = _process;
 				this.mountSpawnEvents();
+				if (this.stopRequested === 'force') {
+					this.forceKill(() => {});
+				} else if (this.stopRequested === 'soft') {
+					this.exit(() => {});
+				} else if (this.pauseRequested) {
+					void this.pause().catch(() => {});
+				}
 			})
 			.catch((reason) => {
 				log.error(`ffmpeg 启动失败：${reason}`);
+				this.isClosed = true;
 				this.runningResult = 'failed';
-				this.messages.push({ stage: 'preparingDemuxer', message: `ffmpeg 启动失败：${reason}`, type: 'error' });
+				this.pushMessage({ stage: 'preparingDemuxer', message: `ffmpeg 启动失败：${reason}`, type: 'error' });
 				if (mode === 1) {
 					this.emit('version', {});
 				}
@@ -306,14 +331,19 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 			});
 	}
 	mountSpawnEvents(): void {
-		this.process!.stdout!.on('data', (data) => {
-			this.stdoutProcessing(data);
+		this.process!.stdout!.on('data', (data: Buffer | string) => {
+			this.stdoutProcessing(typeof data === 'string' ? data : this.stdoutDecoder.write(data));
 		});
-		this.process!.stderr!.on('data', (data) => {
-			this.stdoutProcessing(data);
+		this.process!.stderr!.on('data', (data: Buffer | string) => {
+			this.stdoutProcessing(typeof data === 'string' ? data : this.stderrDecoder.write(data));
 		});
 		this.process!.on('close', (code) => {
+			const tailOut = this.stdoutDecoder.end();
+			const tailErr = this.stderrDecoder.end();
+			if (tailOut) this.stdoutBuffer += tailOut;
+			if (tailErr) this.stdoutBuffer += tailErr;
 			this.flushStdoutBuffer();
+			this.isClosed = true;
 			if (this.sawVideoFinish && !this.requireStop && !this.messages.find((message) => message.type === 'error') && this.runningResult !== 'failed') {
 				this.runningResult = 'success';
 			}
@@ -329,8 +359,13 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 			}
 		});
 	}
-	stdoutProcessing(data: string): void {
-		this.stdoutBuffer += data.toString();
+	stdoutProcessing(data: string | Buffer): void {
+		const chunk = typeof data === 'string' ? data : data.toString('utf8');
+		if (!chunk) return;
+		this.stdoutBuffer += chunk;
+		if (this.stdoutBuffer.length > 65536 && !this.stdoutBuffer.includes('\n') && !this.stdoutBuffer.includes('\r')) {
+			this.stdoutBuffer = this.stdoutBuffer.slice(-65536);
+		}
 		this.dataProcessing();
 	}
 	private flushStdoutBuffer(): void {
@@ -493,8 +528,6 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 					}
 				}
 				this.inputsInfo.push(readingInputInfo);
-			} else {
-				debugger;	// 不应出现
 			}
 			this.readingInputsInfoBuffer.splice(0, Number.MAX_SAFE_INTEGER);
 		}
@@ -628,25 +661,26 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 			}
 
 			if (match && this.messages.length === beforeMessagesLength) {
-				this.messages.push({ stage, sender, message: thisLine, type: 'normal' });
+				this.pushMessage({ stage, sender, message: thisLine, type: 'normal' });
 			}
 		}
 
-		while (true) {
+		let scanOffset = 0;
+		const bufLen = this.stdoutBuffer.length;
+		while (scanOffset < bufLen) {
 			suppressDataLine = false;
-			const newlinePos = this.stdoutBuffer.indexOf('\n');
-			const carriageReturnPos = this.stdoutBuffer.indexOf('\r');
+			const newlinePos = this.stdoutBuffer.indexOf('\n', scanOffset);
+			const carriageReturnPos = this.stdoutBuffer.indexOf('\r', scanOffset);
 			const newLinePos = newlinePos < 0
 				? carriageReturnPos
 				: carriageReturnPos < 0
 					? newlinePos
 					: Math.min(newlinePos, carriageReturnPos);
 			if (newLinePos < 0) {
-				// 一行没接收完
-				return;
+				break;
 			}
-			const thisLine = this.stdoutBuffer.slice(0, newLinePos);
-			this.stdoutBuffer = this.stdoutBuffer.slice(newLinePos + 1);
+			const thisLine = this.stdoutBuffer.slice(scanOffset, newLinePos);
+			scanOffset = newLinePos + 1;
 			if (!thisLine) {
 				continue;
 			}
@@ -694,12 +728,12 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 		switch (this.sm) {
 			case 0:
 				if (false) {
-				} else if (thisLine.includes('frame=') || thisLine.includes('size=')) {	// status
+				} else if (/^(?:frame=\s*\d+|size=\s*\d|Lsize=\s*\d)/.test(thisLine)) {	// status
 					this.emit('status', parseProgressStatus(thisLine));
-				} else if (thisLine.includes('Input #')) {	// metadata：获得媒体信息
+				} else if (/^Input #\d+,/.test(thisLine)) {	// metadata：获得媒体信息
 					this.readingInputsInfoBuffer.push(thisLine);
 					this.sm = 'inputInfoPrinting';	// 暂存当前行，转入 inputInfoPrinting，等待下一个 Input 或 StreamMapping 到达之后将所有暂存用于输入信息识别
-				} else if (thisLine.includes('video:')) {	// finish
+				} else if (/^(?:\[out#[^\]]+\]\s*)?video:\s*\d+/i.test(thisLine)) {	// finish
 					this.sawVideoFinish = true;
 				} else if (thisLine.includes(`'ffmpeg'`)) {	// version（Windows）：'ffmpeg' 不是内部或外部命令，也不是可运行的程序
 					this.emit('version', {});
@@ -746,7 +780,7 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 				// 只要当前还在输出 Input 信息，那就不断暂存当前行，直到遇到下一个 Input 或 streamMapping 时开始解析
 				if (thisLine.startsWith('  ')) {
 					this.readingInputsInfoBuffer.push(thisLine);
-				} else if (thisLine.startsWith('Input #')) {
+				} else if (/^Input #\d+,/.test(thisLine)) {
 					parseInputInfo();
 					this.readingInputsInfoBuffer = [thisLine];
 				} else if (
@@ -756,15 +790,15 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 					thisLine.includes('Output file #')
 				) {
 					parseInputInfo();
-					// if (this.input.vcodec == undefined && this.input.abitrate) {
-					// 	this.input.abitrate = this.input.bitrate;
-					// }
-					// if (this.input.acodec == undefined && this.input.vbitrate) {
-					// 	this.input.vbitrate = this.input.bitrate;
-					// }
-					// this.emit('metadata', { content: this.input });
 					this.emit('metadata', { content: this.inputsInfo });
 					this.sm = 0;
+				} else {
+					parseInputInfo();
+					if (this.inputsInfo.length) {
+						this.emit('metadata', { content: this.inputsInfo });
+					}
+					this.sm = 0;
+					parseOtherMessage(thisLine, 'transcoding');
 				}
 				break;
 			case 'codecs':
@@ -895,20 +929,37 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 				this.emit('data', { content: thisLine });
 			}
 		}
+		if (scanOffset > 0) {
+			this.stdoutBuffer = this.stdoutBuffer.slice(scanOffset);
+		}
 	}
 	kill(callback: () => void): void {
 		let done = false;
+		let safetyTimer: ReturnType<typeof setTimeout> | null = null;
 		const finish = () => {
 			if (done) return;
 			done = true;
+			if (safetyTimer) {
+				clearTimeout(safetyTimer);
+				safetyTimer = null;
+			}
+			this.removeListener('closed', finish);
 			callback();
 		};
-		const currentProcess = this.process;
-		if (!currentProcess) {
+		this.requireStop = true;
+		this.stopRequested = 'force';
+		if (this.isClosed) {
 			finish();
 			return;
 		}
+		const currentProcess = this.process;
+		if (!currentProcess) {
+			this.once('closed', finish);
+			safetyTimer = setTimeout(finish, 3000);
+			return;
+		}
 		this.once('closed', finish);
+		safetyTimer = setTimeout(finish, 3000);
 		try {
 			currentProcess.kill();
 		} catch (error) {
@@ -918,18 +969,34 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 	}
 	forceKill(callback: () => void): void {
 		let done = false;
+		let safetyTimer: ReturnType<typeof setTimeout> | null = null;
 		const finish = () => {
 			if (done) return;
 			done = true;
+			if (safetyTimer) {
+				clearTimeout(safetyTimer);
+				safetyTimer = null;
+			}
+			this.removeListener('closed', finish);
 			callback();
 		};
-		const currentProcess = this.process;
-		if (!currentProcess) {
+		this.requireStop = true;
+		this.stopRequested = 'force';
+		if (this.isClosed) {
 			finish();
 			return;
 		}
-		this.requireStop = true;
+		const currentProcess = this.process;
+		if (!currentProcess) {
+			this.once('closed', finish);
+			safetyTimer = setTimeout(finish, 3000);
+			return;
+		}
 		this.once('closed', finish);
+		safetyTimer = setTimeout(() => {
+			try { currentProcess.kill('SIGKILL'); } catch {}
+			finish();
+		}, 3000);
 		const pid = currentProcess.pid;
 		if (!pid) {
 			finish();
@@ -938,44 +1005,77 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 		switch (process.platform) {
 			case 'win32':
 				try {
-					spawn('taskkill', ['/F', '/PID', pid + ''], {
+					const killer = spawn('taskkill', ['/F', '/PID', String(pid)], {
 						detached: false,
 						shell: false,
+						windowsHide: true,
+					});
+					killer.on('error', (error) => {
+						log.warn(`ffmpeg taskkill error: ${error}`);
+						try { currentProcess.kill('SIGKILL'); } catch {}
+						finish();
 					});
 				} catch (error) {
 					log.warn(`ffmpeg force kill failed: ${error}`);
+					try { currentProcess.kill('SIGKILL'); } catch {}
 					finish();
 				}
 				break;
 			case 'linux':
 			case 'darwin':
 				try {
-					spawn('kill', ['-KILL', pid + ''], {
+					const killer = spawn('kill', ['-KILL', String(pid)], {
 						detached: false,
 						shell: false,
 					});
+					killer.on('error', (error) => {
+						log.warn(`ffmpeg kill -KILL error: ${error}`);
+						try { currentProcess.kill('SIGKILL'); } catch {}
+						finish();
+					});
 				} catch (error) {
 					log.warn(`ffmpeg force kill failed: ${error}`);
+					try { currentProcess.kill('SIGKILL'); } catch {}
 					finish();
 				}
 				break;
 			default:
+				try { currentProcess.kill('SIGKILL'); } catch {}
 		}
 	}
 	exit(callback: () => void): void {
 		let done = false;
+		let escalateTimer: ReturnType<typeof setTimeout> | null = null;
 		const finish = () => {
 			if (done) return;
 			done = true;
+			if (escalateTimer) {
+				clearTimeout(escalateTimer);
+				escalateTimer = null;
+			}
+			this.removeListener('closed', finish);
 			callback();
 		};
-		const currentProcess = this.process;
-		if (!currentProcess) {
+		this.requireStop = true;
+		if (this.stopRequested !== 'force') {
+			this.stopRequested = 'soft';
+		}
+		if (this.isClosed) {
 			finish();
 			return;
 		}
-		this.requireStop = true;
+		const currentProcess = this.process;
+		if (!currentProcess) {
+			this.once('closed', finish);
+			escalateTimer = setTimeout(() => this.forceKill(finish), 5000);
+			return;
+		}
 		this.once('closed', finish);
+		escalateTimer = setTimeout(() => {
+			if (!done) {
+				this.forceKill(finish);
+			}
+		}, 5000);
 		const sendQuit = () => {
 			try {
 				if (currentProcess.stdin?.writable) {
@@ -995,6 +1095,7 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 		if (this.paused) {
 			const pid = currentProcess.pid;
 			this.paused = false;
+			this.pauseRequested = false;
 			if (process.platform === 'win32' && pid) {
 				osBridge.pauseNresumeProcess(false, pid)
 					.catch((error) => {
@@ -1003,45 +1104,16 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 					.finally(sendQuit);
 				return;
 			}
-			try {
-				this.resume();
-			} catch (error) {
-				log.warn(`ffmpeg resume before exit failed: ${error}`);
-			}
+			void this.resume().catch(() => {}).finally(sendQuit);
+			return;
 		}
 		sendQuit();
 	}
-	pause(): void {
-		if (!this.process || this.paused) {
+	async pause(): Promise<void> {
+		if (this.isClosed || this.paused) {
 			return;
 		}
-		const pid = this.process.pid;
-		if (!pid) {
-			throw new Error('ffmpeg process pid missing');
-		}
-		switch (process.platform) {
-			case 'win32':
-				osBridge.pauseNresumeProcess(true, pid).catch((error) => {
-					log.warn(`ffmpeg pause failed for pid ${pid}: ${error}`);
-				});
-				break;
-			case 'linux':
-			case 'darwin':
-				try {
-					spawn('kill', ['-STOP', pid + ''], {
-						detached: false,
-						shell: false,
-					});
-				} catch (error) {
-					log.warn(`ffmpeg pause failed for pid ${pid}: ${error}`);
-					throw error;
-				}
-				break;
-			default:
-		}
-		this.paused = true;
-	}
-	resume(): void {
+		this.pauseRequested = true;
 		if (!this.process) {
 			return;
 		}
@@ -1051,21 +1123,46 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 		}
 		switch (process.platform) {
 			case 'win32':
-				osBridge.pauseNresumeProcess(false, pid).catch((error) => {
-					log.warn(`ffmpeg resume failed for pid ${pid}: ${error}`);
-				});
+				await osBridge.pauseNresumeProcess(true, pid);
 				break;
 			case 'linux':
 			case 'darwin':
-				try {
-					spawn('kill', ['-CONT', pid + ''], {
+				await new Promise<void>((resolve, reject) => {
+					const proc = spawn('kill', ['-STOP', String(pid)], {
 						detached: false,
 						shell: false,
 					});
-				} catch (error) {
-					log.warn(`ffmpeg resume failed for pid ${pid}: ${error}`);
-					throw error;
-				}
+					proc.on('error', reject);
+					proc.on('close', (code) => code === 0 ? resolve() : reject(new Error(`kill -STOP exited ${code}`)));
+				});
+				break;
+			default:
+		}
+		this.paused = true;
+	}
+	async resume(): Promise<void> {
+		this.pauseRequested = false;
+		if (this.isClosed || !this.paused || !this.process) {
+			return;
+		}
+		const pid = this.process.pid;
+		if (!pid) {
+			throw new Error('ffmpeg process pid missing');
+		}
+		switch (process.platform) {
+			case 'win32':
+				await osBridge.pauseNresumeProcess(false, pid);
+				break;
+			case 'linux':
+			case 'darwin':
+				await new Promise<void>((resolve, reject) => {
+					const proc = spawn('kill', ['-CONT', String(pid)], {
+						detached: false,
+						shell: false,
+					});
+					proc.on('error', reject);
+					proc.on('close', (code) => code === 0 ? resolve() : reject(new Error(`kill -CONT exited ${code}`)));
+				});
 				break;
 			default:
 		}

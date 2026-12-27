@@ -1,18 +1,19 @@
 import ChildProcess, { spawnSync } from 'child_process';
+import fs from 'fs';
 import path from 'path';
 import util from 'util';
-import { createServer, build } from 'vite';
+import { build } from 'vite';
 
 const execPromise = util.promisify(ChildProcess.exec);
+const pkgJSON = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
 
 const backendConfig = path.resolve('config/vite.backend.ts');
-// const backendConfig = path.join(__dirname, '../config/vite.backend.ts');
-// const backendConfig = require(path.join(__dirname, '../config/vite.backend.ts'));
 const pkgCli = path.resolve('node_modules/pkg/lib-es5/bin.js');
 
 // 颜色信息可参考 https://misc.flogisoft.com/bash/tip_colors_and_formatting
 function wrapColor(color, msg) {
-	const colorString = [49, 41, 42, 43, 46, 104][['default', 'red', 'green', 'yellow', 'cyan', 'light blue'].indexOf(color) || 0];
+	const colorIdx = ['default', 'red', 'green', 'yellow', 'cyan', 'light blue'].indexOf(color);
+	const colorString = [49, 41, 42, 43, 46, 104][colorIdx >= 0 ? colorIdx : 0];
     return `\x1b[${colorString};97m ${msg} \x1b[49;39m`;
 }
 
@@ -36,12 +37,13 @@ async function emptyableExec(command, options, failValue = undefined) {
  */
 async function injectProcessEnv() {
 	const gitStatusS = await emptyableExec('git status -s', undefined, null);
-	const gitCommit1 = await emptyableExec('git show -s --format=%h', undefined, 'nogit000');
+	const gitCommit1 = (await emptyableExec('git show -s --format=%h', undefined, 'nogit000') || 'nogit000').trim();
 	const gitCommitInfo = `${gitStatusS ? '*' : ''}${gitCommit1.slice(0, 7)}`;
 	process.env.buildInfo = JSON.stringify({
 		gitCommit: gitCommitInfo,
 		isDev: process.env.NODE_ENV === 'development',
-	});	
+		version: pkgJSON.version,
+	});
 	console.log(wrapColor('cyan', '注入环境变量信息'), process.env.buildInfo);
 }
 

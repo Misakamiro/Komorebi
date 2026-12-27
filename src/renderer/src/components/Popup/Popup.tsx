@@ -49,9 +49,10 @@ const Popup = function (options: PopupOptions) {
 }
 
 function handleOnWillClose(id: number, isUserInteraction?: boolean) {
-	let index = instances.findIndex((item) => {
-		return item.id === id;
-	});
+	let index = instances.findIndex((item) => item.id === id);
+	if (index < 0) {
+		return;
+	}
 	instances.splice(index, 1);
 	setTimeout(() => {
 		reCalcVerticalOffset();
@@ -61,10 +62,14 @@ function handleOnWillClose(id: number, isUserInteraction?: boolean) {
 function reCalcVerticalOffset() {
 	for (let i = 0, totalHeight = 0; i < instances.length; i++) {
 		let instance = instances[i];
+		if (!instance?.vnode?.component) {
+			continue;
+		}
 		instance.vnode.component.props.index = i;
 		instance.vnode.component.props.verticalOffset = totalHeight;
-		totalHeight += instances[i].DOM.firstElementChild.clientHeight + 16;
-	}		
+		const childHeight = instance.DOM.firstElementChild?.clientHeight ?? 0;
+		totalHeight += childHeight + 16;
+	}
 }
 
 export default Popup;

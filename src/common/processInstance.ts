@@ -158,8 +158,14 @@ class ProcessInstance extends (EventEmitter as new () => TypedEventEmitter<Proce
 			}
 		});
 		this.process!.on('close', (code) => {
+			if (this.options.stdoutParser === 'line' && this.stringBuffer.length) {
+				this.emit('data', { content: this.stringBuffer.replace(/\r$/, '') });
+				this.stringBuffer = '';
+			}
 			this.emit('closed', { code });
-			if (code) {
+			if (code === 0) {
+				this.emit('finished');
+			} else if (code) {
 				this.emit('escaped', { code });
 			}
 			this.reset();
@@ -169,7 +175,7 @@ class ProcessInstance extends (EventEmitter as new () => TypedEventEmitter<Proce
 	/**
 	 * 将 stdout/stderr 推入缓存中作进一步处理
 	 */
-	private stdoutProcessing(data: string) {
+	private stdoutProcessing(data: string | Buffer) {
 		this.stringBuffer += data.toString();
 		this.dataProcessing();
 	}
@@ -180,61 +186,73 @@ class ProcessInstance extends (EventEmitter as new () => TypedEventEmitter<Proce
 	 */
 	private dataProcessing() {
 		if (this.options.stdoutParser === 'line') {
-			const newLinePos = this.stringBuffer.indexOf('\n') >= 0 ? this.stringBuffer.indexOf('\n') : this.stringBuffer.indexOf(`\r`);
-			if (newLinePos < 0) {
-				// 一行没接收完，等待后续数据
-				return;
+			let start = 0;
+			while (start < this.stringBuffer.length) {
+				const lfPos = this.stringBuffer.indexOf('\n', start);
+				const crPos = this.stringBuffer.indexOf('\r', start);
+				let newLinePos = -1;
+				if (lfPos >= 0 && crPos >= 0) {
+					newLinePos = Math.min(lfPos, crPos);
+				} else {
+					newLinePos = lfPos >= 0 ? lfPos : crPos;
+				}
+				if (newLinePos < 0) {
+					break;
+				}
+				const thisLine = this.stringBuffer.slice(start, newLinePos);
+				this.emit('data', { content: thisLine });
+				start = (this.stringBuffer[newLinePos] === '\r' && this.stringBuffer[newLinePos + 1] === '\n')
+					? newLinePos + 2
+					: newLinePos + 1;
 			}
-			// 获得一行数据
-			const thisLine = this.stringBuffer.slice(0, newLinePos);
-			this.stringBuffer = this.stringBuffer.slice(newLinePos + 1);
-			// console.log(thisLine);
-			this.emit('data', { content: thisLine });
+			if (start > 0) {
+				this.stringBuffer = this.stringBuffer.slice(start);
+			}
 		} else if (this.options.stdoutParser === 'json') {
-			// 简易 json parser，仅根据括号关系分割 json，不检查语法问题
+			// 括号平衡 JSON 分割器（支持字符串转义，遇不完整片段即停止等待下次 chunk）
 			while (this.stringBuffer.length) {
-				// cycle1 的 for 循环将对 buffer 中的数据做解析，然后清空 buffer
-				// 若中途解析完成了一个 json，cycle1 将会提前结束，留下后续未解析数据在 buffer 中，此时需要依靠外层 while 继续解析
-				cycle1:
-				for (const char of this.stringBuffer) {
-					switch (char) {
-						case '{':
-						case '[':
-							// 遇到左括号，检查是否在字符串内以决定是否操作栈
-							if (this.jsonStringStack[0] !== '"') {
-								this.jsonStringStack.unshift(char);
-							}
-							this.jsonStringBuffer += char;
+				const startIdx = this.stringBuffer.search(/[\[{]/);
+				if (startIdx < 0) {
+					this.stringBuffer = '';
+					return;
+				}
+				if (startIdx > 0) {
+					this.stringBuffer = this.stringBuffer.slice(startIdx);
+				}
+				const stack: string[] = [];
+				let inString = false;
+				let escaped = false;
+				let completeEnd = -1;
+				for (let i = 0; i < this.stringBuffer.length; i++) {
+					const char = this.stringBuffer[i];
+					if (inString) {
+						if (escaped) {
+							escaped = false;
+						} else if (char === '\\') {
+							escaped = true;
+						} else if (char === '"') {
+							inString = false;
+						}
+						continue;
+					}
+					if (char === '"') {
+						inString = true;
+					} else if (char === '{' || char === '[') {
+						stack.push(char);
+					} else if (char === '}' || char === ']') {
+						stack.pop();
+						if (stack.length === 0) {
+							completeEnd = i + 1;
 							break;
-						case '"':
-							if (this.jsonStringStack[0] !== '"') {
-								this.jsonStringStack.unshift(char);
-							} else {
-								this.jsonStringStack.shift();
-							}
-							this.jsonStringBuffer += char;
-							break;
-						case ']':
-						case '}':
-							// 遇到右括号，检查是否在字符串内以决定是否操作栈
-							if (this.jsonStringStack[0] !== '"') {
-								this.jsonStringStack.shift();
-							}
-							this.jsonStringBuffer += char;
-							if (!this.jsonStringStack.length) {
-								// 获得 json 字符串数据
-								this.stringBuffer = this.stringBuffer.slice(this.jsonStringBuffer.length + 1);
-								// console.log(this.jsonStringBuffer);
-								this.emit('data', { content: this.jsonStringBuffer });
-								this.jsonStringBuffer = '';
-								break cycle1;
-							}
-							break;
-						default:
-							break;
+						}
 					}
 				}
-				this.jsonStringBuffer = '';
+				if (completeEnd < 0) {
+					return;
+				}
+				const chunk = this.stringBuffer.slice(0, completeEnd);
+				this.stringBuffer = this.stringBuffer.slice(completeEnd);
+				this.emit('data', { content: chunk });
 			}
 		}
 	}

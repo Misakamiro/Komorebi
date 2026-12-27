@@ -25,6 +25,10 @@
         "to": "NOTICE-Komorebi.md",
       },
       {
+        "from": "licenses/FFBox-LICENSE.txt",
+        "to": "licenses/FFBox-LICENSE.txt",
+      },
+      {
         "from": "config/256.ico",
         "to": "Komorebi.ico",
       },

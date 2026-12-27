@@ -128,7 +128,7 @@ export const TaskItem = defineComponent((props: Props) => {
 			return '-';
 		}
 		const bps = kbps * 1000;
-		if (window.frontendSettings.useIEC) {
+		if (appStore.frontendSettings.useIEC) {
 			if (bps >= 10 * 1024 ** 2) {
 				return (bps / 1024 ** 2).toFixed(1) + ' M';
 			} else {
@@ -155,6 +155,9 @@ export const TaskItem = defineComponent((props: Props) => {
 	};
 	const graphSpeed = computed(() => speedFilter(props.task.dashboard_smooth.speed));
 	const timeFilter = (value: number, withDecimal = true) => {
+		if (!Number.isFinite(value) || value < 0) {
+			return withDecimal ? '0.00' : '0 s';
+		}
 		let left = value;
 		let hour = Math.floor(left / 3600); left -= hour * 3600;
 		let minute = Math.floor(left / 60); left -= minute * 60;
@@ -172,15 +175,15 @@ export const TaskItem = defineComponent((props: Props) => {
 		const totalDuration = outputDuration.value;
 		if (Number.isFinite(totalDuration) && totalDuration > 0 && props.task.dashboard_smooth.speed > 0) {
 			const needTime = totalDuration / props.task.dashboard_smooth.speed;
-			const remainTime = (totalDuration - props.task.dashboard_smooth.time) / totalDuration * needTime;	// 剩余进度比例 * 全进度耗时
+			const remainTime = Math.max(0, (totalDuration - props.task.dashboard_smooth.time) / totalDuration * needTime);
 			return timeFilter(remainTime, false);
 		}
 		return '-';
 	});
-	const graphSize = computed(() => formatSize(props.task.dashboard_smooth.size * 1000, window.frontendSettings.useIEC));
-	const graphUploadRead = computed(() => formatSize(transferInfo.value.totalRead, window.frontendSettings.useIEC));
-	const graphUploadHash = computed(() => formatSize(transferInfo.value.totalHash, window.frontendSettings.useIEC));
-	const graphUploadUpload = computed(() => formatSize(transferInfo.value.totalUpload, window.frontendSettings.useIEC));
+	const graphSize = computed(() => formatSize(props.task.dashboard_smooth.size * 1000, appStore.frontendSettings.useIEC));
+	const graphUploadRead = computed(() => formatSize(transferInfo.value.totalRead, appStore.frontendSettings.useIEC));
+	const graphUploadHash = computed(() => formatSize(transferInfo.value.totalHash, appStore.frontendSettings.useIEC));
+	const graphUploadUpload = computed(() => formatSize(transferInfo.value.totalUpload, appStore.frontendSettings.useIEC));
 
 	/** 圆环 style 部分
 	 *  计算方式：(log(数值) / log(底，即每增长多少倍数为一格) + 数值为 1 时偏移多少格) / 格数
@@ -358,20 +361,25 @@ export const TaskItem = defineComponent((props: Props) => {
 	const taskNameRef = ref<HTMLDivElement>(null);
 	const paramAreaRef = ref<HTMLDivElement>(null);
 	const isFirstRender = ref(true);
-	// 监听窗口宽度变化
-	const windowWidth = ref(0);
-	const windowWidthListener = ref<() => void>(() => {
+	const windowWidth = ref(window.innerWidth);
+	let firstRenderTimer: ReturnType<typeof setTimeout> | null = null;
+	const windowWidthListener = () => {
 		windowWidth.value = window.innerWidth;
-	});
+	};
 	onMounted(() => {
-		window.addEventListener('resize', windowWidthListener.value);
-		windowWidthListener.value();
-		setTimeout(() => {
+		window.addEventListener('resize', windowWidthListener, { passive: true });
+		windowWidthListener();
+		firstRenderTimer = setTimeout(() => {
 			isFirstRender.value = false;
-		}, 33.33);	// 这个延迟小了的话一些进场效果会不生效
+			firstRenderTimer = null;
+		}, 33.33);
 	});
 	onBeforeUnmount(() => {
-		window.removeEventListener('resize', windowWidthListener.value);
+		window.removeEventListener('resize', windowWidthListener);
+		if (firstRenderTimer) {
+			clearTimeout(firstRenderTimer);
+			firstRenderTimer = null;
+		}
 	});
 
 	// #endregion
@@ -398,7 +406,8 @@ export const TaskItem = defineComponent((props: Props) => {
 				appStore.downloadMap.set(url, appStore.currentServer.data.id);
 			} else {
 				const elem = document.createElement('a');
-				elem.href = `${url}?fileBaseName=${newFileBaseName}`;	// 目前只对浏览器环境添加此参数控制响应的 header。electron 环境会涉及 encodeURI 的操作，因此较方便的做法是分开处理
+				const safeUrl = `http://${entity.ip}:${entity.port}/download/${encodeURIComponent(filePath)}`;
+				elem.href = `${safeUrl}?fileBaseName=${encodeURIComponent(newFileBaseName)}`;
 				elem.click();
 			}
 		}
@@ -461,7 +470,11 @@ export const TaskItem = defineComponent((props: Props) => {
 				{ type: 'normal' as const, icon: <span>➕</span>, label: '复制任务', value: '复制任务', onClick: () => {
 					const entity = appStore.currentServer.entity;
 					if (entity?.status === ServiceBridgeStatus.Connected) {
-						entity.taskAdd(props.task.taskName, props.task.after);
+						if (props.task.kind === 'ncm' && props.task.ncm) {
+							entity.taskAddNcm(props.task.ncm);
+						} else {
+							entity.taskAdd(props.task.taskName, props.task.after);
+						}
 					}
 				} },
 				{ type: 'separator' as const },
@@ -492,9 +505,12 @@ export const TaskItem = defineComponent((props: Props) => {
 	};
 
 	const handleParaAreaMouseEnter = (event: MouseEvent) => {
+		const firstOutput = props.task.after?.outputs?.[0];
+		if (!paramAreaRef.value || !firstOutput) {
+			return;
+		}
 		const paramAreaPos = paramAreaRef.value.getBoundingClientRect();
 		const position = window.innerWidth >= 920 ? { right: `${Math.min(window.innerWidth - event.pageX, window.innerWidth - 400)}px`, top: `${paramAreaPos.top}px` } : { right: '48px', top: `${paramAreaPos.top}px` };
-		const firstOutput = props.task.after.outputs[0];
 		Tooltip.show({
 			content: <span>
 				时长：{durationBefore.value} → {durationAfter.value}<br />
@@ -651,7 +667,7 @@ export const TaskItem = defineComponent((props: Props) => {
 											<span class={css.description}>时间</span>
 										</div>
 										<div class={css.linearGraphItem}>
-											<span class={css.data}>{ props.task.dashboard_smooth.frame.toFixed(0) }</span>
+											<span class={css.data}>{ Number.isFinite(props.task.dashboard_smooth.frame) ? props.task.dashboard_smooth.frame.toFixed(0) : '0' }</span>
 											<span class={css.description}>帧</span>
 										</div>
 									</div>

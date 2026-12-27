@@ -3,6 +3,32 @@ import zhCN from './zh-CN';
 
 const lang: I11n = {
 	...zhCN,
+	service: {
+		功能限制_暂停转码: (taskName, byFrontend, reason) =>
+			`Task "${taskName}" reached the ${byFrontend ? 'frontend' : 'backend'} ${reason === 'media' ? 'media duration' : 'processing time'} limit and was paused.`,
+		功能限制_不能继续: (taskName, byFrontend, reason, pid) =>
+			`Task "${taskName}" reached the ${byFrontend ? 'frontend' : 'backend'} ${reason === 'media' ? 'media duration' : 'processing time'} limit and cannot resume (PID: ${pid}).`,
+		功能限制_任务数上限: (maxTaskCount, byFrontend) =>
+			`Task count reached the ${byFrontend ? 'frontend' : 'backend'} limit (${maxTaskCount} tasks). Please remove some tasks first.`,
+		功能限制_滤镜图节点数上限: (maxNodeCount) =>
+			`Filter graph node limit reached (${maxNodeCount} nodes). Please remove some nodes first.`,
+	},
+	ffmpeg: {
+		文件不存在: 'Input file does not exist',
+		内存或显存不足: 'Out of memory or GPU VRAM',
+		无硬件解码设备_nvenc: 'No capable NVIDIA hardware encoding device available',
+		硬件解码错误回退软件_nvenc: 'Hardware decoder error occurred; falling back to software decoding',
+		硬件编码器不存在: 'FFmpeg does not recognize the selected hardware encoder',
+		硬件编码器初始化失败_amd: 'AMD hardware encoder initialization failed',
+		复用器不支持某编码: (codecName) => `The selected container/muxer does not support codec "${codecName}". Try another container or codec combination.`,
+		编码无法识别: 'Some codecs in the input file could not be recognized',
+		移动文件信息到文件头: 'Moving moov atom to the beginning of the file',
+		编码器输出参数设置有误: 'Encoder initialization failed; output parameters may be invalid',
+		输入文件无法识别: 'Input file format could not be recognized',
+		权限不足: 'Permission denied',
+		外存已满: 'No space left on device',
+		无法原地编辑: 'FFmpeg cannot edit existing files in-place. Please choose a different output directory or filename.',
+	},
 	frontend: {
 		settings: {
 			title: 'Settings',

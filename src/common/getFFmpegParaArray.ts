@@ -6,7 +6,7 @@ import { getAudioFFmpegParam } from './params/acodecs';
 import { OutputParams } from '@common/types';
 import { randomString } from './utils';
 import { getMenuItemByValue } from './menu';
-import { getPathBaseName, getPathDirName } from './filePath';
+import { getPathBaseName, getPathDirName, normalizeFilesystemPathForKomorebi } from './filePath';
 
 const { trimExt } = path;
 
@@ -43,10 +43,16 @@ export function getFFmpegParaArray(params: { outputParams: OutputParams, withQuo
 		// 默认情况下这里数量最低为 1，不允许再删除。但如果后面代码真允许删除，那参数就到此为止了
 		return ret;
 	}
-	const outputNodes = outputParams.filter.nodes.filter((node) => node.name.match(/^out_\d+$/));
+	const outputNodes = outputParams.filter.nodes
+		.filter((node) => node.name.match(/^out_\d+$/))
+		.sort((a, b) => Number(a.name.slice(4)) - Number(b.name.slice(4)));
 	if (outputNodes.length) {	// 只要有输出节点就认为用户启用了滤镜图
 		for (let outputIndex = 0; outputIndex < outputNodes.length; outputIndex++) {
 			const outputNode = outputNodes[outputIndex];
+			const targetOutput = outputParams.outputs[outputIndex];
+			if (!targetOutput) {
+				continue;
+			}
 			// 一个 outputNode 是一个输出文件，可以由多个输入共同组成，因此这里要遍历 lines（对应 ffmpeg 中括号内的字符串）
 			for (let outputNodeIndex = 0; outputNodeIndex < outputNode.prevs?.length; outputNodeIndex++) {
 				const line = outputNode.prevs[outputNodeIndex];
@@ -57,9 +63,9 @@ export function getFFmpegParaArray(params: { outputParams: OutputParams, withQuo
 			}
 			if (outputNode.prevs?.length) {
 				// 至少需要有连线才能输出
-				ret.push(...getVideoFFmpegParam(outputParams.outputs[outputIndex].video));
-				ret.push(...getAudioFFmpegParam(outputParams.outputs[outputIndex].audio));
-				ret.push(...getMuxFFmpegParam(outputParams.outputs[outputIndex].mux, outputDir, outputFileName, withQuotes, overrideFilePaths?.[outputIndex]));
+				ret.push(...getVideoFFmpegParam(targetOutput.video));
+				ret.push(...getAudioFFmpegParam(targetOutput.audio));
+				ret.push(...getMuxFFmpegParam(targetOutput.mux, outputDir, outputFileName, withQuotes, overrideFilePaths?.[outputIndex]));
 			}
 		}
 	} else {
@@ -93,16 +99,17 @@ export function genTaskOutputFiles(outputParams: OutputParams, remoteDownloadDir
         }
 
 		if (remoteDownloadDir !== undefined) {
-			// 联机任务：直接拼路径和随机名（暂时只允许不同输出文件使用不同格式，因为 basename 会被完全忽略）
+			// 联机任务：直接拼路径和随机名，并对扩展名严格白名单清洗防止路径穿越
+			const safeExt = String(extension || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 12);
 			const randomBase = `${Date.now()}${randomString(3)}`;
-			const filename = extension ? `${randomBase}.${extension}` : randomBase;
+			const filename = safeExt ? `${randomBase}.${safeExt}` : randomBase;
 			return `${remoteDownloadDir ? remoteDownloadDir + '/' : ''}${filename}`;
 		} else {
-			let outputFilePath = output.mux.filePath;
-			outputFilePath = outputFilePath.replace(/\[filedir\]/g, localOutputDir);
-			outputFilePath = outputFilePath.replace(/\[filename\]/g, localOutputFileName);
-			outputFilePath = outputFilePath.replace(/\[fileext\]/g, extension);
-			return outputFilePath;
+			let outputFilePath = String(output.mux.filePath || '');
+			outputFilePath = outputFilePath.replace(/\[filedir\]/g, () => localOutputDir);
+			outputFilePath = outputFilePath.replace(/\[filename\]/g, () => localOutputFileName);
+			outputFilePath = outputFilePath.replace(/\[fileext\]/g, () => extension);
+			return normalizeFilesystemPathForKomorebi(outputFilePath);
 		}
     });
 }

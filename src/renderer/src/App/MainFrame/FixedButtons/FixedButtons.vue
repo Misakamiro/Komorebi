@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, VNodeRef } from 'vue';
+import { computed, onBeforeUnmount, ref, VNodeRef } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import IconBack from './back.svg?component';
@@ -62,11 +62,11 @@ const handleFourthButtonClicked = () => {
 };
 
 const handleMinimizeClicked = () => {
-	window.jsb.ipcRenderer.send('minimize');
+	window.jsb?.ipcRenderer?.send('minimize');
 };
 
 const handleWindowmodeClicked = () => {
-	window.jsb.ipcRenderer.send('windowmode');
+	window.jsb?.ipcRenderer?.send('windowmode');
 };
 const windowmodeHoverTimer = ref(0);
 const handleWindowmodeMouseEnter = () => {
@@ -79,8 +79,12 @@ const handleWindowmodeMouseLeave = () => {
 };
 
 const handleCloseClicked = () => {
-	window.jsb.ipcRenderer.send('close');
+	window.jsb?.ipcRenderer?.send('close');
 };
+
+onBeforeUnmount(() => {
+	clearTimeout(windowmodeHoverTimer.value);
+});
 </script>
 
 <template>

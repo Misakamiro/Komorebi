@@ -14,8 +14,8 @@ Options:
   --loglevel [0|3|5|6]  信息显示级别（无|错误|事件|调试）
 `;
 
-process.on('uncaughtException', (err) => {
-	log.error('发生未捕获异常，以下为错误信息');
+const reportFatalError = (label: string, err: unknown) => {
+	log.error(label);
 	console.error(err);
 	const now = Date.now();
 	if (now - lastUncaughtNotice <= 3000) {
@@ -25,6 +25,14 @@ process.on('uncaughtException', (err) => {
 	if (service) {
 		service.setNotification(-1, 'Komorebi 本地服务发生未捕获异常。', NotificationLevel.error);
 	}
+};
+
+process.on('uncaughtException', (err) => {
+	reportFatalError('发生未捕获异常，以下为错误信息', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+	reportFatalError('发生未处理的 Promise 拒绝，以下为错误信息', reason);
 });
 
 console.log(`KomorebiService 版本 ${version} - Komorebi 本地服务`);

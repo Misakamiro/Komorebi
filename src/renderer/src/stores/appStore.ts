@@ -1,11 +1,11 @@
 import { h, VNodeRef } from 'vue';
 import { defineStore } from 'pinia';
 import CryptoJS from 'crypto-js';
-import { FFmpegCodecDetail, FFmpegDemuxerDetail, FFmpegFilterDetail, FFmpegMuxerDetail, NcmTaskParams, Notification, NotificationLevel, OutputParams, WorkingStatus } from '@common/types';
+import { FFmpegCodecDetail, FFmpegDemuxerDetail, FFmpegFilterDetail, FFmpegMuxerDetail, NcmTaskParams, Notification, NotificationLevel, OutputParams, TaskStatus, WorkingStatus } from '@common/types';
 import { version } from '@common/constants'; 
 import { Server } from '@renderer/types';
 import { defaultParams } from "@common/defaultParams";
-import { buildKomorebiAudioParams, buildKomorebiRemuxParams, buildKomorebiVideoParams, clearKomorebiCpuFallbackState, defaultKomorebiAudioPreset, defaultKomorebiRemuxPreset, defaultKomorebiVideoPreset, KomorebiAudioPreset, KomorebiMode, KomorebiRemuxPreset, KomorebiVideoPreset, KomorebiWorkflow, normalizeKomorebiVideoPreset } from '@common/komorebiPresets';
+import { buildKomorebiAudioParams, buildKomorebiRemuxParams, buildKomorebiVideoParams, clearKomorebiCpuFallbackState, clearKomorebiRemuxFallbackState, defaultKomorebiAudioPreset, defaultKomorebiRemuxPreset, defaultKomorebiVideoPreset, KomorebiAudioPreset, KomorebiMode, KomorebiRemuxPreset, KomorebiVideoPreset, KomorebiWorkflow, normalizeKomorebiRemuxPreset, normalizeKomorebiVideoPreset } from '@common/komorebiPresets';
 import { getPathBaseName, normalizeFilesystemPathForKomorebi } from '@common/filePath';
 import { ServiceBridge, ServiceBridgeStatus } from '@renderer/bridges/serviceBridge'
 import { LanguageCode, setLanguage } from '@common/i11n/i11n';
@@ -17,7 +17,7 @@ import { allMuxers, builtInMuxers } from '@common/params/formats';
 import path from '@common/path';
 import { parseFFmpegCodecsToCodecsList, parseFFmpegFiltersToFiltersList, parseFFmpegMuDeMuxersToList } from '@common/params/parser';
 import { clearServerRuntimeTimers, handleCmdUpdate, handleFFmpegInfo, handleProgressUpdate, handleTasklistUpdate, handleNotificationUpdate, handleTaskUpdate, handleWorkingStatusUpdate } from '@renderer/logic/eventsHandler';
-import { getKomorebiWorkflowForPaths, isKomorebiKnownInputPath } from '@common/mediaExtensions';
+import { getKomorebiWorkflowForPaths, isKomorebiDroppablePath, isKomorebiKnownInputPath } from '@common/mediaExtensions';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import { addUploadTask } from '../logic/transferManager2';
 import { getLimitaion } from '../logic/limitaions';
@@ -170,27 +170,77 @@ export const useAppStore = defineStore('app', {
 		 */
 		addTasks (inputList: string[] | FileList, type: 'multiTask' | 'multiInput' = 'multiTask') {
 			return new Promise(async (resolve) => {
-				function allTimerFinish() {
-					Promise.all(newlyAddedTaskIds).then((ids) => {
-						// 浠?5.0 寮€濮嬶紝鐢变簬鏀寔澶氳緭鍏ワ紝addTask 鍑芥暟鍚戝悗绔紶鐨勬槸鏇挎崲浜嗘枃浠跺悕鐨?globalParams锛屽洜姝ら渶瑕?applySelectedTask 浣垮弬鏁板彉鎴愬綋鍓嶉€変腑鐨?task 鐨勫弬鏁帮紝鍚﹀垯涓嶄竴鑷?						// 闇€瑕佺瓑寰呬竴娆?taskUpdate锛屽緟鍙︿竴涓洃鍚櫒鏇挎崲浜嗕换鍔″弬鏁颁箣鍚庯紝鍐嶅湪姝ゅ applySelectedTask锛屽惁鍒欎細瀵艰嚧鍙傛暟涓虹┖
-						// 鐢变簬缃戠粶鍒拌揪椤哄簭鐨勪笉纭畾鎬э紝Promise 瀹屾垚鏃跺彲鑳芥墍鏈変换鍔￠兘瀹屾垚浜?taskUpdate锛屾鏃跺啀鍔犵洃鍚櫒鍒欐棤娉曡Е鍙戙€傚洜姝ら渶瑕佸姞涓€涓?timeout 鍋氬厹搴?
-						const handler = () => {
-							clearTimeout(timer);
-							server.entity.off('taskUpdate', handler);
-							这.selectedTask = new Set(ids);
-							这.applySelectedTask();
-							resolve(ids);
-						};
-						const timer = setTimeout(handler, 200);
-						server.entity.on('taskUpdate', handler);
-					});
-				}
-	
 				const 这 = useAppStore();
 				const server = 这.currentServer;
+				const rawItems = Array.from((inputList || []) as ArrayLike<string | File>);
+				if (!rawItems.length) {
+					resolve([]);
+					return;
+				}
+				if (!server?.entity) {
+					Popup({ message: '请先连接本地或远端服务。', level: NotificationLevel.warning });
+					resolve([]);
+					return;
+				}
+
+				function allTimerFinish() {
+					Promise.all(newlyAddedTaskIds).then((ids) => {
+						const validIds = ids.filter((id) => typeof id === 'number' && id >= 0);
+						const idSet = new Set(validIds);
+						const finish = () => {
+							clearTimeout(timer);
+							server.entity.off('taskUpdate', handler);
+							const readyIds = validIds.filter((id) => Boolean(server.data.tasks[id]));
+							这.selectedTask = new Set(readyIds.length ? readyIds : validIds);
+							这.applySelectedTask();
+							resolve(validIds);
+						};
+						const handler = (payload?: { taskId?: number }) => {
+							if (payload?.taskId !== undefined && idSet.size && !idSet.has(payload.taskId)) {
+								return;
+							}
+							if (validIds.every((id) => Boolean(server.data.tasks[id]))) {
+								finish();
+							}
+						};
+						const timer = setTimeout(finish, 250);
+						server.entity.on('taskUpdate', handler);
+						if (validIds.length && validIds.every((id) => Boolean(server.data.tasks[id]))) {
+							finish();
+						}
+					});
+				}
+
+				// 自动展开本地目录（修复从菜单选择文件夹被按扩展名误拒的问题）
+				const inputItems: Array<string | File> = [];
+				const stringEntries: Array<{ idx: number; value: string }> = [];
+				rawItems.forEach((item, idx) => {
+					if (typeof item === 'string' && item.trim()) {
+						stringEntries.push({ idx, value: item.trim() });
+					}
+				});
+				const dirResults = new Map<number, string[]>();
+				if (stringEntries.length && nodeBridge.env === 'electron') {
+					try {
+						const categorized = await nodeBridge.getPathsCategorized(stringEntries.map((e) => e.value).join('\n'));
+						for (let i = 0; i < stringEntries.length; i++) {
+							if (categorized?.lineResults?.[i] === 'ld') {
+								const expanded = await nodeBridge.listItemsInDirectory(stringEntries[i].value, { mode: 'getFiles', recursive: true, fullPath: true });
+								dirResults.set(stringEntries[i].idx, expanded);
+							}
+						}
+					} catch {}
+				}
+				rawItems.forEach((item, idx) => {
+					if (dirResults.has(idx)) {
+						inputItems.push(...(dirResults.get(idx) || []));
+					} else {
+						inputItems.push(item);
+					}
+				});
+
 				const isRemoteService = server.entity.ip !== 'localhost';
-				const newlyAddedTaskIds: Promise<number>[] = [];	// 考虑到 timer 的最后一项不一定最晚完成，这里用 Promise 等待全部添加完成。
-				const inputItems = Array.from(inputList as ArrayLike<string | File>);
+				const newlyAddedTaskIds: Promise<number>[] = [];
 				const inputPathOf = (input: string | File) => typeof input === 'string' ? input : ((input as any).path || input.name || '');
 				const supportedInputItems = inputItems.filter((input) => isKomorebiKnownInputPath(inputPathOf(input)));
 				const nextWorkflow = getKomorebiWorkflowForPaths(supportedInputItems.map(inputPathOf), 这.komorebi.workflow);
@@ -383,10 +433,35 @@ export const useAppStore = defineStore('app', {
 			}
 			return undefined;
 		},
-		applyKomorebiNormalPreset(target: 'global' | 'selected' | 'all' = 'selected') {
+		async hydrateKomorebiGlobalPresets(): Promise<void> {
+			const store = useAppStore();
+			try {
+				const [savedVideo, savedAudio, savedRemux, savedNcm] = await Promise.all([
+					nodeBridge.localStorage.get('komorebi.video'),
+					nodeBridge.localStorage.get('komorebi.audio'),
+					nodeBridge.localStorage.get('komorebi.remux'),
+					nodeBridge.localStorage.get('komorebi.ncm'),
+				]);
+				if (savedVideo && typeof savedVideo === 'object') {
+					store.komorebi.video = normalizeKomorebiVideoPreset({ ...defaultKomorebiVideoPreset, ...savedVideo });
+				}
+				if (savedAudio && typeof savedAudio === 'object') {
+					store.komorebi.audio = { ...defaultKomorebiAudioPreset, ...savedAudio };
+				}
+				if (savedRemux && typeof savedRemux === 'object') {
+					store.komorebi.remux = normalizeKomorebiRemuxPreset({ ...defaultKomorebiRemuxPreset, ...savedRemux });
+				}
+				if (savedNcm && typeof savedNcm === 'object') {
+					store.komorebi.ncm = { ...store.komorebi.ncm, ...savedNcm, inputs: [], rawInputs: '' };
+				}
+			} catch (err) {
+				console.warn('Failed to hydrate Komorebi global presets:', err);
+			}
+		},
+		async applyKomorebiNormalPreset(target: 'global' | 'selected' | 'all' = 'selected'): Promise<void> {
 			const store = useAppStore();
 			if (target === 'all' && store.komorebi.workflow === 'ncm') {
-				void store.applyKomorebiNcmPreset('all');
+				await store.applyKomorebiNcmPreset('all');
 				return;
 			}
 			const selectedIds = [...store.selectedTask];
@@ -400,43 +475,66 @@ export const useAppStore = defineStore('app', {
 			}
 			const params = store.buildKomorebiCurrentParams();
 			if (!params) {
-				store.addNcmTasks();
+				await store.addNcmTasks();
 				return;
 			}
 			if (target === 'global') {
 				store.globalParams = params;
 				store.taskSelectionModified = false;
-				nodeBridge.localStorage.set('globalParams', store.globalParams);
-				Popup({ message: '已将 Komorebi 预设设为全局参数。', level: NotificationLevel.ok });
+				await Promise.all([
+					nodeBridge.localStorage.set('globalParams', store.globalParams),
+					nodeBridge.localStorage.set('komorebi.video', store.komorebi.video),
+					nodeBridge.localStorage.set('komorebi.audio', store.komorebi.audio),
+					nodeBridge.localStorage.set('komorebi.remux', store.komorebi.remux),
+				]);
+				Popup({ message: '已将 Komorebi 预设设为全局参数（重启后仍保留）。', level: NotificationLevel.ok });
 				return;
 			}
 			if (store.currentServer?.data) {
+				const editableStatuses = new Set([TaskStatus.idle, TaskStatus.idle_queued, TaskStatus.finished, TaskStatus.error]);
 				const rawIds = target === 'all'
 					? Object.keys(store.currentServer.data.tasks).map(Number).filter((id) => id >= 0)
 					: selectedIds;
 				const ids = rawIds.filter((id) => {
 					const task = store.currentServer?.data.tasks[id];
-					return Boolean(task && task.kind !== 'ncm');
+					if (!task || task.kind === 'ncm') return false;
+					if (target === 'all') {
+						if (!editableStatuses.has(task.status)) return false;
+						const primaryInput = task.after?.input?.files?.[0]?.filePath || '';
+						if (primaryInput && !primaryInput.startsWith('[') && !isKomorebiDroppablePath(store.komorebi.workflow, primaryInput)) {
+							return false;
+						}
+					}
+					return true;
 				});
 				if (!ids.length) {
-					Popup({ message: target === 'all' ? '没有可应用 FFmpeg 预设的任务（已跳过 NCM 任务）。' : '没有可更新的选中任务。', level: NotificationLevel.warning });
+					Popup({ message: target === 'all' ? '没有可应用当前预设的空闲兼容任务（已跳过 NCM、运行中或不兼容格式任务）。' : '没有可更新的选中任务。', level: NotificationLevel.warning });
 					return;
 				}
 				const paramsList = ids.map((id) => {
-					const inputs = (store.currentServer.data.tasks[id]?.after.input.files || [])
+					const originalFiles = store.currentServer.data.tasks[id]?.after.input.files || [];
+					const inputs = originalFiles
 						.map((file) => file.filePath)
-						.filter((filePath) => filePath && !filePath.startsWith('[')) as string[];
+						.filter(Boolean) as string[];
 					const taskParams = store.buildKomorebiParamsForInputs(inputs);
 					if (taskParams) {
 						clearKomorebiCpuFallbackState(taskParams);
+						clearKomorebiRemuxFallbackState(taskParams);
 					}
 					return taskParams;
 				}).filter(Boolean) as OutputParams[];
 				if (paramsList.length === ids.length) {
+					try {
+						await store.currentServer.entity.setParameters(ids, paramsList);
+					} catch (error) {
+						Popup({ message: `应用参数失败：${error instanceof Error ? error.message : String(error)}`, level: NotificationLevel.error });
+						return;
+					}
 					ids.forEach((id, index) => {
-						store.currentServer.data.tasks[id].after = paramsList[index];
+						if (store.currentServer?.data.tasks[id]) {
+							store.currentServer.data.tasks[id].after = paramsList[index];
+						}
 					});
-					store.currentServer.entity.setParameters(ids, paramsList);
 					if (target === 'all') {
 						store.globalParams = params;
 						store.taskSelectionModified = false;
@@ -501,7 +599,12 @@ export const useAppStore = defineStore('app', {
 				return;
 			}
 			const params = store.getCurrentNcmParams();
-			await bridge.setNcmParameters(ids, params);
+			try {
+				await bridge.setNcmParameters(ids, params);
+			} catch (error) {
+				Popup({ message: `应用 NCM 参数失败：${error instanceof Error ? error.message : String(error)}`, level: NotificationLevel.error });
+				return;
+			}
 			ids.forEach((id) => {
 				const task = store.currentServer?.data.tasks[id];
 				if (task?.ncm) {
@@ -606,26 +709,32 @@ export const useAppStore = defineStore('app', {
 		 */
 		deleteTasks(taskIds: number[]) {
 			const 这 = useAppStore();
-			for (const taskId of taskIds) {
-				const uploadFiles = 这.currentServer.data.uploadFiles.filter((uploadFile) => uploadFile.taskId === taskId)
-				for (const uploadFile of uploadFiles) {
-					// 瀵逛簬姝ｅ湪璇诲彇鏍￠獙鐨勪换鍔?
-					uploadFile.readTask?.stop();	// 涓嶄竴瀹氭湁锛屾瘮濡備笂浼犲畬鎴?
-					// 瀵逛簬姝ｅ湪涓婁紶鐨勪换鍔?
-					const uploadingChunks = uploadFile.chunks.filter((chunk) => chunk.status === 'uploading'); 
-					uploadingChunks.forEach((chunk) => chunk.abortController.abort());
-				}
-				这.currentServer.entity.taskDelete(taskId);
+			const server = 这.currentServer;
+			if (!server) {
+				return;
 			}
+			const deletingSet = new Set(taskIds);
+			for (const taskId of taskIds) {
+				const uploadFiles = server.data.uploadFiles.filter((uploadFile) => uploadFile.taskId === taskId);
+				for (const uploadFile of uploadFiles) {
+					uploadFile.readTask?.stop();
+					uploadFile.hashTask?.stop();
+					uploadFile.uploadTask?.stop();
+					const uploadingChunks = uploadFile.chunks.filter((chunk) => chunk.status === 'uploading');
+					uploadingChunks.forEach((chunk) => chunk.abortController?.abort());
+				}
+				server.entity.taskDelete(taskId);
+			}
+			server.data.uploadFiles = server.data.uploadFiles.filter((uploadFile) => !deletingSet.has(uploadFile.taskId));
 		},
-		/**
-		 * 淇敼宸查€変换鍔￠」鍚庤皟鐢?		 * 鍑芥暟灏嗕娇鐢ㄥ凡閫夋嫨鐨勪换鍔￠」鏇挎崲 globalParameters
-		 */
 		applySelectedTask() {
 			const 这 = useAppStore();
-			if (这.selectedTask.size > 0) {
+			const tasks = 这.currentServer?.data.tasks;
+			if (tasks && 这.selectedTask.size > 0) {
 				for (const id of 这.selectedTask) {
-					这.globalParams = replaceOutputParams(这.currentServer.data.tasks[id].after, 这.globalParams, true);
+					if (tasks[id]?.after) {
+						这.globalParams = replaceOutputParams(tasks[id].after, 这.globalParams, true);
+					}
 				}
 			}
 			这.globalParams.extra.presetName = '';
@@ -677,6 +786,9 @@ export const useAppStore = defineStore('app', {
 				let needToUpdateParams: OutputParams[] = [];
 				for (const id of selection || 这.selectedTask) {
 					let task = data.tasks[id];
+					if (!task?.after) {
+						continue;
+					}
 					const needToReplaceAll = behavior === 'modifyTask' && 这.selectedTask.size === 1;
 					task.after = replaceOutputParams(这.globalParams, task.after, needToReplaceAll);
 					needToUpdateIds.push(id);
@@ -855,7 +967,10 @@ export const useAppStore = defineStore('app', {
 				// 这个操作约等于 applySelectedTask。
 				// 选中任务后切换预设时，全局参数中的输入文件名会被替换；这里用任务参数回填，避免后续修改覆盖任务自己的输入信息。
 				const fisrtSelectedTaskId = [...这.selectedTask][0];
-				这.globalParams = replaceOutputParams(这.currentServer.data.tasks[fisrtSelectedTaskId].after, 这.globalParams, true);
+				const firstTask = 这.currentServer?.data.tasks[fisrtSelectedTaskId];
+				if (firstTask?.after) {
+					这.globalParams = replaceOutputParams(firstTask.after, 这.globalParams, true);
+				}
 			}
 		},
 		savePreset(name: string) {
@@ -924,11 +1039,9 @@ export const useAppStore = defineStore('app', {
 		/**
 		 * 鑾峰彇 service 鐨?notifications 鏇存柊鍒版湰鍦?		 */
 		updateNotifications(server: Server) {
-			const 这 = useAppStore();
-			const entity = 这.currentServer?.entity;
-			entity.getNotifications().then((result) => {
+			server.entity.getNotifications().then((result) => {
 				server.data.notifications = result;
-			});
+			}).catch(() => {});
 		},
 		pushMsg(message: string, level: NotificationLevel) {
 			const 这 = useAppStore();
@@ -1027,11 +1140,11 @@ export const useAppStore = defineStore('app', {
 		 */
 		initializeServer(serverId: string, ip: string, port: number, username: string, password: string, retryCount = 0) {
 			const 这 = useAppStore();
-			const server = 这.servers.find((server) => server.data.id === serverId) as Server;
-			const entity = server.entity;
-			if (!ip) {
+			const server = 这.servers.find((server) => server.data.id === serverId) as Server | undefined;
+			if (!server || !ip) {
 				return Promise.reject();
 			}
+			const entity = server.entity;
 			const _port = port ?? 33269;
 			console.log('初始化服务器连接', server.data);
 
@@ -1040,15 +1153,14 @@ export const useAppStore = defineStore('app', {
 				for (const eventName of ['connected', 'disconnected', 'error', 'ffmpegInfo', 'workingStatusUpdate', 'tasklistUpdate', 'taskUpdate', 'cmdUpdate', 'progressUpdate', 'notificationUpdate'] as any[]) {
 					entity.removeAllListeners(eventName);
 				}
-			}
+			};
+			destroy();
 			return new Promise((resolve, reject) => {
-				entity.connect(ip, _port, username, password);
-	
 				entity.on('connected', async () => {
 					server.data.name = ip === 'localhost' ? 'Local server' : ip;
 					console.log(`成功连接到服务 ${server.entity.ip}`);
 					这.pushMsg(`成功连接到服务 ${server.data.name}`, NotificationLevel.ok);
-					server.data.tasks = [];	// taskList 只包含 id，重连后需要清除旧 task 信息以获取最新数据。
+					server.data.tasks = [];
 					server.data.ffmpegInfo = { version: '', scanning: true, videoEncodersCount: 0, audioEncodersCount: 0, muxersCount: 0, demuxersCount: 0, filtersCount: 0, availableHardwareEncoders: [] };
 					try {
 						await 这.updateServerProperties(server);
@@ -1056,7 +1168,6 @@ export const useAppStore = defineStore('app', {
 						console.error('Failed to update server properties', error);
 					}
 					这.updateTaskList(server);
-					// entity.updateTaskList();
 					这.updateNotifications(server);
 					resolve(server);
 				});
@@ -1071,6 +1182,10 @@ export const useAppStore = defineStore('app', {
 					if (retryCount && isConnectionError) {
 						console.log(`服务器 ${server.entity.ip} ${reason}，剩余重试次数 ${retryCount}`);
 						setTimeout(() => {
+							if (!这.servers.some((item) => item.data.id === serverId)) {
+								reject('Server removed');
+								return;
+							}
 							这.initializeServer(serverId, ip, port, username, password, retryCount - 1)
 								.then(resolve)
 								.catch(reject);
@@ -1081,7 +1196,7 @@ export const useAppStore = defineStore('app', {
 						reject(reason);
 					}
 				});
-	
+
 				entity.on('ffmpegInfo', (data) => {
 					handleFFmpegInfo(server, data);
 				});
@@ -1105,6 +1220,8 @@ export const useAppStore = defineStore('app', {
 				entity.on('notificationUpdate', (data) => {
 					handleNotificationUpdate(server, data.notificationId, data.notification);
 				});
+
+				entity.connect(ip, _port, username, password);
 			});
 		},
 		/**

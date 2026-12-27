@@ -14,7 +14,7 @@ export default defineConfig({
 		outDir: '../app/backend',
 		emptyOutDir: true,
 		minify: process.env./* from mode option */NODE_ENV === 'production',
-		sourcemap: true,
+		sourcemap: process.env.NODE_ENV === 'development',
 		lib: {
 			entry: '../src/backend/index.ts',
 			formats: ['cjs'],
@@ -59,13 +59,9 @@ export default defineConfig({
 	// ssr: {
 	// 	noExternal: ['conf', 'ws'],
 	// },
-	server: {
-		base: '../src/backend/index.ts'
-	},
 	resolve: {
-		// conditions: ['module', 'development|production'],	// 相比于默认值去除了"browser"
 		extensions: ['.ts', '.js'],
-		alias: { '@common': path.resolve('src/common') },
+		alias: { '@common': path.resolve(__dirname, '../src/common') },
 	},
 	define: {
 		buildInfo: process.env.buildInfo, // 需要在执行 vite 之前通过编译脚本注入 buildInfo

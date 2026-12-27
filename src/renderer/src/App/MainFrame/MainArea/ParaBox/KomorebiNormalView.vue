@@ -466,10 +466,10 @@ const estimateVideoDisplay = computed(() => {
 const estimateVideoSize = computed(() => estimateVideoDisplay.value.text);
 
 const chooseExternalAudio = async (target: 'video' | 'remux') => {
-	const [file] = await nodeBridge.showOpenDialog({
+	const [file] = (await nodeBridge.showOpenDialog({
 		properties: ['openFile'],
 		filters: [{ name: 'Audio', extensions: ['mp3', 'flac', 'wav', 'aac', 'm4a', 'ogg', 'opus', 'wma', 'ac3', 'mp2'] }],
-	});
+	})) || [];
 	if (file) {
 		if (target === 'video') appStore.komorebi.video.externalAudio = file;
 		if (target === 'remux') appStore.komorebi.remux.externalAudio = file;
@@ -477,7 +477,7 @@ const chooseExternalAudio = async (target: 'video' | 'remux') => {
 };
 
 const chooseOutputDir = async (target: 'video' | 'audio' | 'remux' | 'ncm') => {
-	const [dir] = await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
+	const [dir] = (await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })) || [];
 	if (!dir) {
 		return;
 	}
@@ -634,9 +634,15 @@ watch(remuxFrameRateOptions, (items) => {
 	appStore.komorebi.remux.frameRate = pickClosestFrameRate(items, appStore.komorebi.remux.frameRate);
 }, { immediate: true });
 watch(videoResolutionOptions, (items) => {
+	if (videoSourceResolutionPending.value) {
+		return;
+	}
 	appStore.komorebi.video.resolution = pickFirstEnabled(items, appStore.komorebi.video.resolution || 'source') as KomorebiVideoResolution;
 }, { immediate: true });
 watch(remuxResolutionOptions, (items) => {
+	if (videoSourceResolutionPending.value) {
+		return;
+	}
 	appStore.komorebi.remux.resolution = pickFirstEnabled(items, appStore.komorebi.remux.resolution || 'source') as KomorebiVideoResolution;
 }, { immediate: true });
 watch(encodeSpeedOptions, (items) => {

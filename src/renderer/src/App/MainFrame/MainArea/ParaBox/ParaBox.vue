@@ -80,9 +80,7 @@ const handleWorkflowClick = (workflow: KomorebiWorkflow) => {
 				>{{ item.label }}</button>
 			</div>
 		</div>
-		<Transition name="workflowPanel">
-			<KomorebiNormalView :key="appStore.komorebi.workflow" />
-		</Transition>
+		<KomorebiNormalView />
 	</div>
 </template>
 

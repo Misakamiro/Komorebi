@@ -280,7 +280,7 @@ watch(selectedMenuIndex, (index, oldIndex) => {
 		currentOpenedMenuRef.value?.close();
 		currentOpenedMenuRef.value = undefined;
 		for (const elem of topMenuButtonsMousemoveElems.value) {
-			document.body.removeChild(elem);
+			elem.remove();
 		}
 		topMenuButtonsMousemoveElems.value.splice(0, Number.MAX_SAFE_INTEGER);
 	}
@@ -333,16 +333,24 @@ const handleParaButtonClicked = (index: number) => {
 
 let keydownListener: ((event: KeyboardEvent) => void) | undefined;
 let keyupListener: ((event: KeyboardEvent) => void) | undefined;
+let menuIpcCleanup: (() => void) | undefined;
 
 onMounted(() => {
 	nodeBridge.ipcRenderer?.removeAllListeners('menuItemClicked');
-	nodeBridge.ipcRenderer?.on('menuItemClicked', (event, value: any) => {
+	const cleanup = (nodeBridge.ipcRenderer as any)?.on('menuItemClicked', (event, value: any) => {
 		handleMenuItemClicked(event, value);
 	});
+	if (typeof cleanup === 'function') {
+		menuIpcCleanup = cleanup;
+	}
 	keydownListener = (event: KeyboardEvent) => {
+		const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+		if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') {
+			return;
+		}
 		if (event.key === 'Alt' && appStore.showMenuCenter === 0) {
 			appStore.showMenuCenter = 1;
-		} else if (event.altKey) {
+		} else if (event.altKey && appStore.showMenuCenter === 1) {
 			const index = [65, 84, 86].indexOf(event.keyCode);
 			if (index > -1) {
 				selectedMenuIndex.value = index;
@@ -359,6 +367,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+	menuIpcCleanup?.();
 	if (keydownListener) {
 		document.removeEventListener('keydown', keydownListener);
 	}

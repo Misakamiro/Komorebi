@@ -1,5 +1,5 @@
 <script setup lang="tsx">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import { useAppStore } from '@renderer/stores/appStore';
 import { NotificationLevel } from '@common/types';
@@ -68,17 +68,16 @@ const debugLauncher = (() => {
 	let clickSpeedCounter = 0;
 	let clickSpeedTimer = 0;
 	let clickSpeedTimerStatus = false;
-	return function (event: MouseEvent) {
-		if (event.button !== 2) {
+	const fn = function (event: MouseEvent) {
+		if (!buildInfo.isDev || event.button !== 2) {
 			return;
 		}
 		clickSpeedCounter += 20;
 		if (clickSpeedCounter > 100) {
 			Popup({
-			    message: '打开开发者工具',
-			    level: NotificationLevel.info
+				message: '打开开发者工具',
+				level: NotificationLevel.info
 			});
-			console.log('打开开发者工具');
 			nodeBridge.openDevTools();
 			clickSpeedCounter = 0;
 			clearInterval(clickSpeedTimer);
@@ -86,41 +85,66 @@ const debugLauncher = (() => {
 		} else if (clickSpeedTimerStatus == false) {
 			clickSpeedTimerStatus = true;
 			clickSpeedTimer = setInterval(() => {
-				// console.log(clickSpeedCounter)
-				if (clickSpeedCounter == 0) {
+				if (clickSpeedCounter <= 0) {
 					clearInterval(clickSpeedTimer);
 					clickSpeedTimerStatus = false;
+					clickSpeedCounter = 0;
+					return;
 				}
 				clickSpeedCounter -= 1;
 			}, 70) as any as number;
 		}
-	}
+	};
+	(fn as any).cleanup = () => {
+		if (clickSpeedTimer) {
+			clearInterval(clickSpeedTimer);
+			clickSpeedTimer = 0;
+			clickSpeedTimerStatus = false;
+			clickSpeedCounter = 0;
+		}
+	};
+	return fn as ((event: MouseEvent) => void) & { cleanup: () => void };
 })();
 
-
 const bindItemRef = (el: any) => {
-	// 卸载时 el 不存在
-	const index = +el?.$el.dataset.index;
-	if (el?.$el && itemRefs.value.get(index) !== el.$el) {
+	if (!el?.$el) {
+		for (const [key, elem] of itemRefs.value.entries()) {
+			if (!elem?.isConnected) {
+				itemRefs.value.delete(key);
+			}
+		}
+		return;
+	}
+	const index = +el.$el.dataset.index;
+	if (itemRefs.value.get(index) !== el.$el) {
 		itemRefs.value.set(index, el.$el);
-		// console.log('bindItemRef', el.$el.dataset);
 	}
 };
+
+watch(() => [appStore.currentServerId, tasks.value.length], () => {
+	if (selectedTask_last.value >= tasks.value.length) {
+		selectedTask_last.value = -1;
+	}
+});
+
+onBeforeUnmount(() => {
+	debugLauncher.cleanup();
+	itemRefs.value.clear();
+});
 
 const handleTaskClicked = (event: MouseEvent, id: number, index: number) => {
 	let currentSelection = new Set(appStore.selectedTask);
 	if (event.shiftKey) {
-		if (selectedTask_last.value !== -1) {		// 之前没选东西，现在选一堆
+		if (selectedTask_last.value !== -1 && tasks.value.length > 0) {
 			currentSelection.clear();
-			const minIndex = Math.min(selectedTask_last.value, index);
-			const maxIndex = Math.max(selectedTask_last.value, index);
-			for (let i = minIndex; i <= maxIndex; i++) {	// 对 taskOrder 里指定区域项目进行选择
-				currentSelection.add(tasks.value[i].id);
-				// if (taskArray.has(id)) {	// 如果任务未被删除
-				// 	currentSelection.add(i);
-				// }
+			const minIndex = Math.max(0, Math.min(selectedTask_last.value, index));
+			const maxIndex = Math.min(tasks.value.length - 1, Math.max(selectedTask_last.value, index));
+			for (let i = minIndex; i <= maxIndex; i++) {
+				if (tasks.value[i]) {
+					currentSelection.add(tasks.value[i].id);
+				}
 			}
-		} else {							// 之前没选东西，现在选第一个
+		} else {
 			currentSelection = new Set([id]);
 		}
 	} else if (event.ctrlKey == true || nodeBridge.os === 'MacOS' && event.metaKey == true) {
@@ -134,7 +158,6 @@ const handleTaskClicked = (event: MouseEvent, id: number, index: number) => {
 		currentSelection.add(id);
 	}
 	selectedTask_last.value = index;
-	// this.selectedTask = new Set([...this.selectedTask])	// 更新自身的引用值以触发 computed: taskSelected
 	appStore.selectedTask = new Set([...currentSelection]);
 	appStore.applySelectedTask();
 };
@@ -188,9 +211,9 @@ const handleTaskBatchContextMenu = (event: MouseEvent) => {
 						for (const task of tasks) {
 							for (const [s_index, filePath] of Object.entries(task.outputFiles)) {
 								const newFileBaseName = getOutputFileBaseName(task.after.outputs[+s_index].mux, task.taskName);
-								const url = `http://${entity.ip}:${entity.port}/download/${filePath}`;
+								const url = `http://${entity.ip}:${entity.port}/download/${encodeURIComponent(filePath)}`;
 								const elem = document.createElement('a');
-								elem.href = `${url}?fileBaseName=${newFileBaseName}`;	// 目前只对浏览器环境添加此参数控制响应的 header。electron 环境会涉及 encodeURI 的操作，因此较方便的做法是分开处理
+								elem.href = `${url}?fileBaseName=${encodeURIComponent(newFileBaseName)}`;
 								elem.click();
 							}
 						}

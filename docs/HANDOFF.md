@@ -2,9 +2,19 @@
 
 > 更新时间：2026-12-27  
 > 工作目录：`e:\视频转换器`  
-> 当前版本：`package.json` = `5.40.1`  
-> Git 基准提交：`ddbad32`（`docs: add multilingual README`），分支：`main`  
-> 当前 Git 状态：**所有代码修复、文档更新、自动化测试、前后端构建与 NSIS 安装包构建均已落盘完成，尚未执行 `git commit` / `git push` / Release 发布。**
+> 当前版本：`package.json` = `5.40.3`  
+> 分支：`main`（上一发布版本 `v5.40.2` / `7aa1e0e`）  
+> 当前状态：**已完成全项目 5 阶段安全与稳定性深度审计修复，全量 10 套自动化测试通过，准备发布 `v5.40.3`。**
+
+---
+
+## 0. `5.40.3` 全项目深度审计修复摘要
+
+1. **Electron 主进程 & Preload 安全加固**：`contextIsolation: true` / `nodeIntegration: false` / `sandbox: true` / `webSecurity: true` + `will-navigate` 拦截；Preload 显式 IPC 白名单（移除裸 `process`/`spawn`/`exec`）；渲染进程严格 CSP 并清理旧 DOM-XSS `markdown-render/` 目录；`KOMOREBI_IPC_TOKEN` 每启动随机生成；加固 `will-download`、`openFile`、`getLocalFileChunk`、`listItemsInDirectory` 与 `localConfig`；修复 `createService()` 并发锁与异步 `getMachineId()`。
+2. **后端 API、鉴权与 SSRF 防护**：`sessionManager` 改用 256-bit `crypto.randomBytes(32)` + 24h TTL + 100 LRU 上限 + `constantTimeEqual`；`uiBridge` 移除 `CORS *`，启用 Host/Origin 校验（HTTP + WS）、`KOMOREBI_IPC_TOKEN`、登录限流、`/api/v1/auth/logout`、本地限定 NCM API、鉴权后 256 MiB multipart 上传、`resolveSafeUploadPath` 拦截 Windows 保留设备名与尾随点/空格；`webhookManager` 改用 Node 内置 `http`/`https`（无重定向 + 连接时 DNS 校验）阻断 SSRF 与 DNS Rebinding。
+3. **路径安全、FFmpeg / NCM 核心与并发修复**：修复本地 `#` 路径截断与 `.gif` 拖入；输出模板使用回调 replacer 防 `\$&`/`\$\$` 误展开；禁止 `mov` 封装 `av1`/`vp9`、`ts` 封装 `vp9`；忽略 `attached_pic` 封面流并采用 `-map 0:V?`；扩展零拷贝保护（奇数分辨率、旋转、10-bit QSV/AMF、4:2:2）；奇数分辨率自动偶化缩放、WMA 5.1/96kHz 保护、单次 GIF 调色板；修复 `FFmpegInvoke`/`NcmDumpInvoke` 启动窗口孤儿进程泄漏；`FFBoxService` 增加 `readyPromise` 门控、防输入覆写与并发重名、独立暂存目录 NCM 管线与流式原子合并上传。
+4. **渲染进程状态、UI 与传输中心修复**：修复 `eventsHandler` 同步死循环、`appStore` 全局预设持久化与工作流过滤、`transferManager2` 重试与 Worker 泄漏、`KomorebiNormalView` 异步分辨率重置、以及 `ListArea`/`TaskItem`/`TaskInfo`/`TitleBar`/`TransferCenter`/`AddTasks`/`ServerConfig`/`Msgbox`/`Popup`/`Slider`/`MenuCenter` 等交互与资源泄漏问题。
+5. **版本同步、打包与三语 i18n**：构建脚本自动注入 `package.json` 版本号（清除 `5.3-alpha.1` 硬编码）、生产包关闭 `.map`、后端 `pkg` 升级至 `node18-win-x64`（零警告独立启动）、补齐 `licenses/FFBox-LICENSE.txt` 与英/日文 `service`/`ffmpeg` 翻译。
 
 ---
 

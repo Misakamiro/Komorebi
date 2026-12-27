@@ -2,6 +2,12 @@ import EventEmitter from 'events';
 import CryptoJS from 'crypto-js';
 import { TypedEventEmitter } from '@common/utils';
 import { FFBoxServiceEvent, FFBoxServiceEventApi, FFBoxServiceInterface, InputInfo, NcmTaskParams, Notification, OutputParams, Task } from '@common/types';
+import nodeBridge from './nodeBridge';
+
+const isLoopbackIp = (ip?: string) => {
+	const normalized = String(ip || '').trim().toLowerCase();
+	return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1' || normalized === '[::1]';
+};
 
 export interface ServeiceBridgeEvent {
 	connected: () => void;
@@ -26,6 +32,7 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 	public port: number;
 	public username: string;
 	public password: string;
+	private localToken = '';
 	public status = ServiceBridgeStatus.Idle;
 	public sessionId?: string;
 	public functionLevel: number = NaN;
@@ -58,9 +65,12 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 	}
 
 	private async httpRequest<T>(method: string, path: string, body?: any): Promise<T> {
-		const headers: HeadersInit = { 'Content-Type': 'application/json' };
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
 		if (this.sessionId) {
 			headers['Authorization'] = `Bearer ${this.sessionId}`;
+		}
+		if (this.localToken && isLoopbackIp(this.ip)) {
+			headers['X-Komorebi-Token'] = this.localToken;
 		}
 		const response = await this.fetchWithTimeout(`http://${this.ip}:${this.port}${path}`, {
 			method,
@@ -98,12 +108,30 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 			this.ip = ip;
 			this.port = port;
 		}
+		if (username !== undefined) {
+			this.username = username;
+		}
+		if (password !== undefined) {
+			this.password = password;
+		}
 		if (this.status === ServiceBridgeStatus.Idle) {
 			this.status = ServiceBridgeStatus.Connecting;
 		} else if (this.status === ServiceBridgeStatus.Disconnected) {
 			this.status = ServiceBridgeStatus.Reconnecting;
 		} else {
 			return;
+		}
+
+		const loginUsername = this.username || '';
+		const loginPassword = this.password || '';
+		if (isLoopbackIp(this.ip)) {
+			try {
+				this.localToken = await nodeBridge.getLocalServiceToken();
+			} catch {
+				this.localToken = '';
+			}
+		} else {
+			this.localToken = '';
 		}
 
 		const finalResult = await new Promise<boolean>(async (connectResult) => {
@@ -148,19 +176,24 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 
 			// 2. HTTP 登录获取 sessionId
 			console.log(`serviceBridge: 正在登录 http://${this.ip}:${this.port}/api/v1/auth/login`);
+			const loginHeaders = new Headers({
+				'Content-Type': 'application/json',
+			});
+			if (this.localToken && isLoopbackIp(this.ip)) {
+				loginHeaders.set('X-Komorebi-Token', this.localToken);
+			}
 			const [loginSuccess, loginResult] = await new Promise<[boolean, any]>((resolve) => {
 				this.fetchWithTimeout(`http://${this.ip}:${this.port}/api/v1/auth/login`, {
 					method: 'post',
 					body: JSON.stringify({
-						username: username || '',
-						passkey: password ? CryptoJS.SHA256(password).toString() : '',
+						username: loginUsername,
+						passkey: loginPassword ? CryptoJS.SHA256(loginPassword).toString() : '',
+						...(this.localToken && isLoopbackIp(this.ip) ? { localToken: this.localToken } : {}),
 					}),
-					headers: new Headers({
-						'Content-Type': 'application/json'
-					}),
+					headers: loginHeaders,
 				}).then((response) => {
 					response.json().then((result) => {
-						resolve([result.isSuccess, result]);
+						resolve([Boolean(result?.isSuccess), result]);
 					}).catch(() => {
 						resolve([false, null]);
 					});
@@ -180,17 +213,24 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 
 			this.sessionId = loginResult.sessionId;
 			this.functionLevel = loginResult.functionLevel;
-			console.log(`serviceBridge: 登录成功，sessionId: ${this.sessionId}, functionLevel: ${this.functionLevel}`);
+			console.log(`serviceBridge: 登录成功，functionLevel: ${this.functionLevel}`);
 
 			// 3. 建立 WebSocket 连接（携带 sessionId）
-			console.log(`serviceBridge: 正在连接 WebSocket ws://${this.ip}:${this.port}/?sessionId=${this.sessionId}`);
-			const ws = new WebSocket(`ws://${this.ip}:${this.port}/?sessionId=${this.sessionId}`);
+			console.log(`serviceBridge: 正在连接 WebSocket ws://${this.ip}:${this.port}/`);
+			const ws = new WebSocket(`ws://${this.ip}:${this.port}/?sessionId=${encodeURIComponent(this.sessionId)}`);
 			this.ws = ws;
 			const 这 = this;
 			wsTimer = window.setTimeout(() => {
+				ws.onopen = null;
+				ws.onclose = null;
+				ws.onerror = null;
+				ws.onmessage = null;
 				try {
 					ws.close();
 				} catch {}
+				if (这.ws === ws) {
+					这.ws = null;
+				}
 				这.sessionId = undefined;
 				这.functionLevel = NaN;
 				finish(false, 'WebSocket 连接超时');

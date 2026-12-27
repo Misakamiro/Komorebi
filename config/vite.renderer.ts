@@ -16,7 +16,7 @@ export default defineConfig({
 		outDir: '../../app/renderer',
 		emptyOutDir: true,
 		minify: process.env./* from mode option */NODE_ENV === 'production' || false,
-		sourcemap: true,
+		sourcemap: process.env.NODE_ENV === 'development',
 		// 如果使用了 lib 字段，vite 会将项目构建为库，此时不输出 index.html
 		// 若有需要可在 rolldownOptions 里配置输入，否则默认是 src/index
 		// lib: {
@@ -36,9 +36,8 @@ export default defineConfig({
 	resolve: {
 		extensions: ['.ts', '.js', '.tsx'],
 		alias: {
-			'@common': path.resolve('src/common'),	// 因为 vite 根目录被设置成 renderer，其 devServer 出来的路径不能再找上一级了，所以需另行处理
-			'@renderer': path.resolve('src/renderer/src'),
-			// '@renderer': './src',	// 生产模式下这样引用不到
+			'@common': path.resolve(__dirname, '../src/common'),
+			'@renderer': path.resolve(__dirname, '../src/renderer/src'),
 		},
 	},
 	plugins: [

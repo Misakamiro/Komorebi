@@ -30,10 +30,13 @@ export const normalizeFilesystemPathForKomorebi = (value?: string) => {
 		return normalized;
 	}
 	if (isForwardSlashUncPath(normalized)) {
-		return `\\\\${normalized.slice(2).replace(/\//g, '\\')}`;
+		return `\\\\${normalized.slice(2).replace(/\//g, '\\').replace(/\\{2,}/g, '\\')}`;
 	}
-	if (isUncPath(normalized) || isWindowsDrivePath(normalized)) {
-		return normalized.replace(/\//g, '\\');
+	if (isUncPath(normalized)) {
+		return `\\\\${normalized.slice(2).replace(/\//g, '\\').replace(/\\{2,}/g, '\\')}`;
+	}
+	if (isWindowsDrivePath(normalized)) {
+		return `${normalized.slice(0, 2)}\\${normalized.slice(2).replace(/\//g, '\\').replace(/^\\+/, '').replace(/\\{2,}/g, '\\')}`;
 	}
 	return normalized;
 };
@@ -57,8 +60,13 @@ export const normalizeDirectoryPathForKomorebi = (value?: string) => {
 	return trimTrailingSeparators(normalized);
 };
 
+const stripQueryIfUrl = (value?: string) => {
+	const stripped = stripOuterQuotes(value);
+	return hasProtocol(stripped) ? stripped.split(/[?#]/, 1)[0] : stripped;
+};
+
 export const getPathBaseName = (value?: string) => {
-	const normalized = trimTrailingSeparators(stripOuterQuotes(value).split(/[?#]/, 1)[0]);
+	const normalized = trimTrailingSeparators(stripQueryIfUrl(value));
 	if (!normalized) {
 		return '';
 	}
@@ -67,9 +75,12 @@ export const getPathBaseName = (value?: string) => {
 };
 
 export const getPathDirName = (value?: string) => {
-	const normalized = trimTrailingSeparators(stripOuterQuotes(value).split(/[?#]/, 1)[0]);
+	const normalized = trimTrailingSeparators(stripQueryIfUrl(value));
 	if (!normalized) {
 		return '.';
+	}
+	if (/^\\\\[^\\]+\\[^\\]+$/.test(normalized)) {
+		return normalized;
 	}
 	const index = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'));
 	if (index < 0) {

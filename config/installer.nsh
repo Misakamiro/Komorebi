@@ -1,6 +1,8 @@
 !macro customInstall
   ${if} ${FileExists} "$INSTDIR\Komorebi.ico"
+    SetOutPath "$INSTDIR"
     ${if} "$newStartMenuLink" != ""
+    ${andIf} ${FileExists} "$newStartMenuLink"
       CreateShortCut "$newStartMenuLink" "$appExe" "" "$INSTDIR\Komorebi.ico" 0 "" "" "${APP_DESCRIPTION}"
       ClearErrors
       WinShell::SetLnkAUMI "$newStartMenuLink" "${APP_ID}"
@@ -8,6 +10,7 @@
 
     ${if} "$newDesktopLink" != ""
     ${andIfNot} ${isNoDesktopShortcut}
+    ${andIf} ${FileExists} "$newDesktopLink"
       CreateShortCut "$newDesktopLink" "$appExe" "" "$INSTDIR\Komorebi.ico" 0 "" "" "${APP_DESCRIPTION}"
       ClearErrors
       WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"

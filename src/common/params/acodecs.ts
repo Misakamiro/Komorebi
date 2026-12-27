@@ -81,7 +81,7 @@ const q100slider: SliderOptions = {
 // #region 预置音频采样率
 
 const [ sr_96000 ,  sr_88200 ,  sr_64000 ,  sr_48000 ,  sr_44100 ,  sr_32000 ,  sr_24000 ,  sr_22050 ,  sr_16000 ,  sr_12000 ,  sr_11025 ,  sr_8000 ,  sr_7350 ] =
-	  ['sr_96000', 'sr_88200', 'sr_64000', 'sr_48000', 'sr_44100', 'sr_32000', 'sr_24000', 'sr_22050', 'sr_16000', 'sr_12000', 'sr_11025', 'sr_8000', 'sr_7350'].map((n) => ({
+	  ['96000', '88200', '64000', '48000', '44100', '32000', '24000', '22050', '16000', '12000', '11025', '8000', '7350'].map((n) => ({
 		type: 'normal' as const, 
 		value: n, label: `${n} Hz`,
 		tooltip: '',
@@ -665,8 +665,8 @@ export const builtInAcodecs: MenuItem<ACodecDetail>[] = [
 		subMenu: [
 			{
 				type: 'normal',
-				value: 'libvo_armwbenc',
-				label: '【默认】libvo_armwbenc',
+				value: 'libvo_amrwbenc',
+				label: '【默认】libvo_amrwbenc',
 				tooltip: '',
 				extra: {
 					rateControl: [
@@ -685,8 +685,8 @@ export const builtInAcodecs: MenuItem<ACodecDetail>[] = [
 		subMenu: [
 			{
 				type: 'normal',
-				value: 'libopencore_armnb',
-				label: '【默认】libopencore_armnb',
+				value: 'libopencore_amrnb',
+				label: '【默认】libopencore_amrnb',
 				tooltip: '',
 				extra: {
 					rateControl: [
@@ -777,12 +777,14 @@ export const getAudioFFmpegParam = function (audioParams: OutputParams_audio) {
 	} // 如果编码为自动，则不设置 acodec 参数，返回空 Array
 	if (audioParams.acodec !== '禁用' && audioParams.acodec !== 'copy') {
 		if (audioParams.vol && audioParams.vol !== 0) {
-			ret.push('-vol');
-			ret.push(volSlider.valueToParam(audioParams.vol));
+			const rawVol = Number(volSlider.valueToParam(audioParams.vol));
+			const gain = Number.isFinite(rawVol) && rawVol > 0 ? (rawVol / 256).toFixed(3) : '1.000';
+			ret.push('-af', `volume=${gain}`);
 		}
 	}
 	if (audioParams.custom) {
-		ret.push(...audioParams.custom.split(' '));
+		const tokens = audioParams.custom.match(/"[^"]*"|'[^']*'|\S+/g) || [];
+		ret.push(...tokens.map((t) => t.replace(/^["']|["']$/g, '')).filter(Boolean));
 	}
 	return ret;
 }
@@ -816,7 +818,7 @@ export const getAudioRateControlParam = function (audioParams: OutputParams_audi
 				} else {
 					if (vtt.type === 'bitrate') {
 						const bps = Math.round(vtt.base * 2 ** (floatValue as number));
-						if (window.frontendSettings.useIEC) {
+						if (window.frontendSettings?.useIEC) {
 							if (bps >= 10 * 1024 ** 2) {
 								return (bps / 1024 ** 2).toFixed(1) + ' Mibps';
 							} else {

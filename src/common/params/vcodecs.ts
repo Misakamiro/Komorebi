@@ -1583,8 +1583,8 @@ export const builtInVcodecs: MenuItem<VCodecDetail>[] = [
 		subMenu: [
 			{
 				type: 'normal',
-				value: 'wmv2',
-				label: '【默认】wmv2',
+				value: 'wmv1',
+				label: '【默认】wmv1',
 				tooltip: '',
 				extra: {
 					rateControl: [
@@ -1927,7 +1927,8 @@ export function getVideoFFmpegParam(videoParams: OutputParams_video) {
 		}
 	} // 如果编码为自动，则不设置 vcodec 参数，返回空 Array
 	if (videoParams.custom) {
-		ret.push(...videoParams.custom.split(' '));
+		const tokens = videoParams.custom.match(/"[^"]*"|'[^']*'|\S+/g) || [];
+		ret.push(...tokens.map((t) => t.replace(/^["']|["']$/g, '')).filter(Boolean));
 	}
 	return ret;
 }

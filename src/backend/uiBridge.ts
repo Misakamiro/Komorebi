@@ -16,7 +16,7 @@ import { getSingleArgvValue } from '@common/utils';
 import localConfig from '@common/localConfig';
 import { FFBoxService } from './FFBoxService';
 import { getOs, log } from './utils';
-import { sessionManager } from './utils/sessionManager';
+import { sessionManager, constantTimeEqual } from './utils/sessionManager';
 import { webhookManager } from './utils/webhookManager';
 
 interface Client {
@@ -31,16 +31,79 @@ let koa: Koa | null;
 let wss: WebSocket.Server | null;
 let clients = new Map<string, Client>();
 let ffboxService: FFBoxService | null;
+let boundHost = '127.0.0.1';
+const loginFailures = new Map<string, { count: number; resetAt: number }>();
 
 const uploadDir = path.resolve(os.tmpdir(), 'FFBoxUploadCache'); // 文件上传目录
 const downloadDir = path.resolve(os.tmpdir(), 'FFBoxDownloadCache'); // 文件下载目录
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
+const MAX_UPLOAD_CHUNK_BYTES = 256 * 1024 * 1024;
+
+const getLocalIpcToken = (): string => (process.env.KOMOREBI_IPC_TOKEN || '').trim();
+const maskToken = (token?: string | null): string => {
+	if (!token) return '(none)';
+	return token.length <= 8 ? '***' : `${token.slice(0, 4)}...${token.slice(-4)}`;
+};
+
+export function isLoopbackBindHost(host: string): boolean {
+	const normalized = (host || '').trim().toLowerCase();
+	return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1';
+}
+
+export function isAllowedHostHeader(hostHeader: string | undefined, bindHost = boundHost): boolean {
+	if (!isLoopbackBindHost(bindHost)) {
+		return true;
+	}
+	if (!hostHeader) {
+		return true;
+	}
+	const normalized = hostHeader.trim().toLowerCase();
+	return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(normalized);
+}
+
+export function isAllowedOrigin(origin: string | undefined, bindHost = boundHost): boolean {
+	if (!origin) {
+		return true;
+	}
+	if (origin === 'null') {
+		return true;
+	}
+	try {
+		const parsed = new URL(origin);
+		if (parsed.protocol === 'file:') {
+			return true;
+		}
+		const hostname = parsed.hostname.toLowerCase();
+		if (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === '[::1]') {
+			return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+		}
+		return !isLoopbackBindHost(bindHost);
+	} catch {
+		return false;
+	}
+}
+
+const isRemoteRequest = (ctx: Koa.Context): boolean => {
+	const hostname = (ctx.URL?.hostname || '').toLowerCase();
+	return hostname !== 'localhost' && hostname !== '127.0.0.1' && hostname !== '::1' && hostname !== '[::1]';
+};
+
+const formatContentDisposition = (rawName: string): string => {
+	const cleaned = path.basename(String(rawName || 'download')).replace(/["\r\n\\]/g, '_');
+	const asciiFallback = cleaned.replace(/[^\x20-\x7e]/g, '_').replace(/[;,]/g, '_') || 'download';
+	return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(cleaned)}`;
+};
 
 export function resolveSafeUploadPath(rawName: unknown, baseDir = uploadDir): string | null {
 	if (typeof rawName !== 'string') {
 		return null;
 	}
 	const trimmed = rawName.trim();
-	if (!trimmed || trimmed.includes('\0') || /[\\/]/.test(trimmed)) {
+	if (!trimmed || trimmed.length > 180 || trimmed.includes('\0') || /[\\/]/.test(trimmed) || /[. ]$/.test(rawName) || /[. ]$/.test(trimmed)) {
+		return null;
+	}
+	if (WINDOWS_RESERVED_NAME_RE.test(trimmed)) {
 		return null;
 	}
 	const baseName = path.basename(trimmed);
@@ -58,114 +121,130 @@ export function resolveSafeUploadPath(rawName: unknown, baseDir = uploadDir): st
 const uiBridge = {
 	init(self: FFBoxService): void {
 		ffboxService = self;
-		const uploadDirCheck = new Promise((resolve) => {
-			fs.access(uploadDir, fs.constants.F_OK, (err) => {
-				return resolve(err ? false : true);
-			});
-		});
-		const downloadDirCheck = new Promise((resolve) => {
-			fs.access(downloadDir, fs.constants.F_OK, (err) => {
-				return resolve(err ? false : true);
-			});
-		});
-		Promise.all([uploadDirCheck, downloadDirCheck]).then((values) => {
-			if (!values.every((value) => value)) {
-				log.info('创建缓存文件夹', uploadDir, downloadDir);
-				fs.mkdir(uploadDir, () => {});
-				fs.mkdir(downloadDir, () => {});
-			}
-		});
-		// koaBody({
-		// 	multipart: true,
-		// 	formidable: {
-		// 		maxFileSize: 1024 ** 4, // 设置上传文件大小最大限制为 1TiB，默认 2MB
-		// 		uploadDir,
-		// 	},
-		// });
+		try {
+			fs.mkdirSync(uploadDir, { recursive: true });
+			fs.mkdirSync(downloadDir, { recursive: true });
+		} catch (err) {
+			log.warn('创建缓存文件夹失败', err);
+		}
 	},
 
 	listen(): void {
 		koa = new Koa();
+		const port = +(getSingleArgvValue('--port') || 33269);
+		const rawHost = getSingleArgvValue('--host');
+		boundHost = typeof rawHost === 'string' && rawHost.trim() ? rawHost.trim() : '127.0.0.1';
 
-		// 初始化响应头和响应码
+		const jsonBodyParser = koaBody({
+			multipart: false,
+			jsonLimit: '2mb',
+			formLimit: '2mb',
+			textLimit: '2mb',
+		});
+
+		// Host/Origin 安全边界 + CORS + 通用错误处理
 		koa.use(async (ctx, next) => {
-			const authHeader = ctx.get('Authorization');
-			const sessionId = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
-		
-			log.dev('收到请求', sessionId, ctx.request.method, ctx.request.url);
-			ctx.response.set('Access-Control-Allow-Origin', '*');
-			ctx.response.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+			const hostHeader = ctx.get('Host');
+			if (!isAllowedHostHeader(hostHeader, boundHost)) {
+				ctx.status = 403;
+				ctx.body = { error: 'Forbidden host header' };
+				return;
+			}
+			const origin = ctx.get('Origin');
+			if (origin) {
+				if (!isAllowedOrigin(origin, boundHost)) {
+					ctx.status = 403;
+					ctx.body = { error: 'Forbidden cross-origin request' };
+					return;
+				}
+				ctx.response.set('Access-Control-Allow-Origin', origin);
+				ctx.response.set('Vary', 'Origin');
+			}
+			ctx.response.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Komorebi-Token');
 			ctx.response.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
 			ctx.response.set('Access-Control-Max-Age', '86400');
+
+			const authHeader = ctx.get('Authorization');
+			const sessionId = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+			log.dev('收到请求', maskToken(sessionId), ctx.request.method, ctx.request.path);
+
 			if (ctx.request.method === 'OPTIONS') {
 				ctx.response.status = 204;
-				// ctx.response.message = '多 9 余';
-				return;	// 直接返回，不走后续逻辑
-			}
-			if (ctx.path.startsWith('/download')) {
-				const rawBaseName = (ctx.query.fileBaseName as string) || path.basename(ctx.path);
-				const safeBaseName = path.basename(rawBaseName).replace(/["\r\n]/g, '');
-				ctx.response.set('Content-Disposition', `attachment; filename="${encodeURI(safeBaseName)}"`);
+				return;
 			}
 			try {
 				await next();
 			} catch (err) {
-				console.log(err);
+				log.error('HTTP 请求异常', ctx.request.method, ctx.request.path, err);
 				ctx.status = 500;
 				ctx.body = { error: 'Internal Server Error' };
 			}
 		});
 
-		// 读取请求体 - 添加错误处理捕获不可解析的请求
+		// 非 multipart 请求体解析（multipart 仅在鉴权后的 /api/v1/upload/file 启用）
 		koa.use(async (ctx, next) => {
+			if (ctx.path === '/api/v1/upload/file') {
+				await next();
+				return;
+			}
+			let enteredNext = false;
 			try {
-				await koaBody({
-					multipart: true,
-					formidable: {
-						maxFileSize: 1024 ** 4, // 设置上传文件大小最大限制为 1TiB，默认 2MB
-						uploadDir,
-					},
-				})(ctx, next);
+				await jsonBodyParser(ctx, async () => {
+					enteredNext = true;
+					await next();
+				});
 			} catch (err: any) {
-				// 客户端发送了不可解析的数据，返回 400 Bad Request
-				log.warn('请求体解析失败', err.message, ctx.request.url);
+				if (enteredNext) {
+					throw err;
+				}
+				log.warn('请求体解析失败', err?.message || err, ctx.request.path);
 				ctx.status = 400;
 				ctx.body = { error: 'Request body is invalid data' };
 			}
 		});
 
-		// 下载资源响应
-		const staticServer = koaStatic(`${os.tmpdir()}/FFBoxDownloadCache`);
-		koa.use(koaMount('/download', staticServer));
+		// 下载资源响应（受鉴权保护）
+		const staticServer = koaStatic(downloadDir);
+		koa.use(koaMount('/download', async (ctx, next) => {
+			await optionalAuth(ctx, async () => {
+				const rawBaseName = (ctx.query.fileBaseName as string) || path.basename(ctx.path);
+				ctx.response.set('Content-Disposition', formatContentDisposition(rawBaseName));
+				await staticServer(ctx, next);
+			});
+		}));
 
 		// 路由
 		const router = getRouter();
 		koa.use(router.routes());
 
 		server = Http.createServer(koa.callback());
+		server.on('error', (error: Error) => {
+			log.error('HTTP 服务监听出错', error);
+			ffboxService?.emit('serverError', { error });
+		});
 
 		// WebSocket 改为 noServer 模式
 		wss = new WebSocket.Server({ noServer: true });
 
-		// 手动处理 WebSocket 升级请求
+		// 手动处理 WebSocket 升级请求（含 Host / Origin 校验）
 		server.on('upgrade', (request, socket, head) => {
+			if (!isAllowedHostHeader(request.headers.host, boundHost) || !isAllowedOrigin(request.headers.origin, boundHost)) {
+				socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+				socket.destroy();
+				return;
+			}
 			const pathname = new URL(request.url || '/', 'http://localhost').pathname;
 			if (pathname === '/') {
-				// 主 WebSocket（UI-Service 事件）
 				wss!.handleUpgrade(request, socket, head, (ws) => {
 					wss!.emit('connection', ws, request);
 				});
 			} else {
-				// 拒绝其他路径的 WebSocket 升级
 				socket.destroy();
 			}
 		});
 
-		const port = +(getSingleArgvValue('--port') || 33269);
-		const rawHost = getSingleArgvValue('--host');
-		const host = typeof rawHost === 'string' && rawHost.trim() ? rawHost.trim() : '127.0.0.1';
-		server.listen(port, host);
-		log.info(`HTTP/WebSocket 服务开始监听 ${host}:${port}。`);
+		server.listen(port, boundHost);
+		log.info(`HTTP/WebSocket 服务开始监听 ${boundHost}:${port}。`);
 
 		// 挂载主 WebSocket 服务器相关事件
 		wss.on('connection', mountWebSocketEvents);
@@ -218,7 +297,7 @@ function mountWebSocketEvents(ws: WebSocket, request: Http.IncomingMessage): voi
 	// 检查是否已有该 sessionId 的连接，如果有则断开旧连接
 	const existingClient = clients.get(sessionId);
 	if (existingClient) {
-		log.info(`客户端重复连接，断开旧连接。sessionId：${sessionId}`);
+		log.info(`客户端重复连接，断开旧连接。sessionId：${maskToken(sessionId)}`);
 		existingClient.ws.close(4002, 'Replaced by new connection');
 	}
 
@@ -230,10 +309,12 @@ function mountWebSocketEvents(ws: WebSocket, request: Http.IncomingMessage): voi
 		functionLevel: session.functionLevel,
 	};
 	clients.set(sessionId, client);
-	log.info(`新客户端接入：${address}。sessionId：${sessionId}，用户：${session.username || '(匿名)'}。当前客户端数量：${clients.size}。`);
+	log.info(`新客户端接入：${address}。sessionId：${maskToken(sessionId)}，用户：${session.username || '(匿名)'}。当前客户端数量：${clients.size}。`);
 
 	ws.on('close', function (code: number, reason: Buffer) {
-		clients.delete(sessionId);
+		if (clients.get(sessionId) === client) {
+			clients.delete(sessionId);
+		}
 		log.info(`客户端连接关闭：${address}。当前客户端数量：${clients.size}。`, code, reason.toString());
 	});
 	ws.on('error', function (err: Error) {
@@ -245,7 +326,9 @@ function mountWebSocketEvents(ws: WebSocket, request: Http.IncomingMessage): voi
 		event: 'connected',
 		payload: { timestamp: Date.now() },
 	};
-	ws.send(JSON.stringify(data));
+	try {
+		ws.send(JSON.stringify(data));
+	} catch {}
 }
 
 /**
@@ -266,14 +349,20 @@ function mountEventFromService(): void {
 	];
 	for (const event of eventsEnum) {
 		ffboxService.on(event, (payload: FFBoxServiceEventParam[keyof FFBoxServiceEventParam]) => {
+			if (clients.size === 0) return;
+			const serialized = JSON.stringify({ event, payload } as FFBoxServiceEventApi);
 			for (const client of clients.values()) {
-				if (client.ws.readyState === WebSocket.OPEN) {
-					const data: FFBoxServiceEventApi = {
-						event,
-						payload,
-					};
-					log.dev('触发信息：', data);
-					client.ws.send(JSON.stringify(data));
+				if (client.ws.readyState !== WebSocket.OPEN) {
+					continue;
+				}
+				if (client.ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+					log.warn(`客户端发送缓冲区过大，跳过本次推送：${maskToken(client.sessionId)}`);
+					continue;
+				}
+				try {
+					client.ws.send(serialized);
+				} catch (err) {
+					log.warn(`WebSocket 推送失败：${maskToken(client.sessionId)}`, err);
 				}
 			}
 		});
@@ -284,14 +373,32 @@ function mountEventFromService(): void {
 
 // #region HTTP 路由
 
+const hasValidLocalToken = (ctx: Koa.Context): boolean => {
+	const expected = getLocalIpcToken();
+	if (!expected) {
+		return false;
+	}
+	const headerToken = ctx.get('X-Komorebi-Token');
+	if (headerToken && constantTimeEqual(headerToken, expected)) {
+		return true;
+	}
+	const authHeader = ctx.get('Authorization');
+	if (authHeader?.startsWith('Bearer ') && constantTimeEqual(authHeader.slice(7), expected)) {
+		return true;
+	}
+	return false;
+};
+
 /**
  * 可选鉴权中间件
  * - 有 sessionId 时验证 sessionId
- * - 无 sessionId 时检查是否允许无密码访问
+ * - 桌面启动携带 KOMOREBI_IPC_TOKEN 时，无 sessionId 必须校验本地 Token
+ * - 独立启动且无 KOMOREBI_IPC_TOKEN 时，仅在未设置密码时允许访问
  */
 async function optionalAuth(ctx: Koa.Context, next: () => Promise<void>): Promise<void> {
 	const authHeader = ctx.get('Authorization');
-	const sessionId = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+	const querySessionId = typeof ctx.query?.sessionId === 'string' ? ctx.query.sessionId : null;
+	const sessionId = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : querySessionId;
 
 	if (sessionId) {
 		const session = sessionManager.verifySession(sessionId);
@@ -301,8 +408,27 @@ async function optionalAuth(ctx: Koa.Context, next: () => Promise<void>): Promis
 			await next();
 			return;
 		}
+		if (hasValidLocalToken(ctx)) {
+			ctx.state.isLocalToken = true;
+			ctx.state.functionLevel = 100;
+			await next();
+			return;
+		}
 		ctx.status = 401;
 		ctx.body = { error: 'Invalid session' };
+		return;
+	}
+
+	if (hasValidLocalToken(ctx)) {
+		ctx.state.isLocalToken = true;
+		ctx.state.functionLevel = 100;
+		await next();
+		return;
+	}
+
+	if (getLocalIpcToken()) {
+		ctx.status = 401;
+		ctx.body = { error: 'Authentication required' };
 		return;
 	}
 
@@ -311,8 +437,7 @@ async function optionalAuth(ctx: Koa.Context, next: () => Promise<void>): Promis
 		const defaultAdmin = users?.find((u: any) => u.username === '');
 		return !defaultAdmin || !defaultAdmin.passkey;
 	}
-	
-	// 无 sessionId 时检查是否允许无密码访问
+
 	if (await isPasswordlessAllowed()) {
 		ctx.state.isAnonymous = true;
 		ctx.state.functionLevel = 100;
@@ -326,53 +451,41 @@ async function optionalAuth(ctx: Koa.Context, next: () => Promise<void>): Promis
 
 function getRouter(): Router {
 	const router = new Router();
+	const uploadBodyParser = koaBody({
+		multipart: true,
+		formidable: {
+			maxFileSize: MAX_UPLOAD_CHUNK_BYTES,
+			uploadDir,
+		},
+	});
 
 	// #region 认证模块
 
-	/**
-	 * @openapi
-	 * /api/v1/auth/login:
-	 *   post:
-	 *     summary: 用户登录
-	 *     requestBody:
-	 *       required: true
-	 *       content:
-	 *         application/json:
-	 *           schema:
-	 *             type: object
-	 *             properties:
-	 *               username:
-	 *                 type: string
-	 *               passkey:
-	 *                 type: string
-	 *                 description: SHA256 哈希后的密码
-	 *     responses:
-	 *       200:
-	 *         description: 登录结果
-	 *         content:
-	 *           application/json:
-	 *             schema:
-	 *               type: object
-	 *               properties:
-	 *                 isUserExist:
-	 *                   type: boolean
-	 *                 isSuccess:
-	 *                   type: boolean
-	 *                   description: 密码不正确则失败
-	 *                 sessionId:
-	 *                   type: string
-	 *                 functionLevel:
-	 *                   type: integer
-	 *                   description: 暂无实际作用
-	 */
 	router.post('/api/v1/auth/login', async function (ctx) {
-		if (!ctx.request.body) {
+		if (!ctx.request.body || typeof ctx.request.body !== 'object') {
 			ctx.status = 400;
 			ctx.body = { error: 'Missing request body' };
 			return;
 		}
 
-		const { username, passkey } = ctx.request.body;
+		const clientIp = ctx.ip || 'unknown';
+		const now = Date.now();
+		const failureState = loginFailures.get(clientIp);
+		if (failureState && failureState.resetAt > now && failureState.count >= 20) {
+			ctx.status = 429;
+			ctx.body = { isUserExist: false, isSuccess: false, error: 'Too many login attempts' };
+			return;
+		}
+
+		const { username, passkey, localToken } = ctx.request.body;
+		const expectedLocalToken = getLocalIpcToken();
+		const localTokenValid = Boolean(
+			expectedLocalToken && (
+				hasValidLocalToken(ctx) ||
+				(typeof localToken === 'string' && constantTimeEqual(localToken, expectedLocalToken))
+			)
+		);
+
 		const users = await localConfig.get('service.users') as any[]
 			|| [{ username: "", passkey: "", maxFunctionLevel: 100 }];
 
@@ -380,12 +493,19 @@ function getRouter(): Router {
 		const user = users.find((u: any) => u.username === (username || ''));
 
 		if (!user) {
+			const nextCount = failureState && failureState.resetAt > now ? failureState.count + 1 : 1;
+			loginFailures.set(clientIp, { count: nextCount, resetAt: now + 60000 });
 			ctx.body = { isUserExist: false, isSuccess: false };
 			return;
 		}
 
-		// 验证密码（空密码直接通过）
-		if (!user.passkey || user.passkey === passkey) {
+		const hasPassword = Boolean(user.passkey);
+		const passwordOk = hasPassword
+			? (typeof passkey === 'string' && constantTimeEqual(String(user.passkey), passkey))
+			: (!expectedLocalToken || localTokenValid);
+
+		if (passwordOk || localTokenValid) {
+			loginFailures.delete(clientIp);
 			const sessionId = sessionManager.createSession(user.username || '', user.maxFunctionLevel);
 			ctx.body = {
 				isUserExist: true,
@@ -394,8 +514,29 @@ function getRouter(): Router {
 				functionLevel: user.maxFunctionLevel,
 			};
 		} else {
+			const nextCount = failureState && failureState.resetAt > now ? failureState.count + 1 : 1;
+			loginFailures.set(clientIp, { count: nextCount, resetAt: now + 60000 });
+			if (!hasPassword && expectedLocalToken) {
+				ctx.status = 401;
+			}
 			ctx.body = { isUserExist: true, isSuccess: false };
 		}
+	});
+
+	router.post('/api/v1/auth/logout', optionalAuth, async function (ctx) {
+		const authHeader = ctx.get('Authorization');
+		const sessionId = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+		if (sessionId) {
+			sessionManager.removeSession(sessionId);
+			const client = clients.get(sessionId);
+			if (client) {
+				clients.delete(sessionId);
+				try {
+					client.ws.close(1000, 'Logged out');
+				} catch {}
+			}
+		}
+		ctx.body = { success: true };
 	});
 
 	// #endregion
@@ -459,12 +600,17 @@ function getRouter(): Router {
 			return;
 		}
 		const { taskName, outputParams } = ctx.request.body;
-		const isRemote = ctx.URL.hostname !== 'localhost' && ctx.URL.hostname !== '127.0.0.1';
+		const isRemote = isRemoteRequest(ctx);
 		const result = await ffboxService!.taskAdd(taskName, outputParams as OutputParams, isRemote);
 		ctx.body = result;
 	});
 
 	router.post('/api/v1/tasks/ncm', optionalAuth, async function (ctx) {
+		if (isRemoteRequest(ctx)) {
+			ctx.status = 403;
+			ctx.body = { error: 'NCM tasks are restricted to local requests' };
+			return;
+		}
 		if (!ctx.request.body) {
 			ctx.status = 400;
 			ctx.body = { error: 'Missing request body' };
@@ -475,12 +621,22 @@ function getRouter(): Router {
 	});
 
 	router.put('/api/v1/tasks/ncm/parameters', optionalAuth, async function (ctx) {
+		if (isRemoteRequest(ctx)) {
+			ctx.status = 403;
+			ctx.body = { error: 'NCM tasks are restricted to local requests' };
+			return;
+		}
 		if (!ctx.request.body) {
 			ctx.status = 400;
 			ctx.body = { error: 'Missing request body' };
 			return;
 		}
 		const { ids, params } = ctx.request.body;
+		if (!Array.isArray(ids)) {
+			ctx.status = 400;
+			ctx.body = { error: 'ids must be an array' };
+			return;
+		}
 		await ffboxService!.setNcmParameters(ids, params as NcmTaskParams);
 		ctx.body = { success: true };
 	});
@@ -555,7 +711,7 @@ function getRouter(): Router {
 	 *               $ref: '#/components/schemas/SuccessResponse'
 	 */
 	router.delete('/api/v1/tasks/:id', optionalAuth, async function (ctx) {
-		ffboxService!.taskDelete(+ctx.params.id);
+		await ffboxService!.taskDelete(+ctx.params.id);
 		ctx.body = { success: true };
 	});
 
@@ -582,7 +738,7 @@ function getRouter(): Router {
 	 *               $ref: '#/components/schemas/SuccessResponse'
 	 */
 	router.post('/api/v1/tasks/:id/start', optionalAuth, async function (ctx) {
-		ffboxService!.taskStart(+ctx.params.id);
+		await ffboxService!.taskStart(+ctx.params.id);
 		ctx.body = { success: true };
 	});
 
@@ -609,7 +765,7 @@ function getRouter(): Router {
 	 *               $ref: '#/components/schemas/SuccessResponse'
 	 */
 	router.post('/api/v1/tasks/:id/ready', optionalAuth, async function (ctx) {
-		ffboxService!.taskReady(+ctx.params.id);
+		await ffboxService!.taskReady(+ctx.params.id);
 		ctx.body = { success: true };
 	});
 
@@ -731,7 +887,12 @@ function getRouter(): Router {
 			return;
 		}
 		const { ids, params } = ctx.request.body;
-		ffboxService!.setParameters(ids, params);
+		if (!Array.isArray(ids) || !Array.isArray(params)) {
+			ctx.status = 400;
+			ctx.body = { error: 'ids and params must be arrays' };
+			return;
+		}
+		await ffboxService!.setParameters(ids, params);
 		ctx.body = { success: true };
 	});
 
@@ -825,7 +986,7 @@ function getRouter(): Router {
 			return;
 		}
 		const { isUploading } = ctx.request.body;
-		ffboxService!.setUploadStatus(+ctx.params.id, isUploading);
+		await ffboxService!.setUploadStatus(+ctx.params.id, Boolean(isUploading));
 		ctx.body = { success: true };
 	});
 
@@ -839,7 +1000,7 @@ function getRouter(): Router {
 			return;
 		}
 		const { reason } = ctx.request.body;
-		ffboxService!.trailLimit_stopTranscoding(+ctx.params.id, reason, true);
+		await ffboxService!.trailLimit_stopTranscoding(+ctx.params.id, reason, true);
 		ctx.body = { success: true };
 	});
 
@@ -932,7 +1093,7 @@ function getRouter(): Router {
 	 *               $ref: '#/components/schemas/SuccessResponse'
 	 */
 	router.post('/api/v1/queue/start', optionalAuth, async function (ctx) {
-		ffboxService!.queueStart();
+		await ffboxService!.queueStart();
 		ctx.body = { success: true };
 	});
 
@@ -1226,32 +1387,53 @@ function getRouter(): Router {
 	 *             schema:
 	 *               $ref: '#/components/schemas/SuccessResponse'
 	 */
-	router.post('/api/v1/upload/file', optionalAuth, async function (ctx) {
-		if (!ctx.request.files || !ctx.request.files.file) {
+	router.post('/api/v1/upload/file', optionalAuth, async (ctx, next) => {
+		try {
+			fs.mkdirSync(uploadDir, { recursive: true });
+			await uploadBodyParser(ctx, next);
+		} catch (err: any) {
+			log.warn('上传请求解析失败', err?.message || err);
+			ctx.status = 400;
+			ctx.body = { error: 'Invalid multipart upload' };
+		}
+	}, async function (ctx) {
+		const rawFile = ctx.request.files?.file;
+		const uploadedFiles = Array.isArray(rawFile) ? rawFile : rawFile ? [rawFile] : [];
+		const file = uploadedFiles[0] as any;
+		const cleanupExtras = (skipPath?: string) => {
+			for (const entry of uploadedFiles as any[]) {
+				if (entry?.filepath && entry.filepath !== skipPath) {
+					fs.unlink(entry.filepath, () => {});
+				}
+			}
+		};
+		if (!file?.filepath) {
+			cleanupExtras();
 			ctx.status = 400;
 			ctx.body = { error: 'Missing file' };
 			return;
 		}
-		const file = ctx.request.files.file as any;
 		const body = ctx.request.body;
 		log.info('收到文件', file.originalFilename);
 		const destPath = resolveSafeUploadPath(body?.name);
 		if (!destPath) {
-			if (file?.filepath) {
-				fs.unlink(file.filepath, () => {});
-			}
+			cleanupExtras();
 			ctx.status = 400;
 			ctx.body = { error: 'Invalid file name' };
 			return;
 		}
+		let moved = false;
 		try {
 			fs.renameSync(file.filepath, destPath);
+			moved = true;
 			log.info('文件已缓存至', destPath);
 			ctx.body = { success: true };
 		} catch (error) {
 			log.error('文件重命名失败', error);
 			ctx.status = 500;
 			ctx.body = { error: 'Failed to save file' };
+		} finally {
+			cleanupExtras(moved ? file.filepath : undefined);
 		}
 	});
 
@@ -1259,39 +1441,8 @@ function getRouter(): Router {
 
 	// ==================== 人品模块 ====================
 
-	/**
-	 * @openapi
-	 * /api/v1/activation:
-	 *   post:
-	 *     summary: 激活 FFBoxService
-	 *     requestBody:
-	 *       required: true
-	 *       content:
-	 *         application/json:
-	 *           schema:
-	 *             type: object
-	 *             properties:
-	 *               userInput:
-	 *                 type: string
-	 *     responses:
-	 *       200:
-	 *         description: 激活结果
-	 *         content:
-	 *           application/json:
-	 *             schema:
-	 *               type: string
-	 *       400:
-	 *         description: 激活码无效
-	 *         content:
-	 *           application/json:
-	 *             schema:
-	 *               type: object
-	 *               properties:
-	 *                 error:
-	 *                   type: string
-	 */
-	router.post('/api/v1/activation', async function (ctx) {
-		if (!ctx.request.body?.userInput) {
+	router.post('/api/v1/activation', optionalAuth, async function (ctx) {
+		if (!ctx.request.body?.userInput || typeof ctx.request.body.userInput !== 'string') {
 			ctx.status = 400;
 			ctx.body = { error: 'Missing activation code' };
 			return;
@@ -1299,10 +1450,17 @@ function getRouter(): Router {
 		const userInput = ctx.request.body.userInput;
 		const fixedCode = 'd324c697ebfc42b7';
 		const key = ffboxService!.machineId + fixedCode;
-		const decrypted = CryptoJS.AES.decrypt(userInput, key);
-		const activationResult = CryptoJS.enc.Utf8.stringify(decrypted);
-		if (parseInt(activationResult).toString() === activationResult) {
-			ffboxService!.functionLevel = parseInt(activationResult);
+		let activationResult = '';
+		try {
+			const decrypted = CryptoJS.AES.decrypt(userInput, key);
+			activationResult = CryptoJS.enc.Utf8.stringify(decrypted);
+		} catch {
+			ctx.status = 400;
+			ctx.body = { error: 'Unrecognizable activation code' };
+			return;
+		}
+		if (activationResult && parseInt(activationResult, 10).toString() === activationResult) {
+			ffboxService!.functionLevel = parseInt(activationResult, 10);
 			localConfig.set('userInfo.activationCode', userInput);
 			const returnEncrypted = CryptoJS.AES.encrypt(activationResult, fixedCode).toString();
 			ctx.body = returnEncrypted;
@@ -1408,8 +1566,13 @@ function getRouter(): Router {
 			ctx.body = { error: 'Missing request body' };
 			return;
 		}
-		const webhook = webhookManager.create(ctx.request.body as CreateWebhookRequest);
-		ctx.body = { ...webhook, secret: undefined as string | undefined };
+		try {
+			const webhook = webhookManager.create(ctx.request.body as CreateWebhookRequest);
+			ctx.body = { ...webhook, secret: undefined as string | undefined };
+		} catch (error) {
+			ctx.status = 400;
+			ctx.body = { error: error instanceof Error ? error.message : 'Invalid webhook payload' };
+		}
 	});
 
 	/**
@@ -1480,13 +1643,18 @@ function getRouter(): Router {
 			ctx.body = { error: 'Missing request body' };
 			return;
 		}
-		const webhook = webhookManager.update(ctx.params.id, ctx.request.body as UpdateWebhookRequest);
-		if (!webhook) {
-			ctx.status = 404;
-			ctx.body = { error: 'Webhook not found' };
-			return;
+		try {
+			const webhook = webhookManager.update(ctx.params.id, ctx.request.body as UpdateWebhookRequest);
+			if (!webhook) {
+				ctx.status = 404;
+				ctx.body = { error: 'Webhook not found' };
+				return;
+			}
+			ctx.body = { ...webhook, secret: undefined as string | undefined };
+		} catch (error) {
+			ctx.status = 400;
+			ctx.body = { error: error instanceof Error ? error.message : 'Invalid webhook payload' };
 		}
-		ctx.body = { ...webhook, secret: undefined as string | undefined };
 	});
 
 	/**

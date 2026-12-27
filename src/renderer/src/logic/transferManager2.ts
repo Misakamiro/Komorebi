@@ -150,6 +150,14 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 	const segment = fileSize < 1 * 1000 * 1000 * 1000 ? 4 * 1000 * 1000 : 20 * 1000 * 1000;	// 小文件使用小分段，便于控制续传；大文件使用大分段，提高性能。但不能用太大的分段，否则在校验阶段会 OOM
 	// 基础信息收集完成，返回 file，剩余校验和上传工作在 timeout 后进行
 	setTimeout(async () => {
+		const releaseIdleWorkers = (activeCount: number) => {
+			if (!activeCount && hashWorkers.length) {
+				hashWorkers.forEach((worker) => worker.terminate());
+				hashWorkers.splice(0, hashWorkers.length);
+				hashWorkerRunningList.splice(0, hashWorkerRunningList.length);
+			}
+		};
+		try {
 		const appStore = useAppStore();
 		server.entity.setUploadStatus(taskId, true);
 
@@ -283,18 +291,13 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 			ts2.on('allDone', () => {
 				if (readDone !== 'cancelled') {
 					console.log(`【${file.fileBaseName}】哈希全部完成`);
-					if (!ts2.globalPool.size) {
-						hashWorkers.forEach((worker) => worker.terminate());
-						hashWorkers.splice(0, hashWorkers.length);
-						hashWorkerRunningList.splice(0, hashWorkerRunningList.length);
-						console.log('已释放 workers');
-					}
-					// hashDone = true;
+					releaseIdleWorkers(ts2.globalPool.size);
 					resolve(0);
 				} else {
 					console.log(`【${file.fileBaseName}】上传中止`);
 					file.status = 'error';
-					reject(0);
+					releaseIdleWorkers(ts2.globalPool.size);
+					reject(new Error('upload_cancelled'));
 				}
 			});
 		});
@@ -388,6 +391,7 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 					}
 
 					let tryCount = 0;
+					let lastError: Error | undefined;
 					while (tryCount++ < 3) {
 						chunk.status = 'uploading';
 						chunk.transferred = 0;
@@ -395,62 +399,66 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 							await new Promise((resolve, reject) => {
 								const form = new FormData();
 								form.append('name', chunk.hash);
-								// form.append('file', file);
 								const file_blob = new Blob([chunk.buffer]);
 								form.append('file', file_blob, chunk.hash);
 								const xhr = new XMLHttpRequest();
+								xhr.timeout = 60000;
 								const abortFunc = () => xhr.abort();
+								const cleanup = () => {
+									chunk.abortController.signal.removeEventListener('abort', abortFunc);
+								};
 								chunk.abortController.signal.addEventListener('abort', abortFunc);
 								xhr.upload.addEventListener('progress', (event) => {
-									// let progress = event.loaded / event.total;
-									// const transferred = task.transferProgressLog.transferred;
-									// transferred.push([new Date().getTime() / 1000 - lastStarted, event.loaded]);
 									chunk.transferred = event.loaded;
 								}, false);
-								xhr.onreadystatechange = () =>{
-									if (xhr.readyState !== 0) {
-										if (xhr.status >= 400 && xhr.status < 500) {
-											reject('网络请求故障');
-										} else if (xhr.status >= 500 && xhr.status < 600) {
-											reject('服务器故障');
-										}
+								xhr.onload = () => {
+									cleanup();
+									if (xhr.status >= 200 && xhr.status < 300) {
+										console.log(`【${chunk.file.fileBaseName}】【${chunkIndex}】【${chunk.hash}】发送完成`);
+										chunk.buffer = undefined; // 释放内存
+										resolve(0);
+									} else if (xhr.status >= 400 && xhr.status < 500) {
+										reject(new Error(`网络请求故障 (${xhr.status})`));
+									} else {
+										reject(new Error(`服务器故障 (${xhr.status})`));
 									}
 								};
-								xhr.onload = () => {
-									console.log(`【${chunk.file.fileBaseName}】【${chunkIndex}】【${chunk.hash}】发送完成`);
-									chunk.buffer = undefined; // 释放内存
-									chunk.abortController.signal.removeEventListener('abort', abortFunc);
-									resolve(0);
+								xhr.onerror = () => {
+									cleanup();
+									reject(new Error('网络连接中断'));
+								};
+								xhr.ontimeout = () => {
+									cleanup();
+									reject(new Error('分片上传超时'));
 								};
 								xhr.onabort = () => {
-									chunk.abortController.signal.removeEventListener('abort', abortFunc);
-									reject('paused');
+									cleanup();
+									reject(new Error('paused'));
 								};
 								xhr.open('post', `http://${server.entity.ip}:${server.entity.port}/api/v1/upload/file/`, true);
-								// xhr.setRequestHeader('Content-Type', 'multipart/form-data');
 								xhr.setRequestHeader('Authorization', `Bearer ${server.entity.sessionId}`);
 								xhr.send(form);
 							});
 							chunk.status = 'finished';
 							chunk.transferred = chunk.size;
-							break;	// 离开重试循环
-						} catch (e) {
-							if (e.message === 'paused') {
+							lastError = undefined;
+							break;
+						} catch (err) {
+							lastError = err instanceof Error ? err : new Error(String(err));
+							if (lastError.message === 'paused') {
 								chunk.status = 'paused';
 								file.status = 'paused';
-								console.log(`【${chunk.file.fileBaseName}】【${chunkIndex}】【${chunk.hash}】上传暂停`);
-								throw `【${chunk.file.fileBaseName}】【${chunkIndex}】【${chunk.hash}】${e.message}，上传暂停`;
-							} else {
-								chunk.status = 'error';
-								file.status = 'error';
-								console.log(`【${chunk.file.fileBaseName}】【${chunkIndex}】【${chunk.hash}】上传失败`);
-								throw `【${chunk.file.fileBaseName}】【${chunkIndex}】【${chunk.hash}】${e.message}，上传失败`;
+								chunk.buffer = undefined;
+								throw lastError;
 							}
+							console.warn(`【${chunk.file.fileBaseName}】【${chunkIndex}】第 ${tryCount} 次上传失败：${lastError.message}`);
 						}
 					}
 					if (chunk.status !== 'finished') {
+						chunk.status = 'error';
+						chunk.buffer = undefined;
 						file.status = 'error';
-						throw `【${chunk.file.fileBaseName}】【${chunkIndex}】【${chunk.hash}】分片上传失败，放弃上传`;
+						throw lastError || new Error(`【${chunk.file.fileBaseName}】【${chunkIndex}】分片上传失败`);
 					}
 				}
 			});
@@ -486,6 +494,19 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 				}
 			});
 			ts3.start();
+		}
+		} catch (err) {
+			console.warn(`【${file.fileBaseName}】上传流程中止或出错`, err);
+			if (file.status !== 'paused' && file.status !== 'finished') {
+				file.status = 'error';
+			}
+			for (const chunk of file.chunks) {
+				if (chunk) chunk.buffer = undefined;
+			}
+			releaseIdleWorkers(0);
+			try {
+				server.entity.setUploadStatus(taskId, false);
+			} catch {}
 		}
 	}, 0);
 	return file;

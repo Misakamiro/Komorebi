@@ -88,40 +88,46 @@ export function handleWorkingStatusUpdate(server: Server, workingStatus: 'start'
 		// }
 	}
 };
+const MAX_RENDERER_CMD_CHARS = 512 * 1024;
+
 export function handleTasklistUpdate(server: Server, content: Array<number>) {
 	const 这 = useAppStore();
 	const serverData = server.data;
 	let localI = 0;
 	let remoteI = 0;
-	let localKeys = Object.keys(serverData.tasks).map(Number).filter((value) => value >= 0);	// [1,3,4,5]
-	let remoteKeys = content.filter((value) => value >= 0);										// [1,3,5,6,7]
+	let localKeys = Object.keys(serverData.tasks)
+		.map(Number)
+		.filter((value) => Number.isInteger(value) && value >= 0)
+		.sort((a, b) => a - b);
+	let remoteKeys = [...new Set((content || []).map(Number).filter((value) => Number.isInteger(value) && value >= 0))]
+		.sort((a, b) => a - b);
 	let newTaskIds: Array<number> = [];
 	let newTaskList: Array<UITask> = [];
 	while (localI < localKeys.length || remoteI < remoteKeys.length) {
 		let localKey = localKeys[localI];
 		let remoteKey = remoteKeys[remoteI];
 		if (localI >= localKeys.length) {
-			// 本地下标越界，说明远端添加任务了
 			let newTask = getInitialUITask('');
-			// newTask = mergeTaskFromService(newTask, ffboxService.getTask(remoteKey) as Task);
-			// 先用一个 InitialUITask 放在新位置，完成列表合并后再统一 getTask() 获取任务信息
 			newTaskIds.push(remoteKey);
 			newTaskList[remoteKey] = newTask;
 			remoteI++;
 		} else if (remoteI >= remoteKeys.length) {
-			// 远端下标越界，说明远端删除了最后面的若干个任务
 			for (let i = localI; i < localKeys.length; i++) {
 				clearTaskDashboardTimer(serverData.tasks[localKeys[i]]);
 				这.selectedTask.delete(localKeys[i]);
 			}
 			break;
 		} else if (localKey < remoteKey) {
-			// 远端跳号了，说明远端删除了中间的任务
 			clearTaskDashboardTimer(serverData.tasks[localKey]);
 			这.selectedTask.delete(localKey);
 			localI++;
-		} else if (localKey === remoteKey) {
-			// 从 local 处直接复制
+		} else if (localKey > remoteKey) {
+			// 远端包含本地尚未同步到的较小 ID（例如重连期间收到单条 taskUpdate 后再同步全量列表）
+			let newTask = getInitialUITask('');
+			newTaskIds.push(remoteKey);
+			newTaskList[remoteKey] = newTask;
+			remoteI++;
+		} else {
 			newTaskList[localKey] = serverData.tasks[localKey];
 			localI++;
 			remoteI++;
@@ -190,6 +196,9 @@ export function handleCmdUpdate(server: Server, id: number, content: string, app
 		task.cmdData += content;
 	} else {
 		task.cmdData = content;
+	}
+	if (task.cmdData.length > MAX_RENDERER_CMD_CHARS) {
+		task.cmdData = task.cmdData.slice(-MAX_RENDERER_CMD_CHARS);
 	}
 };
 /**
