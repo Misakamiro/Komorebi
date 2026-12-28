@@ -107,6 +107,9 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 	private readyPromise: Promise<void> = Promise.resolve();
 	private startingTaskIds: Set<number> = new Set();
 	private resumingTaskIds: Set<number> = new Set();
+	private activeNcmRunTokens: Map<number, number> = new Map();
+	private ncmRunSeq = 0;
+	private reservedNcmOutputs: Set<string> = new Set();
 	private fallbackRetryTimers: Map<number, ReturnType<typeof setTimeout>> = new Map();
 	private mergeUploadInFlight: Map<string, Promise<void>> = new Map();
 	private progressOutputSizeProbe: Map<number, { checkedAt: number; sizeKb: number }> = new Map();
@@ -897,7 +900,9 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				return { hasVideo, hasAudio, durationSec: Math.max(0.2, durationSec), width, height, fps };
 			}));
 
-			const anyVideo = probes.some((p) => p.hasVideo);
+			const lowerExt = finalExt.toLowerCase();
+			const audioOnlyExts = new Set(['.mp3', '.flac', '.wav', '.aac', '.m4a', '.ogg', '.opus', '.wma', '.ac3', '.mp2']);
+			const anyVideo = probes.some((p) => p.hasVideo) && !audioOnlyExts.has(lowerExt);
 			const anyAudio = probes.some((p) => p.hasAudio);
 			if (!anyVideo && !anyAudio) {
 				throw new Error('No decodable video or audio streams found in concat inputs');
@@ -940,12 +945,36 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			const fc = `${filterParts.join(';')};${concatInputs.join('')}concat=n=${n}:v=${vFlag}:a=${aFlag}${outLabels}`;
 			reencArgs.push('-filter_complex', fc);
 			if (anyVideo) {
-				reencArgs.push('-map', '[vout]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p');
+				if (lowerExt === '.webm') {
+					reencArgs.push('-map', '[vout]', '-c:v', 'libvpx-vp9', '-crf', '30', '-b:v', '0', '-deadline', 'good', '-cpu-used', '4', '-pix_fmt', 'yuv420p');
+				} else if (lowerExt === '.ogv') {
+					reencArgs.push('-map', '[vout]', '-c:v', 'libtheora', '-q:v', '7', '-pix_fmt', 'yuv420p');
+				} else {
+					reencArgs.push('-map', '[vout]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p');
+				}
 			}
 			if (anyAudio) {
-				reencArgs.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k');
+				if (lowerExt === '.webm' || lowerExt === '.opus') {
+					reencArgs.push('-map', '[aout]', '-c:a', 'libopus', '-b:a', '128k');
+				} else if (lowerExt === '.mp3') {
+					reencArgs.push('-map', '[aout]', '-c:a', 'libmp3lame', '-b:a', '192k');
+				} else if (lowerExt === '.flac') {
+					reencArgs.push('-map', '[aout]', '-c:a', 'flac');
+				} else if (lowerExt === '.wav') {
+					reencArgs.push('-map', '[aout]', '-c:a', 'pcm_s16le');
+				} else if (lowerExt === '.ogg' || lowerExt === '.ogv') {
+					reencArgs.push('-map', '[aout]', '-c:a', 'libvorbis', '-q:a', '5');
+				} else if (lowerExt === '.wma') {
+					reencArgs.push('-map', '[aout]', '-c:a', 'wmav2', '-b:a', '192k', '-ac', '2', '-ar', '48000');
+				} else if (lowerExt === '.ac3') {
+					reencArgs.push('-map', '[aout]', '-c:a', 'ac3', '-b:a', '192k');
+				} else if (lowerExt === '.mp2') {
+					reencArgs.push('-map', '[aout]', '-c:a', 'mp2', '-b:a', '192k');
+				} else {
+					reencArgs.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k');
+				}
 			}
-			if (finalExt.toLowerCase() === '.mp4') {
+			if (lowerExt === '.mp4' || lowerExt === '.m4a' || lowerExt === '.mov') {
 				reencArgs.push('-movflags', '+faststart');
 			}
 			reencArgs.push(tmpReencOut);
@@ -2169,8 +2198,17 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				});
 				if (writeStreamError) throw writeStreamError;
 				await fsPromise.rename(tempPath, destPath);
-				for (const source of sourcePaths) {
-					await fsPromise.rm(source, { force: true }).catch(() => {});
+				// 若同时还有其他远程任务处于 initializing（可能因 SHA-1 分片去重共享分片），先保留原始分片避免误删导致并发合并失败
+				const hasOtherInitializingRemote = Object.entries(this.tasklist).some(([otherId, otherTask]) => (
+					Number(otherId) !== id
+					&& !!otherTask
+					&& !!otherTask.remoteTask
+					&& otherTask.status === TaskStatus.initializing
+				));
+				if (!hasOtherInitializingRemote) {
+					for (const source of sourcePaths) {
+						await fsPromise.rm(source, { force: true }).catch(() => {});
+					}
 				}
 			} catch (err) {
 				writeStream.destroy();
@@ -2473,30 +2511,45 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 	}
 
 	public async taskStart(id: number, options?: { preserveCmdLog?: boolean; isFallbackRetry?: boolean }): Promise<void> {
-		await this.readyPromise;
 		if (!options?.isFallbackRetry) {
 			this.cancelFallbackRetry(id);
 		}
-		const task = this.tasklist[id];
-		if (!task) {
+		const initialTask = this.tasklist[id];
+		if (!initialTask) {
 			log.error(`[任务 ${id}] 启动：任务不存在！`);
 			return;
 		}
-		if (task.status === TaskStatus.stopping) {
+		if (initialTask.status === TaskStatus.stopping) {
 			log.warn(`[任务 ${id}] 正在停止中，拒绝启动请求。`);
 			return;
 		}
-		if (this.startingTaskIds.has(id) || (task.status === TaskStatus.running && task.ffmpeg)) {
+		if (
+			this.startingTaskIds.has(id)
+			|| this.activeNcmRunTokens.has(id)
+			|| (initialTask.status === TaskStatus.running && initialTask.ffmpeg)
+		) {
 			log.warn(`[任务 ${id}] 已处于启动或运行中，忽略重复启动请求。`);
 			return;
 		}
-		if (!options?.isFallbackRetry && !([TaskStatus.idle, TaskStatus.idle_queued, TaskStatus.error].includes(task.status))) {
-			log.error(`[任务 ${id}] 启动：任务当前状态为 ${task.status}，操作不合法但允许执行！`);
-		} else {
-			log.info(`[任务 ${id}] 启动。`);
-		}
+		// 同步占位必须在首个 await（含 readyPromise）之前完成，防止并发调用或 queueAssign 超额派发
 		this.startingTaskIds.add(id);
+		let handedOffToNcm = false;
 		try {
+			await this.readyPromise;
+			const task = this.tasklist[id];
+			if (
+				!task
+				|| task !== initialTask
+				|| [TaskStatus.deleted, TaskStatus.stopping, TaskStatus.paused, TaskStatus.paused_queued].includes(task.status)
+			) {
+				log.info(`[任务 ${id}] 在等待服务就绪期间状态已变更为 ${task?.status}，取消启动。`);
+				return;
+			}
+			if (!options?.isFallbackRetry && !([TaskStatus.idle, TaskStatus.idle_queued, TaskStatus.error].includes(task.status))) {
+				log.error(`[任务 ${id}] 启动：任务当前状态为 ${task.status}，操作不合法但允许执行！`);
+			} else {
+				log.info(`[任务 ${id}] 启动。`);
+			}
 			task.status = TaskStatus.running;
 			if (!options?.isFallbackRetry) {
 				task.progressLog = {
@@ -2524,6 +2577,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				}
 			}
 			if (task.kind === 'ncm') {
+				handedOffToNcm = true;
 				// 保持 startingTaskIds 占位直至 startNcmTask 完成初始化或退出
 				void this.startNcmTask(id, task).finally(() => {
 					this.startingTaskIds.delete(id);
@@ -2812,7 +2866,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			}
 			this.storeUnfinishedTask();
 		} finally {
-			if (task.kind !== 'ncm') {
+			if (!handedOffToNcm) {
 				this.startingTaskIds.delete(id);
 			}
 		}
@@ -2880,6 +2934,64 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				return;
 			}
 			throw err;
+		}
+	}
+
+	public async claimUniqueOutputPath(desiredPath: string): Promise<string> {
+		await fsPromise.mkdir(path.dirname(desiredPath), { recursive: true });
+		const parsed = path.parse(desiredPath);
+		for (let index = 1; index <= 10000; index++) {
+			const candidate = index === 1
+				? path.join(parsed.dir, `${parsed.name}${parsed.ext}`)
+				: path.join(parsed.dir, `${parsed.name}_${index}${parsed.ext}`);
+			const normKey = this.normalizeComparePath(candidate);
+			if (this.reservedNcmOutputs.has(normKey)) {
+				continue;
+			}
+			this.reservedNcmOutputs.add(normKey);
+			try {
+				const handle = await fsPromise.open(candidate, 'wx');
+				await handle.close();
+				return candidate;
+			} catch (err: any) {
+				this.reservedNcmOutputs.delete(normKey);
+				if (err?.code === 'EEXIST') {
+					continue;
+				}
+				throw err;
+			}
+		}
+		throw new Error(`Unable to claim unique output path for ${desiredPath}`);
+	}
+
+	public async commitStagedFileToClaimedTarget(srcPath: string, claimedDest: string): Promise<void> {
+		const normKey = this.normalizeComparePath(claimedDest);
+		const siblingTmp = path.join(
+			path.dirname(claimedDest),
+			`.komorebi_tmp_${process.pid}_${crypto.randomUUID()}${path.extname(claimedDest) || '.tmp'}`,
+		);
+		let copied = false;
+		try {
+			try {
+				await fsPromise.rename(srcPath, siblingTmp);
+			} catch (err: any) {
+				if (err?.code === 'EXDEV') {
+					await fsPromise.copyFile(srcPath, siblingTmp);
+					copied = true;
+				} else {
+					throw err;
+				}
+			}
+			await fsPromise.rename(siblingTmp, claimedDest);
+			if (copied) {
+				await fsPromise.rm(srcPath, { force: true }).catch(() => {});
+			}
+		} catch (err) {
+			await fsPromise.rm(siblingTmp, { force: true }).catch(() => {});
+			await fsPromise.rm(claimedDest, { force: true }).catch(() => {});
+			throw err;
+		} finally {
+			this.reservedNcmOutputs.delete(normKey);
 		}
 	}
 
@@ -2975,18 +3087,24 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		return args;
 	}
 
-	private async waitWhileTaskPaused(id: number, task: ServiceTask): Promise<boolean> {
-		while (this.tasklist[id] === task && (task.status === TaskStatus.paused || task.status === TaskStatus.paused_queued)) {
+	private async waitWhileTaskPaused(id: number, task: ServiceTask, runToken?: number): Promise<boolean> {
+		while (
+			this.tasklist[id] === task
+			&& (runToken === undefined || this.activeNcmRunTokens.get(id) === runToken)
+			&& (task.status === TaskStatus.paused || task.status === TaskStatus.paused_queued)
+		) {
 			await new Promise((resolve) => setTimeout(resolve, 150));
 		}
-		return this.tasklist[id] === task && task.status === TaskStatus.running;
+		return this.tasklist[id] === task
+			&& (runToken === undefined || this.activeNcmRunTokens.get(id) === runToken)
+			&& task.status === TaskStatus.running;
 	}
 
-	private async runNcmPostProcessSingle(id: number, task: ServiceTask, stagedFile: string): Promise<{ ok: boolean; cancelled: boolean; outputFile?: string }> {
+	private async runNcmPostProcessSingle(id: number, task: ServiceTask, stagedFile: string, runToken: number): Promise<{ ok: boolean; cancelled: boolean; outputFile?: string }> {
 		if (!task.ncm) {
 			return { ok: true, cancelled: false, outputFile: stagedFile };
 		}
-		if (!(await this.waitWhileTaskPaused(id, task))) {
+		if (!(await this.waitWhileTaskPaused(id, task, runToken))) {
 			return { ok: false, cancelled: true };
 		}
 		const args = this.buildNcmPostProcessArgs(stagedFile, task.ncm);
@@ -3010,7 +3128,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			ffmpeg.on('closed', (errorCode, runningResult) => resolve({ errorCode, runningResult }));
 		});
 		task.ffmpeg = null;
-		if (!(await this.waitWhileTaskPaused(id, task))) {
+		if (!(await this.waitWhileTaskPaused(id, task, runToken))) {
 			await fsPromise.rm(outputFile, { force: true }).catch(() => {});
 			return { ok: false, cancelled: true };
 		}
@@ -3032,57 +3150,57 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			this.queueAssign();
 			return;
 		}
+		const runToken = ++this.ncmRunSeq;
+		this.activeNcmRunTokens.set(id, runToken);
 		const ncmParams = task.ncm;
 		const stagingDir = path.join(os.tmpdir(), 'KomorebiNcmStage', `task-${id}-${crypto.randomUUID()}`);
 		try {
-			await fsPromise.mkdir(stagingDir, { recursive: true });
-		} catch (err) {
-			task.status = TaskStatus.error;
-			task.errorInfo.push(`Failed to create NCM staging dir: ${err}`);
-			this.setNotification(id, `任务「${task.taskName}」创建临时目录失败。`, NotificationLevel.error);
+			try {
+				await fsPromise.mkdir(stagingDir, { recursive: true });
+			} catch (err) {
+				task.status = TaskStatus.error;
+				task.errorInfo.push(`Failed to create NCM staging dir: ${err}`);
+				this.setNotification(id, `任务「${task.taskName}」创建临时目录失败。`, NotificationLevel.error);
+				this.emitTaskUpdate(id, task);
+				this.queueAssign();
+				return;
+			}
+			const sourceNcmFiles = await this.collectNcmSourceFiles(ncmParams);
+			if (this.tasklist[id] !== task || this.activeNcmRunTokens.get(id) !== runToken || task.status !== TaskStatus.running) {
+				return;
+			}
+			if (!sourceNcmFiles.length) {
+				task.status = TaskStatus.error;
+				task.errorInfo.push('No valid NCM inputs provided.');
+				this.setNotification(id, `任务「${task.taskName}」未找到可转换的 .ncm 文件。`, NotificationLevel.error);
+				this.emitTaskUpdate(id, task);
+				this.queueAssign();
+				return;
+			}
+
+			task.progressLog.time.push([0, 0]);
+			task.progressLog.frame.push([0, 0]);
+			task.progressLog.size.push([0, 0]);
 			this.emitTaskUpdate(id, task);
-			this.queueAssign();
-			return;
-		}
-		const sourceNcmFiles = await this.collectNcmSourceFiles(ncmParams);
-		if (this.tasklist[id] !== task || task.status !== TaskStatus.running) {
-			await fsPromise.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-			return;
-		}
-		if (!sourceNcmFiles.length) {
-			await fsPromise.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-			task.status = TaskStatus.error;
-			task.errorInfo.push('No valid NCM inputs provided.');
-			this.setNotification(id, `任务「${task.taskName}」未找到可转换的 .ncm 文件。`, NotificationLevel.error);
-			this.emitTaskUpdate(id, task);
-			this.queueAssign();
-			return;
-		}
+			webhookManager.triggerTaskEvent('task.started', id, { taskId: id, task: this.tasklist[id] as any });
+			if (this.workingStatus === WorkingStatus.idle) {
+				this.workingStatus = WorkingStatus.running;
+				this.emit('workingStatusUpdate', { value: 'start' });
+				webhookManager.triggerGlobalEvent('queue.started', { timestamp: Date.now() });
+			}
+			this.storeUnfinishedTask();
 
-		task.progressLog.time.push([0, 0]);
-		task.progressLog.frame.push([0, 0]);
-		task.progressLog.size.push([0, 0]);
-		this.emitTaskUpdate(id, task);
-		webhookManager.triggerTaskEvent('task.started', id, { taskId: id, task: this.tasklist[id] as any });
-		if (this.workingStatus === WorkingStatus.idle) {
-			this.workingStatus = WorkingStatus.running;
-			this.emit('workingStatusUpdate', { value: 'start' });
-			webhookManager.triggerGlobalEvent('queue.started', { timestamp: Date.now() });
-		}
-		this.storeUnfinishedTask();
+			const audioExts = new Set(['.mp3', '.flac', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.wma', '.ac3', '.mp2']);
+			const customOutDir = ncmParams.outputDir?.trim();
+			const dirInputs = (ncmParams.inputs || []).filter((inp) => inp && !inp.toLowerCase().endsWith('.ncm'));
+			const movedOutputs: string[] = [];
+			const succeededSourceFiles = new Set<string>();
+			const failedErrors: string[] = [];
+			let cancelled = false;
 
-		const audioExts = new Set(['.mp3', '.flac', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.wma', '.ac3', '.mp2']);
-		const customOutDir = ncmParams.outputDir?.trim();
-		const dirInputs = (ncmParams.inputs || []).filter((inp) => inp && !inp.toLowerCase().endsWith('.ncm'));
-		const movedOutputs: string[] = [];
-		const succeededSourceFiles = new Set<string>();
-		const failedErrors: string[] = [];
-		let cancelled = false;
-
-		try {
 			for (let idx = 0; idx < sourceNcmFiles.length; idx++) {
 				const srcNcm = sourceNcmFiles[idx];
-				if (!(await this.waitWhileTaskPaused(id, task))) {
+				if (!(await this.waitWhileTaskPaused(id, task, runToken))) {
 					cancelled = true;
 					break;
 				}
@@ -3100,7 +3218,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				});
 				task.ffmpeg = null;
 
-				if (!(await this.waitWhileTaskPaused(id, task))) {
+				if (!(await this.waitWhileTaskPaused(id, task, runToken))) {
 					cancelled = true;
 					break;
 				}
@@ -3116,7 +3234,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 					failedErrors.push(`${path.basename(srcNcm)}: ncmdump produced no audio file`);
 					continue;
 				}
-				const postRes = await this.runNcmPostProcessSingle(id, task, dumpedFile);
+				const postRes = await this.runNcmPostProcessSingle(id, task, dumpedFile, runToken);
 				task.ffmpeg = null;
 				if (postRes.cancelled) {
 					cancelled = true;
@@ -3154,19 +3272,25 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 					finalDir,
 					sourceStem,
 				);
-				const finalPath = this.getUniqueOutputPath(desiredPath);
-				await this.moveFileSafe(postRes.outputFile, finalPath);
-				const movedStat = await fsPromise.stat(finalPath).catch(() => null);
-				if (movedStat && movedStat.isFile() && movedStat.size > 0) {
-					movedOutputs.push(finalPath);
-					succeededSourceFiles.add(srcNcm);
-				} else {
-					failedErrors.push(`${path.basename(srcNcm)}: final move verification failed`);
+				try {
+					// 原子独占占位 + 同盘临时文件替换，彻底杜绝并发 NCM 任务同名覆盖成品
+					const claimedPath = await this.claimUniqueOutputPath(desiredPath);
+					await this.commitStagedFileToClaimedTarget(postRes.outputFile, claimedPath);
+					const movedStat = await fsPromise.stat(claimedPath).catch(() => null);
+					if (movedStat && movedStat.isFile() && movedStat.size > 0) {
+						movedOutputs.push(claimedPath);
+						succeededSourceFiles.add(srcNcm);
+					} else {
+						await fsPromise.rm(claimedPath, { force: true }).catch(() => {});
+						failedErrors.push(`${path.basename(srcNcm)}: final move verification failed`);
+					}
+				} catch (moveErr) {
+					failedErrors.push(`${path.basename(srcNcm)}: ${moveErr instanceof Error ? moveErr.message : String(moveErr)}`);
 				}
 			}
 
 			const finalTaskStatus = task.status as TaskStatus;
-			if (this.tasklist[id] !== task || finalTaskStatus === TaskStatus.deleted) {
+			if (this.tasklist[id] !== task || this.activeNcmRunTokens.get(id) !== runToken || finalTaskStatus === TaskStatus.deleted) {
 				return;
 			}
 			task.ffmpeg = null;
@@ -3178,7 +3302,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				this.setNotification(id, `任务「${task.taskName}」NCM 转换失败，源 NCM 文件已保留。`, NotificationLevel.error);
 				webhookManager.triggerTaskEvent('task.error', id, { taskId: id, task: task as any, error: failedErrors.join('\n') || 'NCM conversion failed' });
 			} else {
-				// 严格 1:1 绑定：仅删除已确认对应成品成功落盘且体积 > 0 的源 NCM 文件
+				// 严格 1:1 绑定：仅删除已确认对应成品独占落盘且体积 > 0 的源 NCM 文件
 				if (ncmParams.deleteSource) {
 					for (const srcNcm of succeededSourceFiles) {
 						await fsPromise.rm(srcNcm, { force: true }).catch((err) => {
@@ -3230,7 +3354,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		} catch (err) {
 			log.error(`[任务 ${id}] 处理 NCM 任务异常`, err);
 			const errTaskStatus = task.status as TaskStatus;
-			if (this.tasklist[id] === task && errTaskStatus !== TaskStatus.deleted) {
+			if (this.tasklist[id] === task && this.activeNcmRunTokens.get(id) === runToken && errTaskStatus !== TaskStatus.deleted) {
 				task.ffmpeg = null;
 				task.status = TaskStatus.error;
 				const errMsg = err instanceof Error ? err.message : String(err);
@@ -3242,6 +3366,9 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				this.storeUnfinishedTask();
 			}
 		} finally {
+			if (this.activeNcmRunTokens.get(id) === runToken) {
+				this.activeNcmRunTokens.delete(id);
+			}
 			await fsPromise.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
 		}
 	}
@@ -3278,6 +3405,19 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			return;
 		}
 		if (!task.ffmpeg) {
+			if (task.kind === 'ncm' && this.activeNcmRunTokens.has(id) && [TaskStatus.running, TaskStatus.paused_queued].includes(task.status)) {
+				const prevStatus = task.status;
+				const now = new Date().getTime() / 1000;
+				task.status = TaskStatus.paused;
+				task.progressLog.lastPaused = now;
+				if (prevStatus === TaskStatus.running) {
+					task.progressLog.elapsed += Math.max(0, task.progressLog.lastPaused - task.progressLog.lastStarted);
+				}
+				this.emitTaskUpdate(id, task);
+				webhookManager.triggerTaskEvent('task.paused', id, { taskId: id, task: task as any });
+				this.queueAssign();
+				return;
+			}
 			if (this.startingTaskIds.has(id) || task.status === TaskStatus.running) {
 				task.status = TaskStatus.idle;
 				this.emitTaskUpdate(id, task);
@@ -3340,6 +3480,19 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			log.info(`[任务 ${id}] 继续。`);
 		}
 		if (!task.ffmpeg) {
+			if (task.kind === 'ncm' && this.activeNcmRunTokens.has(id) && [TaskStatus.paused, TaskStatus.paused_queued].includes(task.status)) {
+				this.resumingTaskIds.delete(id);
+				task.status = TaskStatus.running;
+				task.progressLog.lastStarted = new Date().getTime() / 1000;
+				this.emitTaskUpdate(id, task);
+				webhookManager.triggerTaskEvent('task.resumed', id, { taskId: id, task: task as any });
+				if (this.workingStatus === WorkingStatus.idle) {
+					this.workingStatus = WorkingStatus.running;
+					this.emit('workingStatusUpdate', { value: 'start' });
+					webhookManager.triggerGlobalEvent('queue.started', { timestamp: Date.now() });
+				}
+				return;
+			}
 			this.resumingTaskIds.delete(id);
 			log.warn(`[任务 ${id}] 继续：任务进程不存在。`);
 			this.setNotification(id, `任务「${task.taskName}」继续失败，进程可能已经结束。`, NotificationLevel.warning);
@@ -3525,7 +3678,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			let runningCount = 0;
 			let activeGpuCount = 0;
 			for (const [currId, curr] of Object.entries(this.tasklist)) {
-				if (curr?.status === TaskStatus.running || this.resumingTaskIds.has(+currId)) {
+				if (curr?.status === TaskStatus.running || this.startingTaskIds.has(+currId) || this.resumingTaskIds.has(+currId)) {
 					runningCount++;
 					if (this.isTaskHardwareEncoded(curr)) {
 						activeGpuCount++;
@@ -3537,7 +3690,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				if (runningCount >= maxThreads || id === '-1') {
 					break;
 				}
-				if (task.status === TaskStatus.idle_queued) {
+				if (task.status === TaskStatus.idle_queued && !this.startingTaskIds.has(+id)) {
 					const wantsGpu = this.isTaskHardwareEncoded(task);
 					if (wantsGpu && activeGpuCount >= MAX_CONCURRENT_GPU_ENCODES && runningCount > 0) {
 						continue;

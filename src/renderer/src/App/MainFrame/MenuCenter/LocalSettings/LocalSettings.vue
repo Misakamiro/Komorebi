@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import RadioList, { Props as RadioListProps } from '@renderer/components/RadioList/RadioList.vue';
 import { useTooltip } from '@renderer/common/tooltipUtil';
@@ -88,6 +88,7 @@ interface UiWatchRule {
 const wfText = computed(() => getKomorebiStudioText(appStore.frontendSettings.language).watchFolder);
 const watchRules = ref<UiWatchRule[]>([]);
 const watchLoaded = ref(false);
+const watchLoadError = ref(false);
 const watchSaving = ref(false);
 
 const stripPerFilePresetEdits = (preset?: Record<string, any>) => {
@@ -99,20 +100,31 @@ const stripPerFilePresetEdits = (preset?: Record<string, any>) => {
 };
 
 const loadWatchFolders = async () => {
+	watchLoadError.value = false;
+	const server = appStore.currentServer;
+	if (!server?.entity) {
+		watchLoaded.value = false;
+		watchLoadError.value = true;
+		return;
+	}
 	try {
-		const res = await appStore.currentServer?.entity.getWatchFolders();
+		const res = await server.entity.getWatchFolders();
 		if (Array.isArray(res?.rules)) {
 			watchRules.value = res.rules.map((r: any) => ({ ...r, _origProfileName: r.profileName }));
 			watchLoaded.value = true;
+			watchLoadError.value = false;
+		} else {
+			watchLoaded.value = false;
+			watchLoadError.value = true;
 		}
 	} catch {
 		watchLoaded.value = false;
+		watchLoadError.value = true;
 	}
 };
 
 const addWatchRule = () => {
-	if (watchRules.value.length >= 5) return;
-	watchLoaded.value = true;
+	if (!watchLoaded.value || watchRules.value.length >= 5) return;
 	watchRules.value.push({
 		id: `wf-${Date.now()}`,
 		enabled: false,
@@ -175,6 +187,15 @@ const removeWatchRule = async (idx: number) => {
 		watchRules.value = snapshot;
 	}
 };
+
+watch(
+	() => [appStore.currentServerId, appStore.currentServer?.entity.status] as const,
+	() => {
+		watchLoaded.value = false;
+		watchRules.value = [];
+		void loadWatchFolders();
+	},
+);
 
 onMounted(() => {
 	void loadWatchFolders();
@@ -280,8 +301,9 @@ onMounted(() => {
 					</div>
 				</div>
 				<div class="updateRow">
-					<button type="button" class="updateBtn" :disabled="watchRules.length >= 5" @click="addWatchRule">{{ wfText.addRule }}</button>
+					<button type="button" class="updateBtn" :disabled="!watchLoaded || watchRules.length >= 5" @click="addWatchRule">{{ wfText.addRule }}</button>
 					<button v-if="watchRules.length" type="button" class="updateBtn" :disabled="watchSaving || !watchLoaded" @click="saveWatchRules">{{ wfText.saveRules }}</button>
+					<button v-if="!watchLoaded && watchLoadError" type="button" class="updateBtn" @click="loadWatchFolders">重试加载</button>
 				</div>
 			</div>
 		</div>

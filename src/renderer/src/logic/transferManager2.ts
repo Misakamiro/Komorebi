@@ -115,6 +115,13 @@ const hashWorkers: Worker[] = [];	// 所有任务共用
 const hashWorkerRunningList: boolean[] = [];
 const memLimit = 100 * 1000 * 1000;	// 已读取未哈希的数据量达到此值时转锁等待哈希；大小小于该值的文件读取完毕后无需清除
 
+const toExactArrayBuffer = (chunk: Uint8Array): ArrayBuffer => {
+	if (chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength && chunk.buffer instanceof ArrayBuffer) {
+		return chunk.buffer;
+	}
+	return chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength) as ArrayBuffer;
+};
+
 /**
  * 添加一个上传任务。文件大小读出后将立刻返回
  * 完成上传后此函数将自动调用 mergeUploaded，需要传入在上传前生成的占位符 inputName
@@ -159,6 +166,23 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 		};
 		try {
 		const appStore = useAppStore();
+		const finalizeUploadFile = (nextStatus: UploadFile['status']) => {
+			file.status = nextStatus;
+			file.readTask = undefined;
+			file.hashTask = undefined;
+			file.uploadTask = undefined;
+			const siblings = server.data.uploadFiles.filter((uploadItem) => uploadItem.taskId === file.taskId);
+			const hasActiveSibling = siblings.some((uploadItem) => (
+				uploadItem !== file
+				&& ['waiting', 'reading', 'hashing', 'uploading', 'paused'].includes(uploadItem.status)
+			));
+			if (nextStatus !== 'paused' && !hasActiveSibling) {
+				server.entity.setUploadStatus(file.taskId, false);
+				if (appStore.currentServer === server && appStore.selectedTask.has(file.taskId)) {
+					appStore.applySelectedTask();
+				}
+			}
+		};
 		server.entity.setUploadStatus(taskId, true);
 
 		// 对每个分片进行文件读取，若读取错误则直接退出
@@ -198,7 +222,7 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 					if (!localChunk) {
 						throw new Error(`无法读取本地文件分片: ${input}`);
 					}
-					buffer = localChunk.buffer as ArrayBuffer;
+					buffer = toExactArrayBuffer(localChunk);
 				} else {
 					const blob = input.slice(offset, offset + chunkSize);
 					buffer = (await blob.arrayBuffer()) as any;
@@ -251,35 +275,44 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 						return;
 					}
 				}
-				// 检查哪个 worker 空闲，检查还没 hash 的任务，然后发送给 worker，等待其完成
+				// 检查哪个 worker 空闲，再取出待 hash 分片索引，避免无空闲 worker 时丢失分片索引
 				const idleWorkerIndex = hashWorkerRunningList.findIndex((isRunning) => !isRunning);
-				const notHashedIndex = readDoneChunkIndexes.shift();
-				if (idleWorkerIndex >= 0 && notHashedIndex >= 0) {
-					const worker = hashWorkers[idleWorkerIndex];
-					hashWorkerRunningList[idleWorkerIndex] = true;	
-					await new Promise((resolve, reject) => {
-						worker.onmessage = (event) => {
-							file.chunks[notHashedIndex].hash = event.data.hash;
-							// console.log(`【${fileBaseName}】【${notHashedIndex}】hash 已计算：${event.data.hash}`);
-							if (file.size <= memLimit) {
-								// 在 memLimit 之内的文件不需要清除缓存重新读取
-								file.chunks[notHashedIndex].buffer = event.data.buffer;	// buffer 还回来
-							} else {
-								// 否则不要缓存，等下面上传前再读取
-								memUsed -= file.chunks[notHashedIndex].size;
+				if (idleWorkerIndex >= 0) {
+					const notHashedIndex = readDoneChunkIndexes.shift();
+					if (notHashedIndex !== undefined && notHashedIndex >= 0) {
+						const worker = hashWorkers[idleWorkerIndex];
+						hashWorkerRunningList[idleWorkerIndex] = true;
+						await new Promise((resolve, reject) => {
+							worker.onmessage = (event) => {
+								file.chunks[notHashedIndex].hash = event.data.hash;
+								if (file.size <= memLimit) {
+									// 在 memLimit 之内的文件不需要清除缓存重新读取
+									file.chunks[notHashedIndex].buffer = event.data.buffer;	// buffer 还回来
+								} else {
+									// 否则不要缓存，等下面上传前再读取
+									memUsed -= file.chunks[notHashedIndex].size;
+								}
+								hashWorkerRunningList[idleWorkerIndex] = false;
+								hashDoneChunkIndexes.push(notHashedIndex);
+								resolve(0);
+							};
+							worker.onerror = () => {
+								hashWorkerRunningList[idleWorkerIndex] = false;
+								reject(`【${notHashedIndex}】哈希计算错误`);
+							};
+							try {
+								worker.postMessage(
+									{ index: notHashedIndex, buffer: file.chunks[notHashedIndex].buffer },
+									[file.chunks[notHashedIndex].buffer as ArrayBuffer],
+								);
+							} catch (postErr) {
+								hashWorkerRunningList[idleWorkerIndex] = false;
+								reject(postErr);
 							}
-							hashWorkerRunningList[idleWorkerIndex] = false;
-							hashDoneChunkIndexes.push(notHashedIndex);
-							resolve(0);
-						}
-						worker.onerror = (error) => {
-							hashWorkerRunningList[idleWorkerIndex] = false;
-							reject(`【${notHashedIndex}】哈希计算错误`);
-						}
-						worker.postMessage({ index: notHashedIndex, buffer: file.chunks[notHashedIndex].buffer }, [file.chunks[notHashedIndex].buffer]);
-					});
+						});
+					}
 				} else {
-					await new Promise((resolve) => setTimeout(resolve, 150));	// read 步骤还没读完，转锁
+					await new Promise((resolve) => setTimeout(resolve, 150));	// worker 均忙碌，稍后重试
 				}
 				// await new Promise(r => setTimeout(r, 1500));
 			}
@@ -316,40 +349,26 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 			}),
 		});
 		const responseText = await response.text();
+		if (!response.ok) {
+			throw new Error(`检查整文件缓存失败 (HTTP ${response.status})`);
+		}
 		let content = JSON.parse(responseText) as number[];
 		if (content[0]) {
 			console.log(fileBaseName, '已缓存');
-			const taskUpdateHandler = (arg: { taskId: number }) => {
-				if (arg.taskId === taskId) {
-					server.entity.off('taskUpdate', taskUpdateHandler);
-					const hasOtherUploadTask = server.data.uploadFiles.some((uploadItem) => uploadItem !== file && uploadItem.taskId === taskId && uploadItem.readTask);
-					if (!hasOtherUploadTask) {
-						server.entity.setUploadStatus(taskId, false);
-					}
-					// 任务上传完成后，输入文件会被后端修改为文件名·hash，如果前端选中此文件，则需要刷新显示
-					if (appStore.currentServer === server && appStore.selectedTask.has(taskId)) appStore.applySelectedTask();
-				}
-			};
-			server.entity.on('taskUpdate', taskUpdateHandler);
 			try {
 				await server.entity.mergeUploaded(taskId, file.chunks.map((chunk) => chunk.hash), fileBaseName, inputName, { accessTime, createTime, modifyTime });
 				for (const chunk of file.chunks) {
 					chunk.buffer = undefined;		// 释放内存
 					chunk.transferred = chunk.size;	// 显示上呈现完成状态
 				}
-				file.status = 'finished';
+				finalizeUploadFile('finished');
 			} catch (mergeErr) {
-				server.entity.off('taskUpdate', taskUpdateHandler);
 				console.warn(`【${fileBaseName}】服务端合并缓存文件失败`, mergeErr);
-				file.status = 'error';
+				finalizeUploadFile('error');
 			}
-			file.readTask = undefined;
-			file.hashTask = undefined;
-			file.uploadTask = undefined;
 		} else {
 			console.log(fileBaseName, '未缓存');
 			// 若未缓存则检查分片缓存状态对各个分片进行上传。若出错则重试
-			// const isCachedList = new Array(file.chunks.length).fill(false);
 			const response = await fetch(`http://${server.entity.ip}:${server.entity.port}/api/v1/upload/check/`, {
 				method: 'post',
 				body: JSON.stringify({
@@ -361,7 +380,11 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 				}),
 			});
 			const responseText = await response.text();
+			if (!response.ok) {
+				throw new Error(`检查分片缓存失败 (HTTP ${response.status})`);
+			}
 			const isCachedList = JSON.parse(responseText) as number[];
+			file.status = 'uploading';
 	
 			const ts3 = new SingleTaskScheduler({
 				concurrency: 2,
@@ -389,7 +412,7 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 							if (!localChunk) {
 								throw new Error(`无法读取本地文件分片: ${input}`);
 							}
-							chunk.buffer = localChunk.buffer as ArrayBuffer;
+							chunk.buffer = toExactArrayBuffer(localChunk);
 						} else {
 							const blob = input.slice(offset, offset + chunkSize);
 							chunk.buffer = (await blob.arrayBuffer()) as any;
@@ -471,53 +494,47 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 			file.uploadTask = ts3;
 			ts3.on('allDone', async () => {
 				if (file.chunks.every((chunk) => chunk.status === 'finished')) {
-					// 全部上传完成，等待服务端真正合并成功后再标记完成
+					// 全部上传完成，等待服务端真正合并成功后再标记完成；不依赖易竞态的 taskUpdate 事件计数
 					console.log(`【${file.fileBaseName}】文件分片上传完成，等待服务端合并`);
-					const taskUpdateHandler = (arg: { taskId: number }) => {
-						if (arg.taskId === file.taskId) {
-							server.entity.off('taskUpdate', taskUpdateHandler);
-							const hasOtherUploadTask = server.data.uploadFiles.some((uploadItem) => uploadItem !== file && uploadItem.taskId === file.taskId && uploadItem.readTask);
-							if (!hasOtherUploadTask) {
-								server.entity.setUploadStatus(file.taskId, false);
-							}
-							// 任务上传完成后，输入文件会被后端修改为文件名·hash，如果前端选中此文件，则需要刷新显示
-							if (appStore.currentServer === server && appStore.selectedTask.has(file.taskId)) appStore.applySelectedTask();
-						}
-					};
-					server.entity.on('taskUpdate', taskUpdateHandler);
 					try {
 						await server.entity.mergeUploaded(file.taskId, file.chunks.map((chunk) => chunk.hash), file.fileBaseName, inputName, { accessTime, createTime, modifyTime });
-						file.status = 'finished';
+						finalizeUploadFile('finished');
 					} catch (mergeErr) {
-						server.entity.off('taskUpdate', taskUpdateHandler);
 						console.warn(`【${file.fileBaseName}】服务端合并分片失败`, mergeErr);
-						file.status = 'error';
+						finalizeUploadFile('error');
 					}
-					file.readTask = undefined;
-					file.hashTask = undefined;
-					file.uploadTask = undefined;
 				} else {
 					console.log(`【${file.fileBaseName}】文件上传中止或失败`);
-					file.status = 'error';
-					file.readTask = undefined;
-					file.hashTask = undefined;
-					file.uploadTask = undefined;
+					finalizeUploadFile(file.status === 'paused' ? 'paused' : 'error');
 				}
 			});
 			ts3.start();
 		}
 		} catch (err) {
 			console.warn(`【${file.fileBaseName}】上传流程中止或出错`, err);
-			if (file.status !== 'paused' && file.status !== 'finished') {
-				file.status = 'error';
-			}
 			for (const chunk of file.chunks) {
 				if (chunk) chunk.buffer = undefined;
 			}
 			releaseIdleWorkers(0);
-			try {
-				server.entity.setUploadStatus(taskId, false);
-			} catch {}
+			const finalStatus: UploadFile['status'] = file.status === 'paused'
+				? 'paused'
+				: file.status === 'finished'
+					? 'finished'
+					: 'error';
+			file.status = finalStatus;
+			file.readTask = undefined;
+			file.hashTask = undefined;
+			file.uploadTask = undefined;
+			const hasActiveSibling = server.data.uploadFiles.some((uploadItem) => (
+				uploadItem !== file
+				&& uploadItem.taskId === file.taskId
+				&& ['waiting', 'reading', 'hashing', 'uploading', 'paused'].includes(uploadItem.status)
+			));
+			if (finalStatus !== 'paused' && !hasActiveSibling) {
+				try {
+					server.entity.setUploadStatus(taskId, false);
+				} catch {}
+			}
 		}
 	}, 0);
 	return file;

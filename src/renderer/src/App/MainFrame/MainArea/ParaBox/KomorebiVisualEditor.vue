@@ -27,9 +27,22 @@ const props = defineProps<{
 	sourceHeight?: number;
 }>();
 
+export interface VisualEditorAppliedPayload {
+	taskId?: number;
+	privacyBoxes?: KomorebiPrivacyBox[];
+	cropRect?: KomorebiCropRect;
+	watermark?: KomorebiWatermarkConfig;
+	trimStart?: string;
+	trimEnd?: string;
+	trimModified: boolean;
+	rotate: KomorebiRotateMode;
+	flip: KomorebiFlipMode;
+	color: KomorebiColorConfig;
+}
+
 const emit = defineEmits<{
 	(e: 'close'): void;
-	(e: 'applied'): void;
+	(e: 'applied', payload: VisualEditorAppliedPayload): void;
 }>();
 
 const appStore = useAppStore();
@@ -82,10 +95,21 @@ interface PctBox {
 	strength: number;
 }
 
+const getInitialTargetVideoPreset = () => {
+	if (props.taskId !== undefined) {
+		const task = appStore.currentServer?.data.tasks[props.taskId];
+		if (task?.after?.extra?.komorebiWorkflow === 'video-compress' && task.after.extra.komorebiPreset) {
+			return task.after.extra.komorebiPreset;
+		}
+	}
+	return appStore.komorebi.video;
+};
+
 const initMasks = (): PctBox[] => {
-	const existing = appStore.komorebi.video.privacyBoxes || [];
-	const legacy = (!existing.length && appStore.komorebi.video.watermark?.mode === 'blur' && appStore.komorebi.video.watermark.blurRect)
-		? [{ ...appStore.komorebi.video.watermark.blurRect, style: 'blur' as const, strength: 5 }]
+	const srcPreset = getInitialTargetVideoPreset();
+	const existing = srcPreset.privacyBoxes || [];
+	const legacy = (!existing.length && srcPreset.watermark?.mode === 'blur' && srcPreset.watermark.blurRect)
+		? [{ ...srcPreset.watermark.blurRect, style: 'blur' as const, strength: 5 }]
 		: [];
 	return [...existing, ...legacy].slice(0, 8).map((b, idx) => ({
 		id: b.id || `mask-${Date.now()}-${idx}`,
@@ -107,7 +131,7 @@ const activeMask = computed(() => masks.value.find((m) => m.id === selectedMaskI
 
 // Crop state in percent (0-100)
 const initCrop = () => {
-	const c = appStore.komorebi.video.cropRect;
+	const c = getInitialTargetVideoPreset().cropRect;
 	if (!c || c.width < 16 || c.height < 16) {
 		return { x: 0, y: 0, w: 100, h: 100, enabled: false };
 	}
@@ -151,10 +175,12 @@ const initWm = (): KomorebiWatermarkConfig => {
 const wmState = ref<KomorebiWatermarkConfig>(initWm());
 
 // Trim state (seconds)
+const hasKnownDuration = computed(() => Boolean(props.durationSec && props.durationSec > 0.5));
 const parseInitSec = (raw?: string, fallback = 0) => {
 	if (!raw?.trim()) return fallback;
 	const parsed = parseTimeString(raw.trim());
-	return Number.isFinite(parsed) && parsed >= 0 ? Math.min(totalDur.value, parsed) : fallback;
+	if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+	return hasKnownDuration.value ? Math.min(totalDur.value, parsed) : parsed;
 };
 const userModifiedTrim = ref(false);
 const trimStartSec = ref(parseInitSec(appStore.komorebi.video.trimStart, 0));
@@ -163,7 +189,7 @@ const trimEndSec = ref(parseInitSec(appStore.komorebi.video.trimEnd, totalDur.va
 watch(totalDur, (nextDur) => {
 	if (!userModifiedTrim.value && !appStore.komorebi.video.trimEnd?.trim()) {
 		trimEndSec.value = nextDur;
-	} else {
+	} else if (hasKnownDuration.value) {
 		trimEndSec.value = Math.min(nextDur, trimEndSec.value);
 	}
 	trimStartSec.value = Math.min(Math.max(0, trimEndSec.value - 0.5), trimStartSec.value);
@@ -428,6 +454,7 @@ const onWindowMouseUp = () => {
 };
 
 const removeMask = (id: string) => {
+	userModifiedOverlays.value = true;
 	masks.value = masks.value.filter((m) => m.id !== id);
 	if (selectedMaskId.value === id) {
 		selectedMaskId.value = masks.value[0]?.id || '';
@@ -437,6 +464,7 @@ const removeMask = (id: string) => {
 const applyAspectLock = (ratio: number | null) => {
 	cropAspectLock.value = ratio;
 	if (!ratio) return;
+	userModifiedOverlays.value = true;
 	cropState.value.enabled = true;
 	const srcRatio = srcW.value / srcH.value;
 	if (ratio > srcRatio) {
@@ -539,20 +567,30 @@ const applyAndClose = () => {
 			strength: m.strength,
 		};
 	});
-	appStore.komorebi.video.privacyBoxes = boxes.length ? boxes : undefined;
-	appStore.komorebi.video.cropRect = computedCropPixels.value;
-	appStore.komorebi.video.watermark = wmState.value.mode === 'none'
+	const nextBoxes = boxes.length ? boxes : undefined;
+	const nextCrop = computedCropPixels.value;
+	const nextWatermark: KomorebiWatermarkConfig = wmState.value.mode === 'none'
 		? { mode: 'none' }
 		: { ...wmState.value };
-	appStore.komorebi.video.trimStart = trimStartSec.value > 0.1 ? formatTrimSeconds(trimStartSec.value) : '';
-	appStore.komorebi.video.trimEnd = trimEndSec.value < totalDur.value - 0.1 ? formatTrimSeconds(trimEndSec.value) : '';
-	appStore.komorebi.video.rotate = rotateState.value;
-	appStore.komorebi.video.flip = flipState.value;
-	appStore.komorebi.video.color = {
+	const nextTrimStart = trimStartSec.value > 0.1 ? formatTrimSeconds(trimStartSec.value) : '';
+	const nextTrimEnd = trimEndSec.value < totalDur.value - 0.1 ? formatTrimSeconds(trimEndSec.value) : '';
+	const nextColor: KomorebiColorConfig = {
 		...(appStore.komorebi.video.color || {}),
 		...colorState.value,
 	};
-	emit('applied');
+	const payload: VisualEditorAppliedPayload = {
+		taskId: props.taskId,
+		privacyBoxes: nextBoxes,
+		cropRect: nextCrop,
+		watermark: nextWatermark,
+		trimStart: userModifiedTrim.value ? nextTrimStart : undefined,
+		trimEnd: userModifiedTrim.value ? nextTrimEnd : undefined,
+		trimModified: userModifiedTrim.value,
+		rotate: rotateState.value,
+		flip: flipState.value,
+		color: nextColor,
+	};
+	emit('applied', payload);
 	emit('close');
 };
 
@@ -680,7 +718,7 @@ onBeforeUnmount(() => {
 								@input="(e) => { const v = Number((e.target as HTMLInputElement).value); defaultMaskStrength = v; if (activeMask) activeMask.strength = v; }"
 							/>
 						</label>
-						<button v-if="masks.length" type="button" class="ve-chip danger" @click="masks = []">{{ t.clearMasks }}</button>
+						<button v-if="masks.length" type="button" class="ve-chip danger" @click="() => { userModifiedOverlays = true; masks = []; selectedMaskId = ''; }">{{ t.clearMasks }}</button>
 					</div>
 				</template>
 
@@ -694,7 +732,7 @@ onBeforeUnmount(() => {
 						<button type="button" class="ve-chip" :class="{ active: cropAspectLock === 4 / 3 }" @click="applyAspectLock(4 / 3)">4:3</button>
 						<button type="button" class="ve-chip" :class="{ active: cropAspectLock === 21 / 9 }" @click="applyAspectLock(21 / 9)">21:9</button>
 						<button type="button" class="ve-chip primary" :disabled="scanningCrop || !filePath" @click="autoSnapBlackBars">{{ t.autoBlackBar }}</button>
-						<button type="button" class="ve-chip" @click="cropState = { x: 0, y: 0, w: 100, h: 100, enabled: false }">{{ t.resetCrop }}</button>
+						<button type="button" class="ve-chip" @click="() => { userModifiedOverlays = true; cropAspectLock = null; cropState = { x: 0, y: 0, w: 100, h: 100, enabled: false }; }">{{ t.resetCrop }}</button>
 					</div>
 				</template>
 
@@ -723,7 +761,7 @@ onBeforeUnmount(() => {
 						<span>{{ t.trimStartLabel }}: <strong>{{ formatTrimSeconds(trimStartSec) }}</strong></span>
 						<span>→</span>
 						<span>{{ t.trimEndLabel }}: <strong>{{ formatTrimSeconds(trimEndSec) }}</strong></span>
-						<button type="button" class="ve-chip" @click="() => { userModifiedTrim = false; trimStartSec = 0; trimEndSec = totalDur; }">{{ t.trimReset }}</button>
+						<button type="button" class="ve-chip" @click="() => { userModifiedTrim = true; trimStartSec = 0; trimEndSec = totalDur; }">{{ t.trimReset }}</button>
 					</div>
 				</template>
 

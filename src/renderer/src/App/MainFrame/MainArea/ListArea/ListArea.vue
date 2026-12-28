@@ -60,16 +60,14 @@ const handleToolbarAddFiles = () => {
 	showOpenFilePrompt().then((fileList) => appStore.addTasks(fileList));
 };
 
-const handleToolbarRetryFailed = () => {
+const handleToolbarRetryFailed = async () => {
 	const entity = appStore.currentServer?.entity;
 	if (!entity) return;
-	for (const t of tasks.value) {
-		if (t.status === TaskStatus.error) {
-			entity.taskReset(t.id);
-			entity.taskReady(t.id);
-		}
-	}
-	entity.queueStart();
+	const failedIds = tasks.value.filter((t) => t.status === TaskStatus.error).map((t) => t.id);
+	if (!failedIds.length) return;
+	await Promise.all(failedIds.map((id) => entity.taskReset(id).catch(() => {})));
+	await Promise.all(failedIds.map((id) => entity.taskReady(id).catch(() => {})));
+	await entity.queueStart().catch(() => {});
 };
 
 const handleToolbarClearFinished = () => {
@@ -186,8 +184,8 @@ const bindItemRef = (el: any) => {
 	}
 };
 
-watch(() => [appStore.currentServerId, tasks.value.length], () => {
-	if (selectedTask_last.value >= tasks.value.length) {
+watch(() => [appStore.currentServerId, statusFilter.value, filteredTaskIds.value.length] as const, ([srv, filter, len], [prevSrv, prevFilter]) => {
+	if (srv !== prevSrv || filter !== prevFilter || selectedTask_last.value >= len) {
 		selectedTask_last.value = -1;
 	}
 });
@@ -200,13 +198,14 @@ onBeforeUnmount(() => {
 const handleTaskClicked = (event: MouseEvent, id: number, index: number) => {
 	let currentSelection = new Set(appStore.selectedTask);
 	if (event.shiftKey) {
-		if (selectedTask_last.value !== -1 && tasks.value.length > 0) {
+		const visibleIds = filteredTaskIds.value;
+		if (selectedTask_last.value !== -1 && visibleIds.length > 0) {
 			currentSelection.clear();
 			const minIndex = Math.max(0, Math.min(selectedTask_last.value, index));
-			const maxIndex = Math.min(tasks.value.length - 1, Math.max(selectedTask_last.value, index));
+			const maxIndex = Math.min(visibleIds.length - 1, Math.max(selectedTask_last.value, index));
 			for (let i = minIndex; i <= maxIndex; i++) {
-				if (tasks.value[i]) {
-					currentSelection.add(tasks.value[i].id);
+				if (visibleIds[i] !== undefined) {
+					currentSelection.add(visibleIds[i]);
 				}
 			}
 		} else {

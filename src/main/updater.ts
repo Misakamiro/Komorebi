@@ -839,6 +839,7 @@ export class KomorebiUpdater {
 	private selectedAssetUrl = '';
 	private latestYmlUrl = '';
 	private expectedSha256 = '';
+	private metadataFromOfficialSource = false;
 	private abortController: AbortController | null = null;
 	private verifiedDownloadedPath = '';
 	private installing = false;
@@ -887,77 +888,87 @@ export class KomorebiUpdater {
 		return this.getState();
 	}
 
-	private async fetchReleasePayload(mirrorPrefix = ''): Promise<GitHubReleasePayload> {
-		// 1. Primary: static update.json from GitHub Release assets (no GitHub REST API 60/hr rate limit)
+	private async fetchReleasePayload(mirrorPrefix = ''): Promise<{ payload: GitHubReleasePayload; fromOfficialSource: boolean }> {
+		// 1. Primary: official static update.json (zero GitHub API rate limit, always authoritative over mirror caches)
+		let lastOfficialError: unknown = null;
 		if (this.manifestUrl) {
-			const candidates: Array<{ url: string; extraAllowedHosts?: Set<string> }> = [];
-			if (mirrorPrefix) {
-				const mirrorHost = new URL(mirrorPrefix).hostname.toLowerCase();
-				candidates.push({
-					url: `${mirrorPrefix}${this.manifestUrl}`,
-					extraAllowedHosts: new Set([mirrorHost]),
-				});
-			}
-			candidates.push({ url: this.manifestUrl });
-			for (const candidate of candidates) {
-				try {
-					const manifestRes = await fetchTextWithMeta(
-						candidate.url,
-						{ Accept: 'application/json' },
-						{
-							allowLoopbackForTest: this.allowLoopbackForTest,
-							extraAllowedHosts: candidate.extraAllowedHosts,
-						},
-					);
-					const parsed = JSON.parse(manifestRes.text) as GitHubReleasePayload;
-					if (parsed && parsed.tag_name) {
-						return parsed;
-					}
-				} catch {
-					// Continue to next candidate / GitHub REST API fallback
+			try {
+				const manifestRes = await fetchTextWithMeta(
+					this.manifestUrl,
+					{ Accept: 'application/json' },
+					{ allowLoopbackForTest: this.allowLoopbackForTest },
+				);
+				const parsed = JSON.parse(manifestRes.text) as GitHubReleasePayload;
+				if (parsed && parsed.tag_name) {
+					return { payload: parsed, fromOfficialSource: true };
 				}
+			} catch (err) {
+				lastOfficialError = err;
 			}
 		}
 
-		// 2. Fallback: GitHub REST API with ETag caching & explicit rate-limit backoff guard
+		// 2. Secondary: official GitHub REST API with ETag caching & explicit rate-limit backoff guard
 		if (this.rateLimitedUntilMs > Date.now()) {
 			const resetEpochSec = Math.ceil(this.rateLimitedUntilMs / 1000);
-			throw new UpdateHttpError(403, (() => { try { return new URL(this.apiUrl).hostname; } catch { return 'api.github.com'; } })(), {
+			lastOfficialError = new UpdateHttpError(403, (() => { try { return new URL(this.apiUrl).hostname; } catch { return 'api.github.com'; } })(), {
 				'x-ratelimit-remaining': '0',
 				'x-ratelimit-reset': String(resetEpochSec),
 			});
+		} else {
+			const headers: Record<string, string> = { Accept: 'application/vnd.github+json' };
+			if (this.cachedApiEtag && this.cachedReleasePayload) {
+				headers['If-None-Match'] = this.cachedApiEtag;
+			}
+			try {
+				const apiRes = await fetchTextWithMeta(this.apiUrl, headers, {
+					allowLoopbackForTest: this.allowLoopbackForTest,
+					allowNotModified: Boolean(this.cachedReleasePayload),
+				});
+				if (apiRes.statusCode === 304 && this.cachedReleasePayload) {
+					return { payload: this.cachedReleasePayload, fromOfficialSource: true };
+				}
+				const parsed = JSON.parse(apiRes.text) as GitHubReleasePayload;
+				if (!parsed || !parsed.tag_name) {
+					throw new Error('Invalid GitHub Release response');
+				}
+				const etagRaw = apiRes.headers.etag ?? apiRes.headers.ETag;
+				const etag = Array.isArray(etagRaw) ? etagRaw[0] : etagRaw;
+				if (etag) {
+					this.cachedApiEtag = etag;
+					this.cachedReleasePayload = parsed;
+				}
+				return { payload: parsed, fromOfficialSource: true };
+			} catch (err) {
+				if (err instanceof UpdateHttpError && err.status === 403 && err.rateLimitRemaining === '0') {
+					const resetMs = err.rateLimitReset ? err.rateLimitReset * 1000 : (Date.now() + 15 * 60 * 1000);
+					this.rateLimitedUntilMs = Math.max(Date.now() + 60_000, Math.min(resetMs, Date.now() + 2 * 60 * 60 * 1000));
+				}
+				lastOfficialError = err;
+			}
 		}
 
-		const headers: Record<string, string> = { Accept: 'application/vnd.github+json' };
-		if (this.cachedApiEtag && this.cachedReleasePayload) {
-			headers['If-None-Match'] = this.cachedApiEtag;
+		// 3. Last-resort fallback (discovery only): mirror update.json when all official channels are unreachable
+		if (mirrorPrefix && this.manifestUrl) {
+			try {
+				const mirrorHost = new URL(mirrorPrefix).hostname.toLowerCase();
+				const mirrorRes = await fetchTextWithMeta(
+					`${mirrorPrefix}${this.manifestUrl}`,
+					{ Accept: 'application/json' },
+					{
+						allowLoopbackForTest: this.allowLoopbackForTest,
+						extraAllowedHosts: new Set([mirrorHost]),
+					},
+				);
+				const parsed = JSON.parse(mirrorRes.text) as GitHubReleasePayload;
+				if (parsed && parsed.tag_name) {
+					return { payload: parsed, fromOfficialSource: false };
+				}
+			} catch {
+				// Surface the official error below
+			}
 		}
-		try {
-			const apiRes = await fetchTextWithMeta(this.apiUrl, headers, {
-				allowLoopbackForTest: this.allowLoopbackForTest,
-				allowNotModified: Boolean(this.cachedReleasePayload),
-			});
-			if (apiRes.statusCode === 304 && this.cachedReleasePayload) {
-				return this.cachedReleasePayload;
-			}
-			const parsed = JSON.parse(apiRes.text) as GitHubReleasePayload;
-			if (!parsed || !parsed.tag_name) {
-				throw new Error('Invalid GitHub Release response');
-			}
-			const etagRaw = apiRes.headers.etag ?? apiRes.headers.ETag;
-			const etag = Array.isArray(etagRaw) ? etagRaw[0] : etagRaw;
-			if (etag) {
-				this.cachedApiEtag = etag;
-				this.cachedReleasePayload = parsed;
-			}
-			return parsed;
-		} catch (err) {
-			if (err instanceof UpdateHttpError && err.status === 403 && err.rateLimitRemaining === '0') {
-				const resetMs = err.rateLimitReset ? err.rateLimitReset * 1000 : (Date.now() + 15 * 60 * 1000);
-				this.rateLimitedUntilMs = Math.max(Date.now() + 60_000, Math.min(resetMs, Date.now() + 2 * 60 * 60 * 1000));
-			}
-			throw err;
-		}
+
+		throw lastOfficialError || new Error('Failed to fetch release metadata');
 	}
 
 	async checkForUpdates(rawMirrorPrefix?: string): Promise<UpdaterState> {
@@ -979,7 +990,7 @@ export class KomorebiUpdater {
 		const prevVerifiedPath = this.verifiedDownloadedPath;
 		this.setState({ status: 'checking', errorMessage: '' });
 		try {
-			const release = await this.fetchReleasePayload(mirrorPrefix);
+			const { payload: release, fromOfficialSource } = await this.fetchReleasePayload(mirrorPrefix);
 			if (!release || !release.tag_name) {
 				throw new Error('Invalid GitHub Release response');
 			}
@@ -987,9 +998,15 @@ export class KomorebiUpdater {
 			const { primary, latestYml } = selectReleaseAsset(release.assets || [], this.state.installMode);
 			const hasUpdate = !release.draft && !release.prerelease && compareSemver(latestVersion, this.state.currentVersion) > 0;
 
-			this.selectedAssetUrl = primary?.browser_download_url || '';
-			this.latestYmlUrl = latestYml?.browser_download_url || '';
-			this.expectedSha256 = primary?.digest?.startsWith('sha256:') ? primary.digest.slice(7).trim() : '';
+			this.metadataFromOfficialSource = fromOfficialSource;
+			const rawPrimaryUrl = primary?.browser_download_url || '';
+			const rawLatestYmlUrl = latestYml?.browser_download_url || '';
+			this.selectedAssetUrl = rawPrimaryUrl && isAllowedUpdateUrl(rawPrimaryUrl, this.allowLoopbackForTest) ? rawPrimaryUrl : '';
+			this.latestYmlUrl = rawLatestYmlUrl && isAllowedUpdateUrl(rawLatestYmlUrl, this.allowLoopbackForTest) ? rawLatestYmlUrl : '';
+			// Never trust a digest returned by an unverified third-party mirror as an official checksum
+			this.expectedSha256 = fromOfficialSource && primary?.digest?.startsWith('sha256:')
+				? primary.digest.slice(7).trim()
+				: '';
 
 			if (!hasUpdate) {
 				this.verifiedDownloadedPath = '';
@@ -1109,10 +1126,11 @@ export class KomorebiUpdater {
 		try {
 			await fsPromises.mkdir(this.downloadDir, { recursive: true });
 			let expectedCheck: { algorithm: 'sha256' | 'sha512'; encoding: 'hex' | 'base64'; digest: string } | null = null;
-			if (this.expectedSha256) {
+			if (this.metadataFromOfficialSource && this.expectedSha256) {
 				expectedCheck = { algorithm: 'sha256', encoding: 'hex', digest: this.expectedSha256 };
 			} else if (this.latestYmlUrl && this.state.assetName.toLowerCase().endsWith('.exe')) {
 				try {
+					// Fetch latest.yml directly from official GitHub host only
 					const ymlText = await fetchText(this.latestYmlUrl, {}, this.allowLoopbackForTest, signal);
 					const sha512 = parseLatestYmlSha512(ymlText, this.state.assetName);
 					if (sha512) {
@@ -1121,6 +1139,14 @@ export class KomorebiUpdater {
 				} catch {
 					// Fallback if latest.yml unavailable
 				}
+			}
+
+			if (this.state.assetName.toLowerCase().endsWith('.exe') && !expectedCheck) {
+				throw new Error(
+					this.metadataFromOfficialSource
+						? 'Installer download requires a verified official SHA-256/SHA-512 checksum'
+						: '当前版本清单来自非官方镜像，无法获取官方 SHA-256 校验和；为防止篡改已禁止自动下载，请开启系统代理后重试或点击「查看 Release 页面」手动下载。',
+				);
 			}
 
 			let targetDownloadUrl = this.selectedAssetUrl;
@@ -1203,6 +1229,11 @@ export class KomorebiUpdater {
 			await closeWriteStream(writeStream);
 			writeStream = null;
 
+			if (headerTotal > 0 && downloadedBytes !== headerTotal) {
+				await fsPromises.unlink(partPath).catch(() => {});
+				throw new Error(`Incomplete download (${downloadedBytes}/${headerTotal} bytes)`);
+			}
+
 			if (expectedCheck) {
 				const valid = await verifyFileDigest(partPath, expectedCheck);
 				if (!valid) {
@@ -1256,6 +1287,7 @@ export class KomorebiUpdater {
 	async installUpdate(hooks: {
 		onBeforeInstallerLaunch: () => Promise<void>;
 		onLaunchInstaller?: (filePath: string) => Promise<string | void>;
+		onInstallerLaunchFailed?: () => Promise<void> | void;
 		onRevealPortableFile: (filePath: string) => void;
 		onRequestAppExit: () => void;
 	}): Promise<{ ok: boolean; action?: 'installer' | 'revealed'; error?: string }> {
@@ -1271,12 +1303,15 @@ export class KomorebiUpdater {
 			return { ok: true, action: 'revealed' };
 		}
 		this.installing = true;
+		let beforeCalled = false;
 		try {
 			await hooks.onBeforeInstallerLaunch();
+			beforeCalled = true;
 			if (hooks.onLaunchInstaller) {
 				const openErr = await hooks.onLaunchInstaller(targetPath);
 				if (typeof openErr === 'string' && openErr.trim()) {
 					this.installing = false;
+					await hooks.onInstallerLaunchFailed?.();
 					return { ok: false, error: openErr.trim() };
 				}
 			} else {
@@ -1297,6 +1332,11 @@ export class KomorebiUpdater {
 			return { ok: true, action: 'installer' };
 		} catch (err) {
 			this.installing = false;
+			if (beforeCalled) {
+				try {
+					await hooks.onInstallerLaunchFailed?.();
+				} catch {}
+			}
 			return { ok: false, error: err instanceof Error ? err.message : String(err) };
 		}
 	}

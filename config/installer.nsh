@@ -1,7 +1,14 @@
-!macro customInit
-  nsExec::ExecToLog 'taskkill /F /IM KomorebiService.exe /T'
-  nsExec::ExecToLog 'taskkill /F /IM ffmpeg.exe /T'
-  nsExec::ExecToLog 'taskkill /F /IM ncmdump.exe /T'
+!macro STOP_KOMOREBI_IN_INSTDIR
+  ${if} "$INSTDIR" != ""
+    System::Call 'Kernel32::SetEnvironmentVariable(t "KOMOREBI_TARGET_DIR", t "$INSTDIR")'
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$d=$$env:KOMOREBI_TARGET_DIR; if($$d){ $$p=$$d.TrimEnd([char]92)+[char]92; Get-Process -Name Komorebi,KomorebiService,ffmpeg,ncmdump -ErrorAction SilentlyContinue | Where-Object { try { $$_.Path -and $$_.Path.StartsWith($$p,[System.StringComparison]::OrdinalIgnoreCase) } catch { $$false } } | Stop-Process -Force -ErrorAction SilentlyContinue }"'
+    System::Call 'Kernel32::SetEnvironmentVariable(t "KOMOREBI_TARGET_DIR", i 0)'
+    Sleep 300
+  ${endIf}
+!macroend
+
+!macro customCheckAppRunning
+  !insertmacro STOP_KOMOREBI_IN_INSTDIR
 !macroend
 
 !macro customInstall
@@ -27,8 +34,6 @@
 !macroend
 
 !macro customUnInstall
-  nsExec::ExecToLog 'taskkill /F /IM KomorebiService.exe /T'
-  nsExec::ExecToLog 'taskkill /F /IM ffmpeg.exe /T'
-  nsExec::ExecToLog 'taskkill /F /IM ncmdump.exe /T'
+  !insertmacro STOP_KOMOREBI_IN_INSTDIR
   System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
 !macroend

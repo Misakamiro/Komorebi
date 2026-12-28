@@ -1,4 +1,4 @@
-import { h, VNodeRef } from 'vue';
+import { h, nextTick, VNodeRef } from 'vue';
 import { defineStore } from 'pinia';
 import CryptoJS from 'crypto-js';
 import { FFmpegCodecDetail, FFmpegDemuxerDetail, FFmpegFilterDetail, FFmpegMuxerDetail, NcmTaskParams, Notification, NotificationLevel, OutputParams, TaskStatus, WorkingStatus } from '@common/types';
@@ -346,7 +346,12 @@ export const useAppStore = defineStore('app', {
 					Popup({ message: `已跳过 ${inputItems.length - supportedInputItems.length} 个不支持的文件。`, level: NotificationLevel.warning });
 				}
 				if (nextWorkflow !== 这.komorebi.workflow) {
+					这.suppressLiveSync = true;
+					这.selectedTask = new Set();
 					这.komorebi.workflow = nextWorkflow;
+					void nextTick(() => {
+						这.suppressLiveSync = false;
+					});
 				}
 				if (nextWorkflow === 'ncm') {
 					const taskId = await 这.addNcmTasksFromInputs(supportedInputItems);
@@ -375,7 +380,8 @@ export const useAppStore = defineStore('app', {
 							// console.log('添加任务', input, fileType);
 							if (needUpload) {
 								const limitedFileSizeGB = getLimitaion('maxUploadSizeGB');
-								const fileSize = typeof input === 'string' ? (await nodeBridge.getLocalFileStats(input)).size : input.size;
+								const stats = typeof input === 'string' ? await nodeBridge.getLocalFileStats(input) : null;
+								const fileSize = typeof input === 'string' ? (stats?.size ?? 0) : input.size;
 								if (fileSize > limitedFileSizeGB * 1000 * 1000 * 1000) {
 									Popup({
 										message: `${fileBaseName} 文件大小超过 ${limitedFileSizeGB} GB，暂不支持上传操作`,
@@ -395,6 +401,9 @@ export const useAppStore = defineStore('app', {
 								promise.then(async (taskId) => {
 									const file = await addUploadTask(server as any, input, taskId, fileBaseName, inputName);
 									server.data.uploadFiles.push(file);
+								}).catch((uploadErr) => {
+									console.warn(`启动远程上传失败 (${fileBaseName}):`, uploadErr);
+									Popup({ message: `${fileBaseName} 上传启动失败`, level: NotificationLevel.error });
 								});
 							}
 							newlyAddedTaskIds.push(promise);
@@ -408,7 +417,7 @@ export const useAppStore = defineStore('app', {
 					 * 本地：无需上传，字符串原样传入，File 读取 .path。
 					 * 远程：文件先生成 inputName 占位符再上传；文件夹暂不支持远程拖入。
 					 */
-					// 先添加占位符任务，然后检查上传。
+					// 先添加占位符任务，然后收集输入并落盘占位参数，最后再启动上传，防止 mergeUploaded 早于 setParameters 到达
 					const firstFileBaseName = typeof supportedInputItems[0] === 'string' ? trimExt(getPathBaseName(supportedInputItems[0])) : supportedInputItems[0]?.name;
 					const taskId = await 这.addTask(
 						firstFileBaseName ? trimExt(firstFileBaseName) : `新任务 ${new Date().toISOString()}`,
@@ -417,14 +426,15 @@ export const useAppStore = defineStore('app', {
 					newlyAddedTaskIds.push(Promise.resolve(taskId));
 
 					const inputPaths: string[] = [];
+					const pendingUploads: Array<{ input: string | File; fileBaseName: string; inputName: string }> = [];
 					for (const input of supportedInputItems) {
 						const fileBaseName = typeof input === 'string' ? getPathBaseName(input) : input.name;
 						const fileType = typeof input === 'string' ? (await nodeBridge.getPathsCategorized(input)).lineResults?.[0] : 'lf';
-						const needUpload = fileType === 'lf' && isRemoteService;	// 缃戦〉鐗堝繀瀹氭槸 remoteService锛涘鏋滄嫋鍏ョ殑鏄枃浠惰€屼笉鏄瓧绗︿覆閭ｄ箞蹇呭畾鏄?lf锛堜互鍚庡啀鏀寔鏂囦欢澶规嫋鍏ワ級
-						// console.log('添加任务', input, fileType);
+						const needUpload = fileType === 'lf' && isRemoteService;
 						if (needUpload) {
 							const limitedFileSizeGB = getLimitaion('maxUploadSizeGB');
-							const fileSize = typeof input === 'string' ? (await nodeBridge.getLocalFileStats(input)).size : input.size;
+							const stats = typeof input === 'string' ? await nodeBridge.getLocalFileStats(input) : null;
+							const fileSize = typeof input === 'string' ? (stats?.size ?? 0) : input.size;
 							if (fileSize > limitedFileSizeGB * 1000 * 1000 * 1000) {
 								Popup({
 									message: `${fileBaseName} 文件大小超过 ${limitedFileSizeGB} GB，暂不支持上传操作`,
@@ -432,37 +442,45 @@ export const useAppStore = defineStore('app', {
 								});
 								continue;
 							}
-						}
-						if (needUpload) {
-							const inputName = `[uploading] ${fileBaseName}`
-							const file = await addUploadTask(server as any, input, taskId, fileBaseName, inputName);
-							server.data.uploadFiles.push(file);
+							const inputName = `[uploading] ${fileBaseName}`;
 							inputPaths.push(inputName);
+							pendingUploads.push({ input, fileBaseName, inputName });
 						} else {
 							inputPaths.push(typeof input === 'string' ? input : input.path);
 						}
-						// inputPaths.push(input);
-						// inputPaths.push(input.path);
 					}
 
-					// 完成任务添加后，设置输入列表（新拖入文件剥离单文件专属裁切/打码避免串片）
-					const entity = 这.currentServer?.entity;
+					// 使用已捕获的 server 写入输入占位列表（新拖入文件剥离单文件专属裁切/打码避免串片）
 					const params = 这.buildKomorebiParamsForInputs(inputPaths, { stripPerFileEdits: true }) || 这.globalParams;
-					entity.setParameters([taskId], [{
-						...params,
-						input: {
-							files: inputPaths.map((path, index) => ({
-								filePath: normalizeFilesystemPathForKomorebi(path),
-								demuxer: params.input.files[index]?.demuxer ?? '自动',
-								begin: params.input.files[index]?.begin ?? '',
-								end: params.input.files[index]?.end ?? '',
-								hwaccel: params.input.files[index]?.hwaccel ?? '自动',
-								realtime: params.input.files[index]?.realtime ?? false,
-								detail: params.input.files[index]?.detail ?? {},
-								custom: params.input.files[index]?.custom ?? '',
-							})),
-						},
-					}]);
+					try {
+						await server.entity.setParameters([taskId], [{
+							...params,
+							input: {
+								files: inputPaths.map((filePath, index) => ({
+									filePath: normalizeFilesystemPathForKomorebi(filePath),
+									demuxer: params.input.files[index]?.demuxer ?? '自动',
+									begin: params.input.files[index]?.begin ?? '',
+									end: params.input.files[index]?.end ?? '',
+									hwaccel: params.input.files[index]?.hwaccel ?? '自动',
+									realtime: params.input.files[index]?.realtime ?? false,
+									detail: params.input.files[index]?.detail ?? {},
+									custom: params.input.files[index]?.custom ?? '',
+								})),
+							},
+						}]);
+						for (const item of pendingUploads) {
+							try {
+								const file = await addUploadTask(server as any, item.input, taskId, item.fileBaseName, item.inputName);
+								server.data.uploadFiles.push(file);
+							} catch (uploadErr) {
+								console.warn(`启动多输入远程上传失败 (${item.fileBaseName}):`, uploadErr);
+								Popup({ message: `${item.fileBaseName} 上传启动失败`, level: NotificationLevel.error });
+							}
+						}
+					} catch (paramErr) {
+						console.warn('设置多输入任务参数失败:', paramErr);
+						Popup({ message: '设置多输入任务参数失败，请重试。', level: NotificationLevel.error });
+					}
 					allTimerFinish();
 				}
 			});
@@ -552,6 +570,7 @@ export const useAppStore = defineStore('app', {
 		},
 		async hydrateKomorebiGlobalPresets(): Promise<void> {
 			const store = useAppStore();
+			store.suppressLiveSync = true;
 			try {
 				const [savedVideo, savedAudio, savedRemux, savedNcm] = await Promise.all([
 					nodeBridge.localStorage.get('komorebi.video'),
@@ -573,7 +592,65 @@ export const useAppStore = defineStore('app', {
 				}
 			} catch (err) {
 				console.warn('Failed to hydrate Komorebi global presets:', err);
+			} finally {
+				void nextTick(() => {
+					store.suppressLiveSync = false;
+				});
 			}
+		},
+		async applyKomorebiPerFileEditsToTask(
+			targetTaskId: number | undefined,
+			patch: Partial<KomorebiVideoPreset>,
+			options?: { silent?: boolean },
+		): Promise<boolean> {
+			const store = useAppStore();
+			const silent = !!options?.silent;
+			const targetServer = store.currentServer;
+			if (!targetServer?.data || targetTaskId === undefined || targetTaskId < 0) {
+				return false;
+			}
+			const task = targetServer.data.tasks[targetTaskId];
+			const editableStatuses = new Set([TaskStatus.idle, TaskStatus.idle_queued, TaskStatus.finished, TaskStatus.error]);
+			if (!task || task.kind === 'ncm' || !editableStatuses.has(task.status)) {
+				if (!silent) {
+					Popup({ message: '当前目标任务不可编辑或正在运行中，无法写入单文件裁切/打码设置。', level: NotificationLevel.warning });
+				}
+				return false;
+			}
+			const inputs = (task.after?.input?.files || [])
+				.map((file) => file.filePath)
+				.filter(Boolean) as string[];
+			const existingPreset = task.after?.extra?.komorebiWorkflow === 'video-compress'
+				? (task.after.extra.komorebiPreset as KomorebiVideoPreset | undefined)
+				: undefined;
+			const basePreset: KomorebiVideoPreset = existingPreset
+				? JSON.parse(JSON.stringify(existingPreset))
+				: { ...store.komorebi.video, cropRect: undefined, privacyBoxes: undefined };
+			const mergedPreset = normalizeKomorebiVideoPreset({
+				...basePreset,
+				...patch,
+			});
+			const built = buildKomorebiVideoParams(inputs, mergedPreset);
+			clearKomorebiCpuFallbackState(built);
+			clearKomorebiRemuxFallbackState(built);
+			try {
+				await targetServer.entity.setParameters([targetTaskId], [built]);
+			} catch (error) {
+				if (!silent) {
+					Popup({ message: `保存画布编辑失败：${error instanceof Error ? error.message : String(error)}`, level: NotificationLevel.error });
+				}
+				return false;
+			}
+			const freshTask = targetServer.data.tasks[targetTaskId];
+			if (freshTask) {
+				freshTask.after = built;
+				if (freshTask.status === TaskStatus.finished || freshTask.status === TaskStatus.error) {
+					freshTask.status = TaskStatus.idle;
+					freshTask.dashboard.progress = 0;
+					freshTask.dashboard_smooth.progress = 0;
+				}
+			}
+			return true;
 		},
 		async applyKomorebiNormalPreset(target: 'global' | 'selected' | 'all' = 'selected', options?: { silent?: boolean }): Promise<void> {
 			const store = useAppStore();
@@ -586,12 +663,6 @@ export const useAppStore = defineStore('app', {
 			if (target === 'selected' && !selectedIds.length && store.komorebi.workflow !== 'ncm') {
 				if (!silent) {
 					Popup({ message: '请先选中任务，或使用“设为全局参数”。', level: NotificationLevel.warning });
-				}
-				return;
-			}
-			if (target === 'selected' && selectedIds.some((id) => store.currentServer?.data.tasks[id]?.kind === 'ncm') && store.komorebi.workflow !== 'ncm') {
-				if (!silent) {
-					Popup({ message: 'NCM 任务不能应用 FFmpeg 预设。', level: NotificationLevel.warning });
 				}
 				return;
 			}
@@ -841,6 +912,10 @@ export const useAppStore = defineStore('app', {
 			const currentBridge = store.currentServer?.entity;
 			if (!currentBridge) {
 				Popup({ message: '请先连接本地服务。', level: NotificationLevel.warning });
+				return;
+			}
+			if (currentBridge.ip !== 'localhost') {
+				Popup({ message: 'NCM 转换仅支持本地服务，请切换到本地服务后再拖入 .ncm 文件。', level: NotificationLevel.warning });
 				return;
 			}
 			const inputs = await store.expandNcmInputs(rawInputs);
@@ -1294,9 +1369,11 @@ export const useAppStore = defineStore('app', {
 				this.serviceSettings.maxThreads = properties.maxThreads;
 			}
 
-			// workingStatus
-			if (workingStatus === WorkingStatus.idle || workingStatus === WorkingStatus.running) {
-				server.data.workingStatus = workingStatus;
+			// workingStatus：重连时若服务端已在运行，启动前端 overallProgressTimer 确保进度条与队列完成状态同步
+			if (workingStatus === WorkingStatus.running) {
+				handleWorkingStatusUpdate(server, 'start');
+			} else if (workingStatus === WorkingStatus.idle) {
+				server.data.workingStatus = WorkingStatus.idle;
 			}
 		},
 		/**
@@ -1850,6 +1927,17 @@ export const useAppStore = defineStore('app', {
 		handleQueueCompleted(server: Server) {
 			const 这 = useAppStore();
 			const taskList = Object.values(server.data.tasks || {}).filter(Boolean);
+			const hasStillActiveOrPaused = taskList.some((t) => [
+				TaskStatus.running,
+				TaskStatus.paused,
+				TaskStatus.paused_queued,
+				TaskStatus.idle_queued,
+				TaskStatus.stopping,
+				TaskStatus.finishing,
+			].includes(t.status));
+			if (hasStillActiveOrPaused) {
+				return;
+			}
 			const finishedTasks = taskList.filter((t) => t.status === TaskStatus.finished);
 			const errorTasks = taskList.filter((t) => t.status === TaskStatus.error);
 			if (finishedTasks.length === 0 && errorTasks.length === 0) {
@@ -1882,8 +1970,10 @@ export const useAppStore = defineStore('app', {
 						s.data.workingStatus === WorkingStatus.running
 						|| Object.values(s.data.tasks || {}).some((t) => t && [
 							TaskStatus.running,
+							TaskStatus.paused,
 							TaskStatus.idle_queued,
 							TaskStatus.paused_queued,
+							TaskStatus.stopping,
 							TaskStatus.finishing,
 						].includes(t.status)),
 					);

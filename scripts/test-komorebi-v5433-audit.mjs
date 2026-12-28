@@ -260,13 +260,14 @@ try {
 		assert.notEqual(flippedCase, b64);
 		assert.equal(await updaterMod.verifyFileDigest(sampleBin, { algorithm: 'sha512', encoding: 'base64', digest: flippedCase }), false, 'Flipped-case Base64 digest MUST fail');
 
-		// Mirror checkForUpdates & installUpdate error handling
+		// Official-first metadata + mirror asset download & installUpdate error handling
 		const payloadBytes = Buffer.from('FAKE_EXE_5_43_3');
 		const sha256 = crypto.createHash('sha256').update(payloadBytes).digest('hex');
-		let mirrorHitCount = 0;
+		let officialHitCount = 0;
+		let mirrorAssetHitCount = 0;
 		const srv = http.createServer((req, res) => {
-			if (req.url?.startsWith('/mirror/')) {
-				mirrorHitCount++;
+			if (req.url === '/official-update.json') {
+				officialHitCount++;
 				res.writeHead(200, { 'Content-Type': 'application/json' });
 				res.end(JSON.stringify({
 					tag_name: 'v5.99.9',
@@ -279,7 +280,8 @@ try {
 				}));
 				return;
 			}
-			if (req.url === '/asset.exe') {
+			if (req.url?.startsWith('/mirror/')) {
+				mirrorAssetHitCount++;
 				res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payloadBytes.length) });
 				res.end(payloadBytes);
 				return;
@@ -291,7 +293,7 @@ try {
 		try {
 			const port = srv.address().port;
 			const upd = new updaterMod.KomorebiUpdater({
-				manifestUrl: `http://127.0.0.1:${port}/direct-404.json`,
+				manifestUrl: `http://127.0.0.1:${port}/official-update.json`,
 				apiUrl: `http://127.0.0.1:${port}/api-404`,
 				currentVersion: '5.43.3',
 				installMode: 'installer',
@@ -302,11 +304,12 @@ try {
 			assert.equal(badMirror.status, 'error', 'Malformed mirror prefix must return error');
 
 			const okCheck = await upd.checkForUpdates(`http://127.0.0.1:${port}/mirror/`);
-			assert.equal(okCheck.status, 'available', `Mirror check failed: ${okCheck.errorMessage}`);
-			assert.ok(mirrorHitCount >= 1, 'checkForUpdates must route manifest through mirror prefix');
+			assert.equal(okCheck.status, 'available', `Official check failed: ${okCheck.errorMessage}`);
+			assert.ok(officialHitCount >= 1, 'checkForUpdates must consult official manifest first');
 
-			const dl = await upd.downloadUpdate();
-			assert.equal(dl.status, 'downloaded');
+			const dl = await upd.downloadUpdate(`http://127.0.0.1:${port}/mirror/`);
+			assert.equal(dl.status, 'downloaded', `Expected downloaded, got ${dl.status}: ${dl.errorMessage}`);
+			assert.ok(mirrorAssetHitCount >= 1, 'downloadUpdate should accelerate asset download via mirror while verifying official checksum');
 
 			let exited = false;
 			const failedInstall = await upd.installUpdate({

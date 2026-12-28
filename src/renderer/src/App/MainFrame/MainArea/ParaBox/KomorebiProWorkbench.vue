@@ -158,7 +158,18 @@ const activePipelineNodes = computed<PipelineNodeItem[]>(() => {
 		nodes.push({ id: 'deinterlace', label: 'bwdif 去隔行', kind: 'filter', targetTab: 'pipeline', focusField: 'deinterlace', clear: () => { appStore.komorebi.video.deinterlace = false; } });
 	}
 	if (v.value.cropRect) {
-		nodes.push({ id: 'crop', label: `crop ${v.value.cropRect.width}×${v.value.cropRect.height}`, kind: 'visual', tab: 'crop', clear: () => { appStore.komorebi.video.cropRect = undefined; } });
+		nodes.push({
+			id: 'crop',
+			label: `crop ${v.value.cropRect.width}×${v.value.cropRect.height}`,
+			kind: 'visual',
+			tab: 'crop',
+			clear: () => {
+				appStore.komorebi.video.cropRect = undefined;
+				if (props.taskId !== undefined) {
+					void appStore.applyKomorebiPerFileEditsToTask(props.taskId, { cropRect: undefined }, { silent: true });
+				}
+			},
+		});
 	}
 	if (v.value.rotate && v.value.rotate !== 'none') {
 		nodes.push({ id: 'rotate', label: `rotate ${v.value.rotate}°`, kind: 'visual', tab: 'color', clear: () => { appStore.komorebi.video.rotate = 'none'; } });
@@ -218,7 +229,18 @@ const activePipelineNodes = computed<PipelineNodeItem[]>(() => {
 		nodes.push({ id: 'customVf', label: `vf:${v.value.customVideoFilter.trim().slice(0, 18)}`, kind: 'filter', targetTab: 'pipeline', focusField: 'customVf', clear: () => { appStore.komorebi.video.customVideoFilter = ''; } });
 	}
 	if (v.value.privacyBoxes?.length) {
-		nodes.push({ id: 'mask', label: `打码 ×${v.value.privacyBoxes.length}`, kind: 'visual', tab: 'mask', clear: () => { appStore.komorebi.video.privacyBoxes = undefined; } });
+		nodes.push({
+			id: 'mask',
+			label: `打码 ×${v.value.privacyBoxes.length}`,
+			kind: 'visual',
+			tab: 'mask',
+			clear: () => {
+				appStore.komorebi.video.privacyBoxes = undefined;
+				if (props.taskId !== undefined) {
+					void appStore.applyKomorebiPerFileEditsToTask(props.taskId, { privacyBoxes: undefined }, { silent: true });
+				}
+			},
+		});
 	}
 	if (v.value.burnSubtitleMode && v.value.burnSubtitleMode !== 'none') {
 		nodes.push({ id: 'hardsub', label: `hardsub:${v.value.burnSubtitleMode}`, kind: 'filter', targetTab: 'pipeline', focusField: 'hardsub', clear: () => { appStore.komorebi.video.burnSubtitleMode = 'none'; } });

@@ -18,7 +18,7 @@ import * as mica from './mica';
 import { KomorebiUpdater } from './updater';
 
 const APP_NAME = 'Komorebi';
-const MAX_LOCAL_CHUNK_BYTES = 16 * 1024 * 1024;
+const MAX_LOCAL_CHUNK_BYTES = 32 * 1024 * 1024;
 const MAX_LIST_DEPTH = 32;
 const MAX_LIST_ENTRIES = 20000;
 const ALLOWED_LOCAL_CONFIG_KEYS = new Set(['service', 'service.users']);
@@ -1094,6 +1094,11 @@ class ElectronApp {
 					await this.shutdownService();
 				},
 				onLaunchInstaller: async (filePath) => shell.openPath(filePath),
+				onInstallerLaunchFailed: async () => {
+					this.isQuitting = false;
+					this.blockWindowClose = true;
+					await this.createService().catch(() => {});
+				},
 				onRevealPortableFile: (filePath) => {
 					shell.showItemInFolder(filePath);
 				},

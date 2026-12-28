@@ -1046,6 +1046,7 @@ const getKomorebiBurnSubtitleFilter = (
 	preset: Pick<KomorebiVideoPreset, 'burnSubtitleMode' | 'embeddedSubtitleIndex' | 'externalSubtitlePath'>,
 	primaryInputPath?: string,
 	trimStartSec?: number,
+	playbackSpeed = 1,
 ): string => {
 	let subFilter = '';
 	if (preset.burnSubtitleMode === 'external' && preset.externalSubtitlePath?.trim()) {
@@ -1057,8 +1058,18 @@ const getKomorebiBurnSubtitleFilter = (
 		subFilter = escaped ? `subtitles=filename=${escaped}:si=${idx}` : '';
 	}
 	if (!subFilter) return '';
-	if (typeof trimStartSec === 'number' && Number.isFinite(trimStartSec) && trimStartSec > 0.05) {
-		const shift = Math.round(trimStartSec * 1000) / 1000;
+	const shift = typeof trimStartSec === 'number' && Number.isFinite(trimStartSec) && trimStartSec > 0.05
+		? Math.round(trimStartSec * 1000) / 1000
+		: 0;
+	const speed = Number.isFinite(playbackSpeed) && Math.abs(playbackSpeed - 1) >= 0.01
+		? Math.round(Math.max(0.25, Math.min(4, playbackSpeed)) * 1000) / 1000
+		: 1;
+	if (speed !== 1) {
+		const forwardPts = shift > 0 ? `PTS*${speed}+${shift}/TB` : `PTS*${speed}`;
+		const backPts = shift > 0 ? `(PTS-${shift}/TB)/${speed}` : `PTS/${speed}`;
+		return `setpts=${forwardPts},${subFilter},setpts=${backPts}`;
+	}
+	if (shift > 0) {
 		return `setpts=PTS+${shift}/TB,${subFilter},setpts=PTS-STARTPTS`;
 	}
 	return subFilter;
@@ -1224,14 +1235,16 @@ const appendRegionPrivacyMaskStages = (
 		if (box.style === 'mosaic') {
 			const divisor = Math.max(4, Math.min(32, strength * 3));
 			stages.push(`[${currentLabel}]split[${prefix}b${idx}][${prefix}s${idx}]`);
-			stages.push(`[${prefix}s${idx}]${cropExpr},scale=max(2\\,trunc(iw/${divisor})):max(2\\,trunc(ih/${divisor})):flags=neighbor,scale='iw*${divisor}':'ih*${divisor}':flags=neighbor[${prefix}m0_${idx}]`);
-			stages.push(`[${prefix}m0_${idx}][${prefix}b${idx}]scale2ref=w='min(${bw}\\,iw)':h='min(${bh}\\,ih)':flags=neighbor[${prefix}m${idx}][${prefix}b2_${idx}]`);
-			stages.push(`[${prefix}b2_${idx}][${prefix}m${idx}]overlay=${overlayX}:${overlayY}:format=auto[${nextLabel}]`);
+			stages.push(`[${prefix}s${idx}]${cropExpr},split[${prefix}c0_${idx}][${prefix}c1_${idx}]`);
+			stages.push(`[${prefix}c0_${idx}]scale=max(2\\,trunc(iw/${divisor})):max(2\\,trunc(ih/${divisor})):flags=neighbor[${prefix}m0_${idx}]`);
+			stages.push(`[${prefix}m0_${idx}][${prefix}c1_${idx}]scale2ref=flags=neighbor[${prefix}m${idx}][${prefix}null_${idx}]`);
+			stages.push(`[${prefix}null_${idx}]nullsink`);
+			stages.push(`[${prefix}b${idx}][${prefix}m${idx}]overlay=${overlayX}:${overlayY}:format=auto[${nextLabel}]`);
 		} else {
 			const maxSafeRadius = Math.max(1, Math.floor(Math.min(bw, bh) / 4));
 			const radius = Math.max(1, Math.min(strength * 3, maxSafeRadius));
 			stages.push(`[${currentLabel}]split[${prefix}b${idx}][${prefix}s${idx}]`);
-			stages.push(`[${prefix}s${idx}]${cropExpr},boxblur=${radius}:2[${prefix}m${idx}]`);
+			stages.push(`[${prefix}s${idx}]${cropExpr},boxblur=luma_radius='min(${radius}\\,min(w\\,h)/2)':chroma_radius='min(${radius}\\,min(cw\\,ch)/2)':luma_power=2:chroma_power=2[${prefix}m${idx}]`);
 			stages.push(`[${prefix}b${idx}][${prefix}m${idx}]overlay=${overlayX}:${overlayY}:format=auto[${nextLabel}]`);
 		}
 		currentLabel = nextLabel;
@@ -1263,7 +1276,7 @@ const getKomorebiPostMaskVideoFilter = (
 	const rotateFlip = preset.container === 'amv' ? '' : getKomorebiRotateFlipFilter(preset.rotate, preset.flip);
 	const eqFilter = preset.container === 'amv' ? '' : getKomorebiColorEqFilter(preset.color);
 	const enhance = preset.container === 'amv' ? '' : getKomorebiEnhanceFilters(preset);
-	const burnSub = preset.container === 'amv' ? '' : getKomorebiBurnSubtitleFilter(preset, primaryInputPath, trimStartSec);
+	const burnSub = preset.container === 'amv' ? '' : getKomorebiBurnSubtitleFilter(preset, primaryInputPath, trimStartSec, speed);
 	const textWm = preset.container === 'amv' ? '' : getKomorebiTextWatermarkFilter(preset.watermark);
 	return joinKomorebiVideoFilters(
 		cropFilter,

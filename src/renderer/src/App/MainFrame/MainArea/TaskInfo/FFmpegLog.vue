@@ -33,6 +33,21 @@ const failureDiagnosis = computed(() => {
 	}
 	return diagnoseKomorebiFailure(task.cmdData || '', task.after?.extra?.komorebiPreset);
 });
+const canApplyFailureFix = computed(() => {
+	const diag = failureDiagnosis.value;
+	const task = selectedTasks.value.task;
+	if (!diag || !task || diag.actionKind === 'none' || !diag.actionLabelKey) {
+		return false;
+	}
+	const workflow = task.after?.extra?.komorebiWorkflow || 'video-compress';
+	if (workflow === 'audio-convert') {
+		return diag.actionKind === 'change-output-dir' || Boolean(diag.videoPatch?.extraFfmpegArgs);
+	}
+	if (workflow === 'remux') {
+		return diag.actionKind === 'change-output-dir' || diag.actionKind === 'retry-mkv-container';
+	}
+	return true;
+});
 
 const applyFailureFix = async () => {
 	const diag = failureDiagnosis.value;
@@ -42,6 +57,7 @@ const applyFailureFix = async () => {
 	if (!diag || !task || task.kind === 'ncm' || taskId === undefined || !server || fixing.value) {
 		return;
 	}
+	const isExclusiveSelection = appStore.selectedTask.size === 1 && appStore.selectedTask.has(taskId);
 	fixing.value = true;
 	try {
 		const workflow = task.after?.extra?.komorebiWorkflow || 'video-compress';
@@ -57,9 +73,10 @@ const applyFailureFix = async () => {
 				const picked = await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
 				if (!picked?.[0]) return;
 				updatedAudio.outputDir = picked[0];
-				appStore.komorebi.audio.outputDir = picked[0];
+				if (isExclusiveSelection) appStore.komorebi.audio.outputDir = picked[0];
 			} else if (diag.videoPatch?.extraFfmpegArgs) {
 				updatedAudio.extraFfmpegArgs = diag.videoPatch.extraFfmpegArgs;
+				if (isExclusiveSelection) appStore.komorebi.audio.extraFfmpegArgs = diag.videoPatch.extraFfmpegArgs;
 			} else {
 				return;
 			}
@@ -73,7 +90,10 @@ const applyFailureFix = async () => {
 				const picked = await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
 				if (!picked?.[0]) return;
 				updatedRemux.outputDir = picked[0];
-				appStore.komorebi.remux.outputDir = picked[0];
+				if (isExclusiveSelection) appStore.komorebi.remux.outputDir = picked[0];
+			} else if (diag.actionKind === 'retry-mkv-container') {
+				updatedRemux.container = 'mkv';
+				if (isExclusiveSelection) appStore.komorebi.remux.container = 'mkv';
 			} else {
 				return;
 			}
@@ -89,15 +109,15 @@ const applyFailureFix = async () => {
 				const picked = await nodeBridge.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
 				if (!picked?.[0]) return;
 				updatedPreset.outputDir = picked[0];
-				appStore.komorebi.video.outputDir = picked[0];
+				if (isExclusiveSelection) appStore.komorebi.video.outputDir = picked[0];
 			} else if (diag.actionKind === 'convert-subtitle-utf8' && basePreset.externalSubtitlePath) {
 				const res = await server.entity.convertSubtitleToUtf8(basePreset.externalSubtitlePath);
 				updatedPreset.externalSubtitlePath = res.utf8Path;
-				appStore.komorebi.video.externalSubtitlePath = res.utf8Path;
+				if (isExclusiveSelection) appStore.komorebi.video.externalSubtitlePath = res.utf8Path;
 				Popup({ message: fdText.value.subtitleConverted(res.detectedEncoding), level: 1 });
 			} else if (diag.videoPatch) {
 				updatedPreset = { ...updatedPreset, ...diag.videoPatch };
-				if (appStore.selectedTask.has(taskId)) {
+				if (isExclusiveSelection) {
 					Object.assign(appStore.komorebi.video, diag.videoPatch);
 				}
 			} else {
@@ -150,13 +170,13 @@ onMounted(() => {
 				<span class="fd-badge">🩺 {{ fdText.header }}</span>
 				<span class="fd-title">{{ fdText.texts[failureDiagnosis.titleKey] }}</span>
 				<button
-					v-if="failureDiagnosis.actionKind !== 'none' && failureDiagnosis.actionLabelKey"
+					v-if="canApplyFailureFix"
 					type="button"
 					class="fd-btn"
 					:disabled="fixing"
 					@click="applyFailureFix"
 				>
-					{{ fixing ? fdText.fixing : fdText.actions[failureDiagnosis.actionLabelKey] }}
+					{{ fixing ? fdText.fixing : fdText.actions[failureDiagnosis.actionLabelKey!] }}
 				</button>
 			</div>
 			<div class="fd-body">

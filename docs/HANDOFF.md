@@ -2,21 +2,40 @@
 
 > 更新时间：2026-12-28  
 > 工作目录：`e:\视频转换器`  
-> 当前版本：`package.json` = `5.43.3`（`buildNumber = 28`）  
+> 当前版本：`package.json` = `5.43.4`（`buildNumber = 29`）  
 > 分支：`main`  
-> 当前状态：**已完成 `v5.43.3` 全仓深度审计修复（覆盖 41 项已验证的 P0/P1/P2 问题，含 `v5.43.2` 全部基线修复与 10-bit H.264 自动纠错热修），`tsc --noEmit` 0 错误，全部 23 个自动化与实机 FFmpeg 测试套件 100% 通过，`release/Komorebi_5.43.3.exe`、`release/Komorebi_5.43.3_win-x64_portable.zip` 与 `release/update.json` 已重新生成。**
+> 当前状态：**已完成 `v5.43.4` 安全与稳定性深度加固（覆盖 6 项代码审查 Bot 实测缺陷 + 18 项深挖 P0/P1 问题，共 24 项），`tsc --noEmit` 0 错误，全部 24 个自动化与实机 FFmpeg 测试套件 100% 通过，`release/Komorebi_5.43.4.exe`、`release/Komorebi_5.43.4_win-x64_portable.zip` 与 `release/update.json` 已重新生成。**
 
 ---
 
-## 1. 当前版本（`5.43.3`）核心验收基线
+## 1. 当前版本（`5.43.4`）核心验收基线
 
 - **最新验收产物**：
-  - `release/Komorebi_5.43.3.exe`（Windows x64 标准安装程序）
-  - `release/Komorebi_5.43.3_win-x64_portable.zip`（免安装便携包）
+  - `release/Komorebi_5.43.4.exe`（Windows x64 标准安装程序）
+  - `release/Komorebi_5.43.4_win-x64_portable.zip`（免安装便携包）
   - `release/win-unpacked/Komorebi.exe`（解包直跑目录）
   - `release/update.json`（零 GitHub REST API 限流的静态更新清单，随 Release 附件一并上传）
 
-### 本轮（`5.43.3`）全仓深度审计修复摘要（41 项）
+### 本轮（`5.43.4`）安全与稳定性深度加固摘要（24 项）
+1. **安装器、自动更新器与 Electron 主进程（`config/installer.nsh`、`src/main/updater.ts`、`src/main/index.ts`）**：
+   - **安装器进程隔离**：移除 `customInit` 与全局 `taskkill /F /IM ffmpeg.exe / ncmdump.exe`，改在 `customCheckAppRunning` 与 `customUnInstall` 通过 `$INSTDIR` 路径前缀精确结束 Komorebi 自身目录内进程，彻底避免误杀 OBS / HandBrake / yt-dlp 等外部 FFmpeg 任务。
+   - **更新器官方优先 + 校验和防伪造**：`checkForUpdates` 优先直连官方 `update.json` 与 GitHub API，防止镜像缓存旧版遮挡官方新版；仅当官方渠道均不可达时回退镜像发现版本，且绝不采信非官方镜像返回的 SHA-256（`.exe` 缺官方校验和时强制 fail-closed 拦截）；新增 `Content-Length` 截断包检测与 `onInstallerLaunchFailed` 启动失败回滚钩子（拉起安装器失败时恢复 `isQuitting`/`blockWindowClose` 并重启后端服务）。
+   - **大文件分片上传修复**：`MAX_LOCAL_CHUNK_BYTES` 由 `16 MiB` 提升至 `32 MiB`，修复 ≥1 GB 文件使用 20 MB 分片远程上传必然被主进程截断失败的 P0 问题。
+2. **FFmpeg 隐私打码与硬字幕核心（`src/common/komorebiPresets.ts`）**：
+   - 修复边缘打码在动态 `crop` 裁小后 `boxblur` 静态半径超限报错（改为动态表达式 `min(radius,min(w,h)/2)`）与 `mosaic` `scale2ref` 错引底图导致拉伸偏移（改为拆分裁剪流自对齐 `scale2ref` + `nullsink`）。
+   - 修复硬字幕烧录在 `playbackSpeed !== 1`（含 `trimStart > 0`）时时间轴不同步问题，烧录前后精确重映射 `PTS`。
+3. **后端服务、NCM、队列、监控目录（`src/backend/FFBoxService.ts`、`src/backend/watchFolderManager.ts`）**：
+   - **NCM 原子独占落盘**：引入 `claimUniqueOutputPath`（`fs.open(..., 'wx')` + 内存占位表）与 `commitStagedFileToClaimedTarget`（同卷临时文件原子 `rename`），彻底杜绝并发 NCM 任务同名互相覆盖成品后误删两份源文件。
+   - **NCM 运行令牌与异步启动占位**：为 NCM 引入 `activeNcmRunTokens` 并在 `taskPause`/`taskResume` 正确挂起/唤醒子进程间隙状态；`taskStart` 在 `await readyPromise` 前同步占位 `startingTaskIds` 且 `queueAssign` 计入该占位，杜绝快速连点或启动窗口并发超发；`concatMediaFiles` 按目标容器（`.webm`/`.mp3`/`.flac`/`.wav`/`.ogg`/`.opus` 等）动态选择兼容音视频编码器；`mergeUploaded` 在存在其他 `initializing` 远程任务时保留共享去重分片。
+   - **监控目录跨轮分页游标**：`WatchFolderManager` 为每条规则维护持久扫描游标（`dirQueue` + `currentDir.index` + `cycleSeenKeys`），超过 20,000 条目的超大目录在后续轮次接续扫描永不饿死尾部文件；`pending` 文件每轮复检并在整轮扫描完成后才清理；移除 `processedFingerprints` 误驱逐在盘存活文件的 FIFO 逻辑防止死循环重压，并新增 `rulesGeneration` 并发守卫。
+4. **前端上传、多选画布保存与状态同步（`src/renderer/`）**：
+   - **多文件远程上传确定性收尾**：移除易竞态的 `taskUpdateHandler`，改为基于 `mergeUploaded` Promise 与 `uploadFiles` 活跃兄弟计数决定性调用 `setUploadStatus(taskId, false)`；切片 `toExactArrayBuffer` 防止非 0 `byteOffset` 数据错位；补齐 `/api/v1/upload/check/` HTTP 状态校验与 `ts2` 无空闲 Worker 时不丢分片索引；`multiInput` 改为先 `await setParameters` 再启动 `addUploadTask` 并锁定捕获的 `server`。
+   - **多选任务画布编辑精确保存**：新增 `appStore.applyKomorebiPerFileEditsToTask`，`KomorebiVisualEditor`、`runBlackBarCropDetect`、`clearCropRect` 与专业工作台移除裁切/打码节点均直接将修改精确写入正在预览的 `targetTaskId`，即使同时选中多个视频任务也绝不丢失新打码、绝不串片污染其他任务；同步修复 `KomorebiVisualEditor` 未改动裁剪时不再覆盖已有 `trim` 与 `removeMask`/清空/比例锁标记 `userModifiedOverlays`。
+   - **交互与边界全面收口**：修复自动纠错后 `applyingAutoFix` 吞掉 120ms 实时同步、启动全局预设加载覆盖 AVI/AMV、切选任务残留旧 `cropRect`/`privacyBoxes`、快速切选任务丢弃先发 `metadataRefresh`、`handleQueueCompleted` 含手动暂停任务误触发关机、重连运行中服务未启总进度计时器、过滤态 Shift 连选越界、重试失败任务竞争、极简音频预设残留单声道、监控设置加载失败误放行、以及 `FFmpegLog` 支持 `remux` 切 MKV 修复且仅单选目标时回写全局表单。
+
+---
+
+## 2. 历代版本（`5.43.3`）核心修复摘要（41 项）
 1. **FFmpeg 参数生成、滤镜与校验核心（`src/common/`）**：
    - `drawtext` 启用 `:expansion=none` 与双层转义（支持冒号、百分号、单引号与反斜杠）；`loudnorm` + `opus`/`ac3` 自动对齐合法采样率（消除 `libopus` 44.1kHz `-22` 报错）。
    - `hdrToSdr` 在 `zscale` 前自动补齐偶宽高缩放（修复奇数分辨率 `zscale code 1027`）；隐私打码与图片水印 `overlay` 补全 `:format=auto`（保护 10-bit/HDR 链路）及动态 `iw/ih` 边界裁剪。

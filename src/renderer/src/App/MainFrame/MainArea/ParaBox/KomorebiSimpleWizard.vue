@@ -3,7 +3,7 @@ import { computed, ref } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { getKomorebiGlossaryPack } from '@common/komorebiGlossary';
 import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
-import { defaultKomorebiVideoPreset, getKomorebiMediaHints, type KomorebiWorkflow } from '@common/komorebiPresets';
+import { defaultKomorebiAudioPreset, defaultKomorebiVideoPreset, getKomorebiMediaHints, type KomorebiWorkflow } from '@common/komorebiPresets';
 import { getFileExtension, getKomorebiInputKind, isKomorebiDroppablePath } from '@common/mediaExtensions';
 import i11n from '@common/i11n/i11n';
 import nodeBridge from '@renderer/bridges/nodeBridge';
@@ -57,13 +57,14 @@ const getSwitchBlockReason = (target: KomorebiWorkflow): string => {
 };
 
 const safeSwitchWorkflow = (target: KomorebiWorkflow): boolean => {
-	if (appStore.komorebi.workflow === target) return true;
 	const reason = getSwitchBlockReason(target);
 	if (reason) {
 		Popup({ message: tr.value.workflowGuard.blocked(target, reason), level: 2 });
 		return false;
 	}
-	appStore.komorebi.workflow = target;
+	if (appStore.komorebi.workflow !== target) {
+		appStore.komorebi.workflow = target;
+	}
 	return true;
 };
 
@@ -142,10 +143,19 @@ const onSimpleQualityChange = () => {
 const pickAudioGoal = (id: 'music' | 'lossless' | 'voice' | 'compact', label: string) => {
 	if (!safeSwitchWorkflow('audio-convert')) return;
 	activeChip.value = `audio-${id}`;
-	if (id === 'music') Object.assign(appStore.komorebi.audio, { scene: 'music', format: 'mp3', quality: 2, loudnorm: false });
-	else if (id === 'lossless') Object.assign(appStore.komorebi.audio, { scene: 'lossless', format: 'flac', quality: 1, loudnorm: false });
-	else if (id === 'voice') Object.assign(appStore.komorebi.audio, { scene: 'voice', format: 'opus', quality: 3, sampleRate: 48000, channels: 1, loudnorm: true });
-	else Object.assign(appStore.komorebi.audio, { scene: 'compact', format: 'aac', quality: 3, sampleRate: 44100, channels: 2, loudnorm: false });
+	const keepOutput = {
+		outputDir: appStore.komorebi.audio.outputDir,
+		outputNameTemplate: appStore.komorebi.audio.outputNameTemplate,
+	};
+	if (id === 'music') {
+		appStore.komorebi.audio = { ...defaultKomorebiAudioPreset, ...keepOutput, scene: 'music', format: 'mp3', quality: 2, loudnorm: false };
+	} else if (id === 'lossless') {
+		appStore.komorebi.audio = { ...defaultKomorebiAudioPreset, ...keepOutput, scene: 'lossless', format: 'flac', quality: 1, loudnorm: false };
+	} else if (id === 'voice') {
+		appStore.komorebi.audio = { ...defaultKomorebiAudioPreset, ...keepOutput, scene: 'voice', format: 'opus', quality: 3, sampleRate: 48000, channels: 1, loudnorm: true };
+	} else {
+		appStore.komorebi.audio = { ...defaultKomorebiAudioPreset, ...keepOutput, scene: 'compact', format: 'aac', quality: 3, sampleRate: 44100, channels: 2, loudnorm: false };
+	}
 	autoApplyNormal(label);
 };
 

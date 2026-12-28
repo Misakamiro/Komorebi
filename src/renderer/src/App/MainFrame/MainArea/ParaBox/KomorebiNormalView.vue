@@ -67,7 +67,7 @@ import KomorebiDoctorBanner from './KomorebiDoctorBanner.vue';
 import KomorebiParamCoach from './KomorebiParamCoach.vue';
 import KomorebiCommandXRay from './KomorebiCommandXRay.vue';
 import KomorebiSimpleWizard from './KomorebiSimpleWizard.vue';
-import type { VisualEditorTab } from './KomorebiVisualEditor.vue';
+import type { VisualEditorAppliedPayload, VisualEditorTab } from './KomorebiVisualEditor.vue';
 const KomorebiPreviewLab = defineAsyncComponent(() => import('./KomorebiPreviewLab.vue'));
 const KomorebiVisualEditor = defineAsyncComponent(() => import('./KomorebiVisualEditor.vue'));
 const KomorebiProWorkbench = defineAsyncComponent(() => import('./KomorebiProWorkbench.vue'));
@@ -622,7 +622,7 @@ watch(
 			return;
 		}
 		const task = appStore.currentServer?.data.tasks[id];
-		if (serial === metadataRefreshSerial && appStore.currentServer?.data.id === serverId && task) {
+		if (appStore.currentServer?.data.id === serverId && task) {
 			task.before = before;
 		}
 	},
@@ -632,7 +632,7 @@ watch(videoContainerOptions, (items) => {
 	appStore.komorebi.video.container = pickFirstEnabled(items, appStore.komorebi.video.container) as any;
 }, { immediate: true });
 watch(() => [appStore.komorebi.video.container, appStore.komorebi.video.quality] as const, () => {
-	if (hydratingFromTask) {
+	if (hydratingFromTask || appStore.suppressLiveSync) {
 		lastVideoContainer.value = appStore.komorebi.video.container;
 		return;
 	}
@@ -730,7 +730,7 @@ watch(remuxContainerOptions, (items) => {
 	appStore.komorebi.remux.container = pickFirstEnabled(items, appStore.komorebi.remux.container) as any;
 }, { immediate: true });
 watch(() => appStore.komorebi.remux.container, () => {
-	if (hydratingFromTask) {
+	if (hydratingFromTask || appStore.suppressLiveSync) {
 		lastRemuxContainer.value = appStore.komorebi.remux.container;
 		return;
 	}
@@ -1196,19 +1196,30 @@ watch(
 		id: selectedTaskId.value,
 		count: selectedTaskCount.value,
 		serverId: appStore.currentServer?.data.id,
+		taskWorkflow: firstSelectedTask.value?.after?.extra?.komorebiWorkflow,
 	}),
 	({ id, count, serverId }) => {
+		if (liveSyncTimer) {
+			clearTimeout(liveSyncTimer);
+			liveSyncTimer = null;
+		}
 		if (count !== 1 || id === undefined || !serverId) {
 			lastHydratedTaskKey = '';
+			if (appStore.komorebi.video.cropRect || appStore.komorebi.video.privacyBoxes?.length) {
+				hydratingFromTask = true;
+				appStore.komorebi.video.cropRect = undefined;
+				appStore.komorebi.video.privacyBoxes = undefined;
+				nextTick(() => { hydratingFromTask = false; });
+			}
 			return;
 		}
 		const task = appStore.currentServer?.data.tasks[id];
 		if (!task) return;
 		const key = `${serverId}:${id}`;
 		if (key === lastHydratedTaskKey) return;
-		lastHydratedTaskKey = key;
 
 		if (task.kind === 'ncm' && task.ncm) {
+			lastHydratedTaskKey = key;
 			hydratingFromTask = true;
 			appStore.komorebi.workflow = 'ncm';
 			Object.assign(appStore.komorebi.ncm, {
@@ -1225,6 +1236,7 @@ watch(
 		const taskWorkflow = task.after?.extra?.komorebiWorkflow;
 		const taskPreset = task.after?.extra?.komorebiPreset;
 		if (!taskWorkflow || !taskPreset) return;
+		lastHydratedTaskKey = key;
 		hydratingFromTask = true;
 		if (taskWorkflow === 'video-compress') {
 			appStore.komorebi.workflow = 'video-compress';
@@ -1264,10 +1276,10 @@ const currentWorkflowPresetSnapshot = computed(() => {
 watch(
 	[() => appStore.komorebi.workflow, currentWorkflowPresetSnapshot],
 	() => {
-		if (hydratingFromTask || applyingAutoFix || appStore.suppressLiveSync) return;
+		if (hydratingFromTask || appStore.suppressLiveSync) return;
 		if (liveSyncTimer) clearTimeout(liveSyncTimer);
 		liveSyncTimer = setTimeout(() => {
-			if (hydratingFromTask || applyingAutoFix || appStore.suppressLiveSync) return;
+			if (hydratingFromTask || appStore.suppressLiveSync) return;
 			const wf = appStore.komorebi.workflow;
 			if (wf === 'ncm') {
 				if (selectedNcmTaskCount.value > 0) {
@@ -1319,7 +1331,14 @@ const runBlackBarCropDetect = async () => {
 			sourceHeight: target.hints.videoHeight || mediaHints.value.videoHeight,
 		});
 		if (res.detected && res.cropRect) {
-			appStore.komorebi.video.cropRect = res.cropRect;
+			if (target.taskId !== undefined && selectedTaskCount.value > 1) {
+				await appStore.applyKomorebiPerFileEditsToTask(target.taskId, { cropRect: res.cropRect });
+			} else {
+				appStore.komorebi.video.cropRect = res.cropRect;
+				if (target.taskId !== undefined) {
+					await appStore.applyKomorebiPerFileEditsToTask(target.taskId, { cropRect: res.cropRect }, { silent: true });
+				}
+			}
 			Popup({ message: studioText.value.doctor.cropFound(res.cropRect.width, res.cropRect.height, res.savedPercent || 0), level: 1 });
 			replayInteractionPulse();
 		} else {
@@ -1355,7 +1374,55 @@ const handleDoctorApply = async (patch: KomorebiDiagnosticPatch) => {
 };
 
 const clearCropRect = () => {
-	appStore.komorebi.video.cropRect = undefined;
+	const targetId = effectiveVisualTarget.value.taskId;
+	if (targetId !== undefined && selectedTaskCount.value > 1) {
+		void appStore.applyKomorebiPerFileEditsToTask(targetId, { cropRect: undefined });
+	} else {
+		appStore.komorebi.video.cropRect = undefined;
+		if (targetId !== undefined) {
+			void appStore.applyKomorebiPerFileEditsToTask(targetId, { cropRect: undefined }, { silent: true });
+		}
+	}
+	replayInteractionPulse();
+};
+
+const handleVisualEditorApplied = async (payload: VisualEditorAppliedPayload) => {
+	const perFilePatch: Partial<KomorebiVideoPreset> = {
+		privacyBoxes: payload.privacyBoxes,
+		cropRect: payload.cropRect,
+		watermark: payload.watermark,
+		rotate: payload.rotate,
+		flip: payload.flip,
+		color: payload.color,
+		...(payload.trimModified ? { trimStart: payload.trimStart, trimEnd: payload.trimEnd } : {}),
+	};
+	const targetTaskId = payload.taskId ?? effectiveVisualTarget.value.taskId;
+	if (targetTaskId !== undefined && selectedTaskCount.value > 1) {
+		const saved = await appStore.applyKomorebiPerFileEditsToTask(targetTaskId, perFilePatch);
+		if (saved) {
+			Popup({ message: '已将画布编辑（打码/裁切等）保存到当前预览的视频任务。', level: 1 });
+		}
+		replayInteractionPulse();
+		return;
+	}
+	hydratingFromTask = true;
+	appStore.komorebi.video.privacyBoxes = payload.privacyBoxes;
+	appStore.komorebi.video.cropRect = payload.cropRect;
+	appStore.komorebi.video.watermark = payload.watermark;
+	if (payload.trimModified) {
+		appStore.komorebi.video.trimStart = payload.trimStart || '';
+		appStore.komorebi.video.trimEnd = payload.trimEnd || '';
+	}
+	appStore.komorebi.video.rotate = payload.rotate;
+	appStore.komorebi.video.flip = payload.flip;
+	appStore.komorebi.video.color = payload.color;
+	nextTick(() => { hydratingFromTask = false; });
+	runAutoCorrectionForCurrentWorkflow();
+	if (targetTaskId !== undefined) {
+		await appStore.applyKomorebiPerFileEditsToTask(targetTaskId, perFilePatch, { silent: true });
+	} else if (selectedTaskCount.value > 0) {
+		await appStore.applyKomorebiNormalPreset('selected', { silent: true });
+	}
 	replayInteractionPulse();
 };
 
@@ -2383,7 +2450,7 @@ watch(() => appStore.frontendSettings.experienceMode, (mode) => {
 			:source-width="effectiveVisualTarget.hints.videoWidth || mediaHints.videoWidth"
 			:source-height="effectiveVisualTarget.hints.videoHeight || mediaHints.videoHeight"
 			@close="showVisualEditor = false"
-			@applied="() => { runAutoCorrectionForCurrentWorkflow(); replayInteractionPulse(); }"
+			@applied="handleVisualEditorApplied"
 		/>
 	</div>
 </template>

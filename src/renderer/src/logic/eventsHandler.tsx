@@ -80,16 +80,16 @@ export function handleWorkingStatusUpdate(server: Server, workingStatus: 'start'
 		let timerID = setInterval(overallProgressTimer, OVERALL_PROGRESS_INTERVAL_MS, serverData);
 		serverData.overallProgressTimerID = timerID;
 		overallProgressTimer(serverData);
-	} else if (serverData.workingStatus === WorkingStatus.idle && serverData.overallProgressTimerID) {
-		clearInterval(serverData.overallProgressTimerID);
-		serverData.overallProgressTimerID = NaN;
+	} else if (serverData.workingStatus === WorkingStatus.idle) {
+		if (serverData.overallProgressTimerID) {
+			clearInterval(serverData.overallProgressTimerID);
+			serverData.overallProgressTimerID = NaN;
+		}
 		overallProgressTimer(serverData);
-		// if (nodeBridge.remote && nodeBridge.remote.getCurrentWindow().isFocused()) {
 		if (workingStatus === 'stop') {
 			nodeBridge.flashFrame(true);
 			useAppStore().handleQueueCompleted(server);
 		}
-		// }
 	}
 };
 const MAX_RENDERER_CMD_CHARS = 512 * 1024;
