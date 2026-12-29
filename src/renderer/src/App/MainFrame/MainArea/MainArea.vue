@@ -17,27 +17,33 @@ const TaskInfo = defineAsyncComponent(() => import('./TaskInfo/TaskInfo.vue'));
 const appStore = useAppStore();
 
 const draggingCount = ref(0);
+const reconnecting = ref(false);
 
 const loginBoxVisible = computed(() => appStore.currentServer?.entity.status === ServiceBridgeStatus.Connecting);
-const isConnecting = computed(() => [ServiceBridgeStatus.Connecting, ServiceBridgeStatus.Reconnecting].includes(appStore.currentServer?.entity.status));
+const isConnecting = computed(() => reconnecting.value || [ServiceBridgeStatus.Connecting, ServiceBridgeStatus.Reconnecting].includes(appStore.currentServer?.entity.status));
 const isDisconnected = computed(() => [ServiceBridgeStatus.Disconnected, ServiceBridgeStatus.Reconnecting].includes(appStore.currentServer?.entity.status));
 
 const handleReconnectClicked = async () => {
 	const server = appStore.currentServer;
-	if (!server) {
+	if (!server || reconnecting.value) {
 		return;
 	}
-	if (location.href.startsWith('file') && server.entity.ip === 'localhost') {
-		try {
-			const port = await nodeBridge.startService();
-			if (Number.isFinite(port)) {
-				server.entity.port = port;
+	reconnecting.value = true;
+	try {
+		if (location.href.startsWith('file') && server.entity.ip === 'localhost') {
+			try {
+				const port = await nodeBridge.startService();
+				if (Number.isFinite(port)) {
+					server.entity.port = port;
+				}
+			} catch (error) {
+				console.warn('Restart local service failed', error);
 			}
-		} catch (error) {
-			console.warn('Restart local service failed', error);
 		}
+		appStore.reConnectServer(appStore.currentServerId);
+	} finally {
+		reconnecting.value = false;
 	}
-	appStore.reConnectServer(appStore.currentServerId);
 };
 
 const handleDragEnter = () => {

@@ -22,8 +22,10 @@ import {
 	defaultKomorebiAudioPreset,
 	defaultKomorebiRemuxPreset,
 	defaultKomorebiVideoPreset,
+	detectKomorebiHdrTransfer,
 	getKomorebiHdrToSdrFilter,
 	getKomorebiMediaHints,
+	getKomorebiVideoAudioBitrateKbps,
 	isKomorebiHardwareEncoderName,
 	komorebiHardwareEncoderCandidates,
 	KomorebiEncodeSpeed,
@@ -34,7 +36,9 @@ import {
 	shouldKomorebiRemuxTranscode,
 } from '@common/komorebiPresets';
 import {
+	computeTargetSizeVideoBitrateKbps,
 	formatTrimSeconds,
+	parseAndValidateTrimRange,
 	validateAndFixKomorebiAudioPreset,
 	validateAndFixKomorebiRemuxPreset,
 	validateAndFixKomorebiVideoPreset,
@@ -107,6 +111,8 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 	private readyPromise: Promise<void> = Promise.resolve();
 	private startingTaskIds: Set<number> = new Set();
 	private resumingTaskIds: Set<number> = new Set();
+	private taskRunTokens: Map<number, number> = new Map();
+	private taskRunSeq = 0;
 	private activeNcmRunTokens: Map<number, number> = new Map();
 	private ncmRunSeq = 0;
 	private reservedNcmOutputs: Set<string> = new Set();
@@ -579,10 +585,9 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 
 		if (!isHdr && options.hdrPreview !== 'raw' && options.taskId === undefined) {
 			const probe = await this.runFfmpegCapture(['-hide_banner', '-i', resolved], 8000);
-			isHdr = /bt2020|smpte2084|arib-std-b67|dolby\s*vision|mastering\s*display/i.test(probe.stderr);
-			if (isHdr) {
-				hdrTransfer = /arib-std-b67|\bhlg\b/i.test(probe.stderr) ? 'arib-std-b67' : 'smpte2084';
-			}
+			const hdrInfo = detectKomorebiHdrTransfer(probe.stderr);
+			isHdr = hdrInfo.isHdr;
+			hdrTransfer = hdrInfo.transfer;
 		}
 
 		const safeTs = Number.isFinite(options.timestampSec) && options.timestampSec! >= 0
@@ -672,12 +677,16 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				const m = probe.stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
 				if (m) probedDuration = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
 			}
-			if (!hints.videoIsHdr && /bt2020|smpte2084|arib-std-b67|dolby\s*vision|mastering\s*display/i.test(probe.stderr)) {
+			const probeHdr = detectKomorebiHdrTransfer(probe.stderr);
+			if (!hints.videoIsHdr && probeHdr.isHdr) {
 				hints.videoIsHdr = true;
-				hints.videoHdrTransfer = /arib-std-b67|\bhlg\b/i.test(probe.stderr) ? 'arib-std-b67' : 'smpte2084';
+				hints.videoHdrTransfer = probeHdr.transfer;
 			}
 		}
 		const fullDuration = probedDuration > 0 ? probedDuration : 10;
+		const origTrim = parseAndValidateTrimRange(options.preset?.trimStart, options.preset?.trimEnd, fullDuration);
+		const finalExportDuration = origTrim.durationSec
+			?? (origTrim.startSec ? Math.max(0.5, fullDuration - origTrim.startSec) : fullDuration);
 		const clipDur = Math.max(1, Math.min(10, Number(options.durationSec) || 5, fullDuration));
 		const defaultStart = fullDuration > clipDur + 2 ? Math.round(fullDuration * 0.35 * 10) / 10 : 0;
 		const startSec = Math.max(
@@ -695,6 +704,23 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			trimStart: formatTrimSeconds(startSec),
 			trimEnd: formatTrimSeconds(startSec + clipDur),
 		};
+		// 按目标体积（target-size）试压时，必须用正式导出的总时长（而非 5 秒样片时长）换算等效视频码率
+		if (
+			mergedPreset.rateControlMode === 'target-size'
+			&& typeof mergedPreset.targetSizeMB === 'number'
+			&& mergedPreset.targetSizeMB > 0
+		) {
+			const previewSpeed = typeof mergedPreset.playbackSpeed === 'number' && Number.isFinite(mergedPreset.playbackSpeed) && mergedPreset.playbackSpeed > 0
+				? Math.max(0.25, Math.min(4, mergedPreset.playbackSpeed))
+				: 1;
+			const effExportDur = Math.max(0.5, finalExportDuration / previewSpeed);
+			const audioKbps = mergedPreset.audioSource === 'none'
+				? 0
+				: (getKomorebiVideoAudioBitrateKbps(mergedPreset, hints) || 128);
+			const targetVbrKbps = computeTargetSizeVideoBitrateKbps(mergedPreset.targetSizeMB, effExportDur, audioKbps).videoKbps;
+			mergedPreset.rateControlMode = 'vbr';
+			mergedPreset.targetVideoBitrateKbps = targetVbrKbps;
+		}
 		const encoderNames = this.getAvailableEncoderNames();
 		const { preset: validatedPreset } = validateAndFixKomorebiVideoPreset(mergedPreset, {
 			mediaHints: hints,
@@ -725,10 +751,10 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			const clipStat = await fsPromise.stat(outClip);
 			const clipBytes = clipStat.size;
 
-			// Compute projected full output size based on actual sampled clip duration (never over-project near EOF)
+			// Compute projected full output size based on actual sampled clip duration vs final export duration
 			const speed = validatedPreset.playbackSpeed && validatedPreset.playbackSpeed > 0 ? validatedPreset.playbackSpeed : 1;
 			const actualClipDur = Math.max(0.5, Math.min(clipDur, Math.max(0.5, fullDuration - startSec)));
-			const scaleFactor = fullDuration / actualClipDur;
+			const scaleFactor = finalExportDuration / actualClipDur;
 			const projectedFullBytes = Math.max(clipBytes, Math.round(clipBytes * scaleFactor));
 			const sourceBytes = stat.size;
 			const projectedRatio = sourceBytes > 0 ? projectedFullBytes / sourceBytes : 1;
@@ -856,39 +882,21 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		const tmpDir = await fsPromise.mkdtemp(path.join(os.tmpdir(), 'komorebi-concat-'));
 		try {
 			const finalExt = path.extname(finalOutput) || '.mp4';
-			const tmpCopyOut = path.join(tmpDir, `merged_copy${finalExt}`);
-			const listPath = path.join(tmpDir, 'concat_list.txt');
-			const listBody = resolvedInputs
-				.map((f) => `file '${f.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
-				.join('\n');
-			await fsPromise.writeFile(listPath, listBody, 'utf8');
+			const lowerExt = finalExt.toLowerCase();
+			const audioOnlyExts = new Set(['.mp3', '.flac', '.wav', '.aac', '.m4a', '.ogg', '.opus', '.wma', '.ac3', '.mp2']);
 
-			// 1. Try instant lossless stream-copy concat into temp file, then move atomically
-			const copyRun = await this.runFfmpegCapture([
-				'-y', '-hide_banner', '-loglevel', 'error',
-				'-f', 'concat', '-safe', '0',
-				'-i', listPath,
-				'-c', 'copy',
-				...(finalExt.toLowerCase() === '.mp4' ? ['-movflags', '+faststart'] : []),
-				tmpCopyOut,
-			], 120000);
-
-			if (copyRun.code === 0 && fs.existsSync(tmpCopyOut) && fs.statSync(tmpCopyOut).size > 0) {
-				await this.moveFileSafe(tmpCopyOut, finalOutput);
-				return { outputPath: finalOutput, mode: 'copy', outputBytes: fs.statSync(finalOutput).size };
-			}
-			if (options.reencodeFallback === false) {
-				throw new Error(copyRun.stderr.slice(-500) || 'Lossless concat failed');
-			}
-
-			// 2. Fallback: unified re-encode concat preserving audio & first video's orientation/resolution/fps
+			// 先探测所有输入段的音视频流拓扑与编码，流不匹配（如第 1 段无音轨、第 2 段有音轨）时禁止走直拷以免成品整段无声
 			const probes = await Promise.all(resolvedInputs.map(async (inp) => {
 				const pr = await this.runFfmpegCapture(['-hide_banner', '-i', inp], 8000);
-				const hasVideo = /Stream #\d+:\d+[^\r\n]*Video:/i.test(pr.stderr) && !/\(attached pic\)/i.test(pr.stderr.match(/Stream #\d+:\d+[^\r\n]*Video:[^\r\n]*/i)?.[0] || '');
-				const hasAudio = /Stream #\d+:\d+[^\r\n]*Audio:/i.test(pr.stderr);
+				const videoLine = pr.stderr.match(/Stream #\d+:\d+[^\r\n]*Video:[^\r\n]*/i)?.[0] || '';
+				const audioLine = pr.stderr.match(/Stream #\d+:\d+[^\r\n]*Audio:[^\r\n]*/i)?.[0] || '';
+				const hasVideo = Boolean(videoLine) && !/\(attached pic\)/i.test(videoLine);
+				const hasAudio = Boolean(audioLine);
+				const videoCodec = hasVideo ? (videoLine.match(/Video:\s*([a-zA-Z0-9_+-]+)/i)?.[1]?.toLowerCase() || '') : '';
+				const audioCodec = hasAudio ? (audioLine.match(/Audio:\s*([a-zA-Z0-9_+-]+)/i)?.[1]?.toLowerCase() || '') : '';
 				const durMatch = pr.stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
 				const durationSec = durMatch ? Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]) : 1;
-				const dimMatch = pr.stderr.match(/Video:[^\r\n]*?,\s*(\d{2,5})x(\d{2,5})\b/);
+				const dimMatch = videoLine.match(/,\s*(\d{2,5})x(\d{2,5})\b/);
 				let width = dimMatch ? Number(dimMatch[1]) : 0;
 				let height = dimMatch ? Number(dimMatch[2]) : 0;
 				const rotMatch = pr.stderr.match(/rotation of\s*(-?\d+(?:\.\d+)?)\s*degrees/i);
@@ -897,11 +905,47 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				}
 				const fpsMatch = pr.stderr.match(/(\d+(?:\.\d+)?)\s*(?:fps|tbr)\b/);
 				const fps = fpsMatch ? Math.max(15, Math.min(60, Math.round(Number(fpsMatch[1])))) : 30;
-				return { hasVideo, hasAudio, durationSec: Math.max(0.2, durationSec), width, height, fps };
+				return { hasVideo, hasAudio, videoCodec, audioCodec, durationSec: Math.max(0.2, durationSec), width, height, fps };
 			}));
 
-			const lowerExt = finalExt.toLowerCase();
-			const audioOnlyExts = new Set(['.mp3', '.flac', '.wav', '.aac', '.m4a', '.ogg', '.opus', '.wma', '.ac3', '.mp2']);
+			const firstProbe = probes[0];
+			const streamsCompatibleForCopy = probes.every((p) => (
+				p.hasVideo === firstProbe.hasVideo
+				&& p.hasAudio === firstProbe.hasAudio
+				&& (!firstProbe.hasVideo || (p.videoCodec === firstProbe.videoCodec && p.width === firstProbe.width && p.height === firstProbe.height))
+				&& (!firstProbe.hasAudio || p.audioCodec === firstProbe.audioCodec)
+			));
+
+			if (streamsCompatibleForCopy) {
+				const tmpCopyOut = path.join(tmpDir, `merged_copy${finalExt}`);
+				const listPath = path.join(tmpDir, 'concat_list.txt');
+				const listBody = resolvedInputs
+					.map((f) => `file '${f.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
+					.join('\n');
+				await fsPromise.writeFile(listPath, listBody, 'utf8');
+
+				// 1. Try instant lossless stream-copy concat into temp file, then move atomically
+				const copyRun = await this.runFfmpegCapture([
+					'-y', '-hide_banner', '-loglevel', 'error',
+					'-f', 'concat', '-safe', '0',
+					'-i', listPath,
+					'-c', 'copy',
+					...(lowerExt === '.mp4' ? ['-movflags', '+faststart'] : []),
+					tmpCopyOut,
+				], 120000);
+
+				if (copyRun.code === 0 && fs.existsSync(tmpCopyOut) && fs.statSync(tmpCopyOut).size > 0) {
+					await this.moveFileSafe(tmpCopyOut, finalOutput);
+					return { outputPath: finalOutput, mode: 'copy', outputBytes: fs.statSync(finalOutput).size };
+				}
+				if (options.reencodeFallback === false) {
+					throw new Error(copyRun.stderr.slice(-500) || 'Lossless concat failed');
+				}
+			} else if (options.reencodeFallback === false) {
+				throw new Error('Concat inputs have mismatched audio/video streams and require re-encoding');
+			}
+
+			// 2. Fallback: unified re-encode concat preserving audio & first video's orientation/resolution/fps
 			const anyVideo = probes.some((p) => p.hasVideo) && !audioOnlyExts.has(lowerExt);
 			const anyAudio = probes.some((p) => p.hasAudio);
 			if (!anyVideo && !anyAudio) {
@@ -1087,9 +1131,10 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				const m = probe.stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
 				if (m) dur = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
 			}
-			if (!isHdr && /bt2020|smpte2084|arib-std-b67|dolby\s*vision|mastering\s*display/i.test(probe.stderr)) {
+			const sheetHdr = detectKomorebiHdrTransfer(probe.stderr);
+			if (!isHdr && sheetHdr.isHdr) {
 				isHdr = true;
-				hdrTransfer = /arib-std-b67|\bhlg\b/i.test(probe.stderr) ? 'arib-std-b67' : 'smpte2084';
+				hdrTransfer = sheetHdr.transfer;
 			}
 		}
 		const safeDur = Math.max(0.2, dur || 10);
@@ -1143,8 +1188,13 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		if (!reason) {
 			return;
 		}
-		task.after.extra.komorebiFallbackTried = true;
-		this.setNotification(id, `任务「${task.taskName}」的源${reason === 'video' ? '视频' : '音频'}编码与 ${preset.container.toUpperCase()} 容器不兼容，已自动切换为高保真转码。`, NotificationLevel.warning);
+		if (reason === 'video') {
+			task.after.extra.komorebiFallbackTried = true;
+			this.setNotification(id, `任务「${task.taskName}」的源视频编码与 ${preset.container.toUpperCase()} 容器不兼容，已自动切换为高保真转码。`, NotificationLevel.warning);
+		} else {
+			// 纯音频不兼容时不要预设 komorebiFallbackTried，保留秒级无损 -c:v copy + 音频重编码路径
+			this.setNotification(id, `任务「${task.taskName}」的源音频编码与 ${preset.container.toUpperCase()} 容器不兼容，将保持视频流无损直拷并仅转换音频。`, NotificationLevel.info);
+		}
 	}
 
 	private async waitForKomorebiMetadata(id: number, task: ServiceTask): Promise<void> {
@@ -1284,14 +1334,66 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		return getFFmpegParaArray({ outputParams: task.after, overrideFilePaths: task.outputFiles });
 	}
 
+	public sanitizeRemoteOutputParams(raw: OutputParams): OutputParams {
+		const uploadDir = path.resolve(os.tmpdir(), 'FFBoxUploadCache');
+		const cloned: OutputParams = JSON.parse(JSON.stringify(raw || {}));
+		if (Array.isArray(cloned.input?.files)) {
+			for (const f of cloned.input.files) {
+				if (f && typeof f === 'object') {
+					f.custom = '';
+				}
+			}
+		}
+		if (Array.isArray(cloned.outputs)) {
+			for (const out of cloned.outputs) {
+				if (out?.video) out.video.custom = '';
+				if (out?.audio) out.audio.custom = '';
+				if (out?.mux) out.mux.custom = '';
+			}
+		}
+		const preset = cloned.extra?.komorebiPreset;
+		if (preset && typeof preset === 'object') {
+			preset.extraFfmpegArgs = '';
+			if (preset.externalSubtitlePath || preset.burnSubtitleMode === 'external') {
+				const rawSub = String(preset.externalSubtitlePath || '').trim();
+				const safeSub = rawSub ? resolveSafeUploadPath(path.basename(rawSub), uploadDir) : null;
+				if (safeSub && fs.existsSync(safeSub)) {
+					preset.externalSubtitlePath = safeSub;
+				} else {
+					preset.externalSubtitlePath = '';
+					if (preset.burnSubtitleMode === 'external') {
+						preset.burnSubtitleMode = 'none';
+					}
+				}
+			}
+			if (preset.watermark?.imagePath || preset.watermark?.mode === 'image') {
+				const rawImg = String(preset.watermark?.imagePath || '').trim();
+				const safeImg = rawImg ? resolveSafeUploadPath(path.basename(rawImg), uploadDir) : null;
+				if (safeImg && fs.existsSync(safeImg)) {
+					preset.watermark.imagePath = safeImg;
+				} else {
+					if (preset.watermark) {
+						preset.watermark.imagePath = '';
+						if (preset.watermark.mode === 'image') {
+							preset.watermark.mode = 'none';
+						}
+					}
+				}
+			}
+		}
+		return cloned;
+	}
+
 	private buildRemoteTaskFFmpegArgs(task: ServiceTask, forceCpu = false, twoPassStage?: { pass: 1 | 2; logFilePrefix: string }): string[] {
 		const remoteOutputFiles = task.outputFiles.map((fileBaseName) => `${os.tmpdir()}/FFBoxDownloadCache/${fileBaseName}`);
 		const outputFile = remoteOutputFiles[0];
-		if (outputFile && task.after.extra?.komorebiWorkflow) {
+		const safeAfter = this.sanitizeRemoteOutputParams(task.after);
+		if (outputFile && safeAfter.extra?.komorebiWorkflow) {
 			const mediaHints = getKomorebiMediaHints(this.getPrimaryInputInfo(task));
-			this.sanitizeKomorebiTaskPreset(task, mediaHints);
+			const proxyTask = { ...task, after: safeAfter };
+			this.sanitizeKomorebiTaskPreset(proxyTask, mediaHints);
 			const args = buildKomorebiFFmpegArgs(
-				task.after,
+				safeAfter,
 				outputFile,
 				this.getAvailableEncoderNames(),
 				forceCpu,
@@ -1304,7 +1406,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			}
 		}
 		return getFFmpegParaArray({
-			outputParams: task.after,
+			outputParams: safeAfter,
 			inputDir: `${os.tmpdir()}/FFBoxUploadCache`,
 			overrideFilePaths: remoteOutputFiles,
 		});
@@ -1527,7 +1629,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		// 发生了变更，或者初始化时 ffmpegPath 为空（如果之前已经初始化过，那么 customFFmpegPath 两者之一不为空）
 		if (this.customFFmpegPath !== customFFmpegPath || !this.ffmpegPath && !customFFmpegPath) {
 			this.customFFmpegPath = customFFmpegPath as any || undefined;
-			this.initFFmpeg();
+			await this.initFFmpeg();
 		}
 		this.customFFmpegPath = customFFmpegPath as any || undefined;
 		await this.initNcmdump();
@@ -1584,7 +1686,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				const saved = this.watchFolderManager.setRules(storedRules);
 				for (const r of saved) {
 					if (r.enabled && r.watchDir) {
-						this.watchFolderManager.markExistingFilesAsSeen(r.watchDir, Boolean(r.recursive), 4, r.id);
+						this.watchFolderManager.markExistingFilesAsSeen(r.watchDir, Boolean(r.recursive), 4, r.id, r.workflow);
 					}
 				}
 			}
@@ -1620,7 +1722,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			const recursiveExpanded = Boolean(r.recursive) && !prev?.recursive;
 			// 仅对新增、刚启用、更换目录或新开启递归的规则建立初始基线，原样重保存绝不吞掉正在等待稳定的新文件
 			if (newlyEnabled || dirChanged || recursiveExpanded) {
-				this.watchFolderManager.markExistingFilesAsSeen(r.watchDir, Boolean(r.recursive), 4, r.id);
+				this.watchFolderManager.markExistingFilesAsSeen(r.watchDir, Boolean(r.recursive), 4, r.id, r.workflow);
 			}
 		}
 		await localConfig.set('service.watchFolders', saved);
@@ -2350,6 +2452,8 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		}
 		this.startingTaskIds.delete(id);
 		this.resumingTaskIds.delete(id);
+		this.taskRunTokens.delete(id);
+		this.activeNcmRunTokens.delete(id);
 		this.cancelFallbackRetry(id);
 		this.cleanupTwoPassState(task);
 		this.reservedOutputPaths.delete(id);
@@ -2533,6 +2637,8 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		}
 		// 同步占位必须在首个 await（含 readyPromise）之前完成，防止并发调用或 queueAssign 超额派发
 		this.startingTaskIds.add(id);
+		const runToken = ++this.taskRunSeq;
+		this.taskRunTokens.set(id, runToken);
 		let handedOffToNcm = false;
 		try {
 			await this.readyPromise;
@@ -2540,9 +2646,10 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			if (
 				!task
 				|| task !== initialTask
+				|| this.taskRunTokens.get(id) !== runToken
 				|| [TaskStatus.deleted, TaskStatus.stopping, TaskStatus.paused, TaskStatus.paused_queued].includes(task.status)
 			) {
-				log.info(`[任务 ${id}] 在等待服务就绪期间状态已变更为 ${task?.status}，取消启动。`);
+				log.info(`[任务 ${id}] 在等待服务就绪期间状态已变更为 ${task?.status} 或已被取消，取消启动。`);
 				return;
 			}
 			if (!options?.isFallbackRetry && !([TaskStatus.idle, TaskStatus.idle_queued, TaskStatus.error].includes(task.status))) {
@@ -2603,7 +2710,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			}
 			await this.waitForKomorebiMetadata(id, task);
 			// 在异步等待期间如果任务被删除、暂停、停止或重置，立即中止，避免产生孤儿进程
-			if (this.tasklist[id] !== task || task.status !== TaskStatus.running) {
+			if (this.tasklist[id] !== task || this.taskRunTokens.get(id) !== runToken || task.status !== TaskStatus.running) {
 				log.info(`[任务 ${id}] 在启动准备期间状态已变更为 ${task.status}，取消拉起 FFmpeg。`);
 				return;
 			}
@@ -2611,7 +2718,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			let newFFmpeg: FFmpeg;
 			if (task.remoteTask) {
 				await fsPromise.mkdir(path.join(os.tmpdir(), 'FFBoxDownloadCache'), { recursive: true }).catch(() => {});
-				if (this.tasklist[id] !== task || task.status !== TaskStatus.running) {
+				if (this.tasklist[id] !== task || this.taskRunTokens.get(id) !== runToken || task.status !== TaskStatus.running) {
 					log.info(`[任务 ${id}] 在创建远程输出缓存目录后状态已变更为 ${task.status}，取消拉起 FFmpeg。`);
 					return;
 				}
@@ -2632,7 +2739,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				if (!task.after.extra?.komorebiTwoPassStage) {
 					task.outputFiles = genTaskOutputFiles(task.after);
 					await this.ensureSafeDistinctLocalOutputs(id, task);
-					if (this.tasklist[id] !== task || task.status !== TaskStatus.running) {
+					if (this.tasklist[id] !== task || this.taskRunTokens.get(id) !== runToken || task.status !== TaskStatus.running) {
 						this.reservedOutputPaths.delete(id);
 						log.info(`[任务 ${id}] 在校验本地输出路径后状态已变更为 ${task.status}，取消拉起 FFmpeg。`);
 						return;
@@ -2654,9 +2761,18 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			}
 			newFFmpeg.on('closed', async (errorCode, runningResult) => {
 				try {
-					if (this.tasklist[id] !== task || task.status === TaskStatus.deleted) {
-						this.reservedOutputPaths.delete(id);
+					if (
+						this.tasklist[id] !== task
+						|| task.status === TaskStatus.deleted
+						|| (task.ffmpeg !== newFFmpeg && this.taskRunTokens.get(id) !== runToken)
+					) {
+						if (this.taskRunTokens.get(id) === runToken) {
+							this.reservedOutputPaths.delete(id);
+						}
 						return;
+					}
+					if (this.taskRunTokens.get(id) === runToken) {
+						this.taskRunTokens.delete(id);
 					}
 					task.ffmpeg = null;
 					if (errorCode) {
@@ -3272,6 +3388,14 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 					finalDir,
 					sourceStem,
 				);
+				if (
+					this.tasklist[id] !== task
+					|| this.activeNcmRunTokens.get(id) !== runToken
+					|| task.status !== TaskStatus.running
+				) {
+					cancelled = true;
+					break;
+				}
 				try {
 					// 原子独占占位 + 同盘临时文件替换，彻底杜绝并发 NCM 任务同名覆盖成品
 					const claimedPath = await this.claimUniqueOutputPath(desiredPath);
@@ -3294,7 +3418,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				return;
 			}
 			task.ffmpeg = null;
-			if (cancelled || finalTaskStatus === TaskStatus.stopping) {
+			if (cancelled || finalTaskStatus !== TaskStatus.running) {
 				this.setNotification(id, `任务「${task.taskName}」已中止。`, NotificationLevel.warning);
 			} else if (!movedOutputs.length) {
 				task.status = TaskStatus.error;
@@ -3419,6 +3543,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				return;
 			}
 			if (this.startingTaskIds.has(id) || task.status === TaskStatus.running) {
+				this.taskRunTokens.delete(id);
 				task.status = TaskStatus.idle;
 				this.emitTaskUpdate(id, task);
 				this.queueAssign();
@@ -3563,6 +3688,8 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			}
 			this.cancelFallbackRetry(id);
 			this.startingTaskIds.delete(id);
+			this.taskRunTokens.delete(id);
+			this.activeNcmRunTokens.delete(id);
 			this.progressOutputSizeProbe.delete(id);
 			let settled = false;
 			const resetToIdle = () => {
@@ -3794,15 +3921,26 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 	 * @emits taskUpdate
 	 *
 	 */
-	public async setParameters(ids: number[], params: OutputParams[]): Promise<void> {
+	public async setParameters(
+		ids: number[],
+		params: OutputParams[],
+	): Promise<{ appliedIds: number[]; skipped: Array<{ taskId: number; reason: 'missing' | 'ncm' | 'active' }> }> {
+		const appliedIds: number[] = [];
+		const skipped: Array<{ taskId: number; reason: 'missing' | 'ncm' | 'active' }> = [];
 		for (let i = 0; i < ids.length; i++) {
 			const id = ids[i];
 			const param = params[i];
 			const task = this.tasklist[id];
-			if (!task || task.kind === 'ncm') {
+			if (!task) {
+				skipped.push({ taskId: id, reason: 'missing' });
+				continue;
+			}
+			if (task.kind === 'ncm') {
+				skipped.push({ taskId: id, reason: 'ncm' });
 				continue;
 			}
 			if ([TaskStatus.running, TaskStatus.paused, TaskStatus.paused_queued, TaskStatus.stopping].includes(task.status)) {
+				skipped.push({ taskId: id, reason: 'active' });
 				continue;
 			}
 			this.cleanupTwoPassState(task);
@@ -3825,7 +3963,9 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				task.paraArray = this.buildTaskFFmpegArgs(task);
 			}
 			this.emitTaskUpdate(id, task);
+			appliedIds.push(id);
 		}
+		return { appliedIds, skipped };
 	}
 
 	private cmdUpdateThrottleTimers: Map<number, { start: number, timer: number }> = new Map();
@@ -3877,11 +4017,13 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 
 			const start = task.cmdData.length;
 			const timerFunc = () => {
-				const newContent = task.cmdData.slice(start);
+				const entry = this.cmdUpdateThrottleTimers.get(id);
+				const readStart = entry ? entry.start : start;
+				const newContent = task.cmdData.slice(readStart);
 				if (newContent.length) {
 					this.emit('cmdUpdate', {
 						taskId: id,
-						content: task.cmdData.slice(start),
+						content: newContent,
 						append,
 					});
 				}

@@ -441,22 +441,22 @@ export const TaskItem = defineComponent((props: Props) => {
 			nodeBridge.openFile(filePath);
 		} else {
 			const task = props.task;
-			const newFileBaseName = getOutputFileBaseName(props.task.after.outputs[outputIndex].mux, task.taskName);
-			const url = `http://${entity.ip}:${entity.port}/download/${filePath}`;
+			const output = outputIndex !== undefined ? task?.after?.outputs?.[outputIndex] : undefined;
+			if (!output || !filePath) return;
+			const newFileBaseName = getOutputFileBaseName(output.mux, task.taskName);
+			const safeUrl = `http://${entity.ip}:${entity.port}/download/${encodeURIComponent(filePath)}`;
 			if (nodeBridge.env === 'electron') {
 				let fileTime = undefined;
-				const output = task.after.outputs[outputIndex];
-				const mux = output.mux;
-				if (mux.keepFileTime) {
-					let { accessTime, createTime, modifyTime, ok } = getOutputFileTime(task, outputIndex);
+				if (output.mux?.keepFileTime && outputIndex !== undefined) {
+					let { accessTime, createTime, modifyTime } = getOutputFileTime(task, outputIndex);
 					fileTime = { accessTime, createTime, modifyTime };
 				}
-				nodeBridge.ipcRenderer?.send('downloadFile', { url, sessionId: entity.sessionId, finalFileBaseName: newFileBaseName, fileTime });
-				appStore.downloadMap.set(url, appStore.currentServer.data.id);
+				nodeBridge.ipcRenderer?.send('downloadFile', { url: safeUrl, sessionId: entity.sessionId, finalFileBaseName: newFileBaseName, fileTime });
+				appStore.downloadMap.set(safeUrl, appStore.currentServer.data.id);
 			} else {
+				const sessionQuery = entity.sessionId ? `&sessionId=${encodeURIComponent(entity.sessionId)}` : '';
 				const elem = document.createElement('a');
-				const safeUrl = `http://${entity.ip}:${entity.port}/download/${encodeURIComponent(filePath)}`;
-				elem.href = `${safeUrl}?fileBaseName=${encodeURIComponent(newFileBaseName)}`;
+				elem.href = `${safeUrl}?fileBaseName=${encodeURIComponent(newFileBaseName)}${sessionQuery}`;
 				elem.click();
 			}
 		}

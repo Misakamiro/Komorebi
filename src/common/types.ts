@@ -54,7 +54,7 @@ export interface FFBoxServiceInterface {
 	queueStart(): Promise<void>;
 	queuePause(): Promise<void>;
 	deleteNotification(notificationId: number): Promise<void>;
-	setParameters(ids: number[], params: OutputParams[]): Promise<void>;
+	setParameters(ids: number[], params: OutputParams[]): Promise<{ appliedIds: number[]; skipped: Array<{ taskId: number; reason: 'missing' | 'ncm' | 'active' }> }>;
 	trailLimit_stopTranscoding(id: number, reason: 'media' | 'working', byFrontend?: boolean): Promise<void>;
 	getMediaFrameInfo(id: number, fileIndex: number, videoStreamIndex: number): Promise<void>;
 	refreshTaskMetadata(id: number): Promise<InputInfo[]>;

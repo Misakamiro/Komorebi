@@ -1008,6 +1008,21 @@ const isKomorebiEquivalentFrameRate = (left?: number, right?: number) => {
 	return Math.abs(left! - right!) <= tolerance;
 };
 
+export const detectKomorebiHdrTransfer = (
+	text?: string,
+): { isHdr: boolean; transfer?: 'smpte2084' | 'arib-std-b67' } => {
+	const raw = String(text || '');
+	if (!raw) return { isHdr: false };
+	// Strictly detect HDR transfer characteristics or HDR metadata; never misclassify BT.2020 SDR as PQ
+	if (/arib-std-b67|\bhlg\b/i.test(raw)) {
+		return { isHdr: true, transfer: 'arib-std-b67' };
+	}
+	if (/smpte2084|\bpq\b|dolby\s*vision|mastering\s*display|content\s*light\s*level/i.test(raw)) {
+		return { isHdr: true, transfer: 'smpte2084' };
+	}
+	return { isHdr: false };
+};
+
 export const getKomorebiHdrToSdrFilter = (
 	color?: KomorebiColorConfig,
 	inputTransfer: 'smpte2084' | 'arib-std-b67' = 'smpte2084',
@@ -2649,13 +2664,11 @@ export function getKomorebiMediaHints(inputInfo?: InputInfo): KomorebiMediaHints
 	};
 	const videoInfoText = videoStream?.infoText || '';
 	const videoSideDataText = Array.isArray(videoStream?.sidedata) ? videoStream!.sidedata.join(' ') : '';
-	const hdrPattern = /bt2020|smpte2084|arib-std-b67|dolby\s*vision|mastering\s*display|content\s*light\s*level/i;
+	const hdrInfo = detectKomorebiHdrTransfer(`${videoInfoText} ${videoSideDataText} ${videoStream?.pixelFormat || ''}`);
 	const interlacePattern = /\b(tff|bff|interlaced|top first|bottom first|top coded first|bottom coded first)\b/i;
 	const audioStreams = streams.filter((stream) => `${stream.type || ''}`.toLowerCase() === 'audio');
-	const videoIsHdr = hdrPattern.test(videoInfoText) || hdrPattern.test(videoSideDataText) || hdrPattern.test(videoStream?.pixelFormat || '');
-	const videoHdrTransfer: 'smpte2084' | 'arib-std-b67' | undefined = videoIsHdr
-		? (/arib-std-b67|\bhlg\b/i.test(`${videoInfoText} ${videoSideDataText}`) ? 'arib-std-b67' : 'smpte2084')
-		: undefined;
+	const videoIsHdr = hdrInfo.isHdr;
+	const videoHdrTransfer = hdrInfo.transfer;
 	return {
 		durationSec: Number.isFinite(inputInfo?.duration) && inputInfo!.duration! > 0 ? inputInfo!.duration : undefined,
 		hasVideo: !!videoStream,

@@ -839,25 +839,34 @@ class ElectronApp {
 			}
 
 			try {
-				const stats = await fs.stat(options.path);
+				const cleanedDir = cleanPathInput(String(options.path));
+				if (!cleanedDir) return [];
+				const stats = await fs.stat(cleanedDir);
 				if (!stats.isDirectory()) {
 					return [];
 				}
-				return await dfs(options.path, options.recursive, options.fullPath, 0);
+				return await dfs(cleanedDir, options.recursive, options.fullPath, 0);
 			} catch {
 				return [];
 			}
 		});
 
-		// 获取本地文件属性
+		// 获取本地文件属性（返回可安全跨 Electron IPC 序列化的纯对象，避免 fs.Stats Date getter 丢失）
 		ipcMain.handle('getLocalFileStats', async (event, url: string) => {
-			if (!this.isTrustedIpcEvent(event)) return undefined;
+			if (!this.isTrustedIpcEvent(event) || typeof url !== 'string') return undefined;
+			const resolved = resolveSafeLocalFilePath(cleanPathInput(url));
+			if (!resolved) return undefined;
 			try {
-				const stats = await fs.stat(url);
+				const stats = await fs.stat(resolved);
 				if (!stats.isFile()) {
 					return undefined;
 				}
-				return stats;
+				return {
+					size: stats.size,
+					atimeMs: stats.atimeMs,
+					birthtimeMs: stats.birthtimeMs,
+					mtimeMs: stats.mtimeMs,
+				};
 			} catch {
 				return undefined;
 			}

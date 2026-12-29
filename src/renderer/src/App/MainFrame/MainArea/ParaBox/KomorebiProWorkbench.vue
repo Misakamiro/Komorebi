@@ -996,13 +996,6 @@ watch(() => [activeTab.value, props.filePath, props.taskId] as const, async ([ta
 						<option :value="9999">9999</option>
 					</select>
 				</label>
-				<label>
-					<span>{{ tr.fields.outputDir }}</span>
-					<div class="pro-path">
-						<input v-model="appStore.komorebi.video.outputDir" :placeholder="tr.placeholders.outputToSourceDir" />
-						<button type="button" @click="emit('chooseOutputDir')">{{ tr.actions.choose }}</button>
-					</div>
-				</label>
 				<label class="pro-check"><input type="checkbox" v-model="appStore.komorebi.video.audioLoudnorm" @change="emit('validate')" /><span>{{ tr.advanced.audioLoudnorm }} ({{ v.loudnormTargetI ?? -16 }} LUFS)</span></label>
 				<label class="pro-check"><input type="checkbox" v-model="appStore.komorebi.video.audioDenoise" @change="emit('validate')" /><span>{{ st.proFilters.audioDenoise }}</span></label>
 				<label class="pro-check"><input type="checkbox" v-model="appStore.komorebi.video.audioTrimSilence" @change="emit('validate')" /><span>{{ st.proFilters.audioTrimSilence }}</span></label>
@@ -1034,6 +1027,28 @@ watch(() => [activeTab.value, props.filePath, props.taskId] as const, async ([ta
 			<label class="extra-args-row">
 				<span>{{ tr.advanced.extraFfmpegArgs }}</span>
 				<input v-model="appStore.komorebi.video.extraFfmpegArgs" :placeholder="tr.advanced.extraArgsPlaceholder" @blur="emit('validate')" />
+			</label>
+		</div>
+
+		<!-- Persistent Output Path & Naming Bar (always visible across all Pro tabs) -->
+		<div class="pro-output-bar">
+			<label class="pro-out-dir">
+				<span>{{ tr.fields.outputDir }}</span>
+				<div class="pro-path">
+					<input v-model="appStore.komorebi.video.outputDir" :placeholder="tr.placeholders.outputToSourceDir" />
+					<button
+						v-if="appStore.komorebi.video.outputDir"
+						type="button"
+						class="pro-path-clear"
+						title="×"
+						@click="appStore.komorebi.video.outputDir = ''"
+					>×</button>
+					<button type="button" @click="emit('chooseOutputDir')">{{ tr.actions.choose }}</button>
+				</div>
+			</label>
+			<label class="pro-out-name">
+				<span>{{ tr.fields.outputName }}</span>
+				<input v-model="appStore.komorebi.video.outputNameTemplate" :placeholder="tr.placeholders.videoOutputName" />
 			</label>
 		</div>
 	</div>
@@ -1340,6 +1355,41 @@ watch(() => [activeTab.value, props.filePath, props.taskId] as const, async ([ta
 		color: var(--22);
 		cursor: pointer;
 		font-size: 11.5px;
+		white-space: nowrap;
+		&:hover { border-color: hwb(var(--primaryColor)); color: hwb(var(--primaryColor)); }
+	}
+	.pro-path-clear {
+		padding: 0 7px;
+		color: var(--66);
+		&:hover { border-color: #dc2626; color: #dc2626; }
+	}
+}
+.pro-output-bar {
+	display: grid;
+	grid-template-columns: minmax(260px, 1.45fr) minmax(200px, 1fr);
+	gap: 10px 12px;
+	padding: 10px 12px;
+	border-radius: 9px;
+	background: hwb(var(--bg96) / 0.85);
+	border: 1px solid hwb(var(--bg88) / 0.75);
+	@media (max-width: 680px) {
+		grid-template-columns: 1fr;
+	}
+	label {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		font-size: 12px;
+		color: var(--44);
+		input {
+			height: 30px;
+			padding: 0 8px;
+			border-radius: 7px;
+			border: 1px solid hwb(var(--bg85) / 0.85);
+			background: hwb(var(--bg100));
+			color: var(--22);
+			font-size: 12.5px;
+		}
 	}
 }
 .cli-row {

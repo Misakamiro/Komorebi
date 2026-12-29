@@ -131,23 +131,45 @@ export class WatchFolderManager {
 			}
 			validRules.push(rule);
 		}
+		const prevById = new Map(this.rules.map((r) => [r.id, r]));
 		this.rules = validRules;
 		this.rulesGeneration++;
-		// Prune stale per-rule state for removed or disabled rules
+		// Prune stale per-rule state for removed, disabled, or in-place modified rules
 		const activeById = new Map(validRules.filter((r) => r.enabled).map((r) => [r.id, r]));
-		const keepKey = (key: string) => {
+		const dirChangedIds = new Set<string>();
+		const scopeChangedIds = new Set<string>();
+		for (const [ruleId, rule] of activeById.entries()) {
+			const prev = prevById.get(ruleId);
+			if (!prev) continue;
+			const dirChanged = normalizeWinPath(prev.watchDir) !== normalizeWinPath(rule.watchDir);
+			if (dirChanged) {
+				dirChangedIds.add(ruleId);
+				scopeChangedIds.add(ruleId);
+			} else if (Boolean(prev.recursive) !== Boolean(rule.recursive) || prev.workflow !== rule.workflow) {
+				scopeChangedIds.add(ruleId);
+			}
+		}
+		const extractRuleId = (key: string): string | null => {
 			const sepIdx = key.indexOf('::');
-			if (sepIdx <= 0) return true;
-			return activeById.has(key.slice(0, sepIdx));
+			return sepIdx > 0 ? key.slice(0, sepIdx) : null;
 		};
 		for (const key of [...this.pending.keys()]) {
-			if (!keepKey(key)) this.pending.delete(key);
+			const rid = extractRuleId(key);
+			if (rid && (!activeById.has(rid) || scopeChangedIds.has(rid))) {
+				this.pending.delete(key);
+			}
 		}
 		for (const fp of [...this.processedFingerprints]) {
-			if (!keepKey(fp)) this.processedFingerprints.delete(fp);
+			const rid = extractRuleId(fp);
+			if (rid && (!activeById.has(rid) || dirChangedIds.has(rid))) {
+				this.processedFingerprints.delete(fp);
+			}
 		}
 		for (const fp of [...this.failedAttempts.keys()]) {
-			if (!keepKey(fp)) this.failedAttempts.delete(fp);
+			const rid = extractRuleId(fp);
+			if (rid && (!activeById.has(rid) || scopeChangedIds.has(rid))) {
+				this.failedAttempts.delete(fp);
+			}
 		}
 		for (const [ruleId, cursor] of [...this.scanCursors.entries()]) {
 			const active = activeById.get(ruleId);
@@ -155,6 +177,7 @@ export class WatchFolderManager {
 				!active
 				|| normalizeWinPath(active.watchDir) !== normalizeWinPath(cursor.watchDir)
 				|| Boolean(active.recursive) !== cursor.recursive
+				|| scopeChangedIds.has(ruleId)
 			) {
 				this.scanCursors.delete(ruleId);
 			}
@@ -176,17 +199,28 @@ export class WatchFolderManager {
 		return false;
 	}
 
-	public markExistingFilesAsSeen(dirPath: string, recursive = false, maxDepth = 4, ruleId = ''): void {
-		const visited = { count: 0 };
+	public markExistingFilesAsSeen(
+		dirPath: string,
+		recursive = false,
+		maxDepth = 4,
+		ruleId = '',
+		workflow?: KomorebiWorkflow,
+	): void {
+		const effectiveWorkflow = workflow || (ruleId ? this.rules.find((r) => r.id === ruleId)?.workflow : undefined);
+		// Only count matched media files toward the safety cap so directories with 20k+ non-media files never truncate baseline coverage
+		const MAX_BASELINE_MEDIA = 200000;
+		const marked = { count: 0 };
 		const walk = (currDir: string, depth: number) => {
-			if (depth > maxDepth || visited.count >= 20000) return;
+			if (depth > maxDepth || marked.count >= MAX_BASELINE_MEDIA) return;
 			try {
 				if (!fs.existsSync(currDir)) return;
 				for (const entry of fs.readdirSync(currDir, { withFileTypes: true })) {
-					if (visited.count >= 20000) break;
-					visited.count++;
+					if (marked.count >= MAX_BASELINE_MEDIA) break;
 					const full = path.join(currDir, entry.name);
 					if (entry.isFile()) {
+						if (effectiveWorkflow && !isKomorebiDroppablePath(effectiveWorkflow, full)) {
+							continue;
+						}
 						const norm = normalizeWinPath(full);
 						if (this.isPathPending(norm, ruleId)) {
 							continue;
@@ -196,6 +230,7 @@ export class WatchFolderManager {
 							const fp = this.makeFingerprint(ruleId, full, st.size, st.mtimeMs);
 							if (!this.inFlightFingerprints.has(fp)) {
 								this.processedFingerprints.add(fp);
+								marked.count++;
 							}
 						} catch {}
 					} else if (recursive && entry.isDirectory()) {
@@ -359,9 +394,18 @@ export class WatchFolderManager {
 
 				// Re-check previously discovered pending files for this rule so multi-tick sweeps still trigger promptly once stable
 				const rulePrefix = `${rule.id}::`;
+				const normRuleWatchDir = normalizeWinPath(rule.watchDir);
 				for (const [key, entry] of [...this.pending.entries()]) {
 					if (!key.startsWith(rulePrefix) || processedKeysThisTick.has(key)) continue;
 					if (!this.isRuleStillActive(rule)) break;
+					const normParent = normalizeWinPath(path.dirname(entry.filePath));
+					const inScope = rule.recursive
+						? (normParent === normRuleWatchDir || normParent.startsWith(normRuleWatchDir + path.sep))
+						: normParent === normRuleWatchDir;
+					if (!inScope || !isKomorebiDroppablePath(rule.workflow, entry.filePath)) {
+						this.pending.delete(key);
+						continue;
+					}
 					let st: fs.Stats;
 					try {
 						st = await fsPromise.stat(entry.filePath);

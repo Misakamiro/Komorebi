@@ -242,7 +242,14 @@ const uiBridge = {
 				socket.destroy();
 				return;
 			}
-			const pathname = new URL(request.url || '/', 'http://localhost').pathname;
+			let pathname = '';
+			try {
+				pathname = new URL(request.url || '/', 'http://localhost').pathname;
+			} catch {
+				socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+				socket.destroy();
+				return;
+			}
 			if (pathname === '/') {
 				wss!.handleUpgrade(request, socket, head, (ws) => {
 					wss!.emit('connection', ws, request);
@@ -287,7 +294,14 @@ function mountWebSocketEvents(ws: WebSocket, request: Http.IncomingMessage): voi
 	const address = request.socket.remoteAddress;
 
 	// 从 URL query 中获取 sessionId
-	const url = new URL(request.url || '/', `http://localhost`);
+	let url: URL;
+	try {
+		url = new URL(request.url || '/', 'http://localhost');
+	} catch {
+		log.warn(`客户端连接被拒绝：非法请求 URL。地址：${address}`);
+		ws.close(4000, 'Invalid URL');
+		return;
+	}
 	const sessionId = url.searchParams.get('sessionId');
 
 	if (!sessionId) {
@@ -911,8 +925,8 @@ function getRouter(): Router {
 			ctx.body = { error: 'ids and params must be arrays' };
 			return;
 		}
-		await ffboxService!.setParameters(ids, params);
-		ctx.body = { success: true };
+		const result = await ffboxService!.setParameters(ids, params);
+		ctx.body = { success: true, ...result };
 	});
 
 	/**

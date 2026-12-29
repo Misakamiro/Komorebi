@@ -803,6 +803,24 @@ async function fetchText(rawUrl: string, headers: Record<string, string>, allowL
 	return res.text;
 }
 
+const DEFAULT_RELEASES_PAGE_URL = 'https://github.com/Misakamiro/Komorebi/releases';
+
+export function sanitizeReleaseHtmlUrl(rawUrl?: string): string {
+	const cleaned = String(rawUrl || '').trim();
+	if (!cleaned) return DEFAULT_RELEASES_PAGE_URL;
+	try {
+		const parsed = new URL(cleaned);
+		if (
+			parsed.protocol === 'https:'
+			&& parsed.hostname.toLowerCase() === 'github.com'
+			&& /^\/Misakamiro\/Komorebi(?:\/|$)/i.test(parsed.pathname)
+		) {
+			return parsed.href;
+		}
+	} catch {}
+	return DEFAULT_RELEASES_PAGE_URL;
+}
+
 export function detectWindowsInstallMode(execPath = process.execPath): UpdaterInstallMode {
 	if (process.platform !== 'win32') {
 		return 'portable';
@@ -1008,6 +1026,8 @@ export class KomorebiUpdater {
 				? primary.digest.slice(7).trim()
 				: '';
 
+			const safeReleaseUrl = sanitizeReleaseHtmlUrl(release.html_url);
+
 			if (!hasUpdate) {
 				this.verifiedDownloadedPath = '';
 				return this.setState({
@@ -1015,7 +1035,7 @@ export class KomorebiUpdater {
 					latestVersion,
 					releaseName: release.name || `Komorebi ${latestVersion}`,
 					releaseNotes: String(release.body || '').slice(0, 8000),
-					releaseUrl: release.html_url || 'https://github.com/Misakamiro/Komorebi/releases',
+					releaseUrl: safeReleaseUrl,
 					publishedAt: release.published_at || '',
 					assetName: primary?.name || '',
 					assetSize: primary?.size || 0,
@@ -1041,7 +1061,7 @@ export class KomorebiUpdater {
 					latestVersion,
 					releaseName: release.name || `Komorebi ${latestVersion}`,
 					releaseNotes: String(release.body || '').slice(0, 8000),
-					releaseUrl: release.html_url || 'https://github.com/Misakamiro/Komorebi/releases',
+					releaseUrl: safeReleaseUrl,
 					publishedAt: release.published_at || '',
 					assetName: primary?.name || '',
 					assetSize: primary?.size || st.size,
@@ -1061,7 +1081,7 @@ export class KomorebiUpdater {
 				latestVersion,
 				releaseName: release.name || `Komorebi ${latestVersion}`,
 				releaseNotes: String(release.body || '').slice(0, 8000),
-				releaseUrl: release.html_url || 'https://github.com/Misakamiro/Komorebi/releases',
+				releaseUrl: safeReleaseUrl,
 				publishedAt: release.published_at || '',
 				assetName: primary?.name || '',
 				assetSize: primary?.size || 0,

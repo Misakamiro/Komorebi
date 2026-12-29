@@ -99,7 +99,10 @@ const stripPerFilePresetEdits = (preset?: Record<string, any>) => {
 	return cloned;
 };
 
+let watchLoadSeq = 0;
+
 const loadWatchFolders = async () => {
+	const seq = ++watchLoadSeq;
 	watchLoadError.value = false;
 	const server = appStore.currentServer;
 	if (!server?.entity) {
@@ -107,8 +110,12 @@ const loadWatchFolders = async () => {
 		watchLoadError.value = true;
 		return;
 	}
+	const serverId = server.data.id;
 	try {
 		const res = await server.entity.getWatchFolders();
+		if (seq !== watchLoadSeq || appStore.currentServerId !== serverId) {
+			return;
+		}
 		if (Array.isArray(res?.rules)) {
 			watchRules.value = res.rules.map((r: any) => ({ ...r, _origProfileName: r.profileName }));
 			watchLoaded.value = true;
@@ -118,6 +125,9 @@ const loadWatchFolders = async () => {
 			watchLoadError.value = true;
 		}
 	} catch {
+		if (seq !== watchLoadSeq || appStore.currentServerId !== serverId) {
+			return;
+		}
 		watchLoaded.value = false;
 		watchLoadError.value = true;
 	}

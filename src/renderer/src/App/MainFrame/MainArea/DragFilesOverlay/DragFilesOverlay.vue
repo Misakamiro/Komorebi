@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { ServiceBridgeStatus } from '@renderer/bridges/serviceBridge';
+import { TaskStatus } from '@common/types';
 import { showAddTaskPrompt } from '@renderer/components/misc/AddTasks';
 import nodeBridge from '@renderer/bridges/nodeBridge';
 import i11n from '@common/i11n/i11n';
@@ -31,7 +32,10 @@ const workflowLabels = computed<Record<KomorebiWorkflow, string>>(() => ({
 
 const hasKnownExtension = (filePath: string) => isKomorebiKnownInputPath(filePath);
 
-const expandDroppedPaths = async (paths: string[]) => {
+const stripOuterQuotes = (raw: string) => raw.trim().replace(/^["']|["']$/g, '');
+
+const expandDroppedPaths = async (rawPaths: string[]) => {
+	const paths = rawPaths.map(stripOuterQuotes).filter(Boolean);
 	const expanded: string[] = [];
 	const categorized = await nodeBridge.getPathsCategorized(paths.join('\n'));
 	for (let i = 0; i < paths.length; i++) {
@@ -78,34 +82,50 @@ const startAddedTasksIfNeeded = (addTasksPromise: Promise<number[]>) => {
 	if (!fastStartMode.value) {
 		return;
 	}
-	addTasksPromise.then(() => {
-		const server = appStore.currentServer;
-		if (!server) {
+	const server = appStore.currentServer;
+	if (!server) {
+		return;
+	}
+	addTasksPromise.then((addedIds) => {
+		const validIds = (addedIds || []).filter((id) => typeof id === 'number' && id >= 0);
+		if (!validIds.length) {
 			return;
 		}
-		if (server.data.uploadFiles.length) {
-			// 轮询检查是否所有文件都上传好了（暂时没给上传完成设监听机制，所以轮询）
-			let elapsedChecks = 0;
-			const checkStatusTimer = setInterval(() => {
-				elapsedChecks++;
-				const disconnected = server.entity.status !== ServiceBridgeStatus.Connected;
-				const isOKList = server.data.uploadFiles.map((uploadFile) => !uploadFile.readTask && !uploadFile.hashTask && !uploadFile.uploadTask);
-				if (disconnected || elapsedChecks > 2400) {
-					clearInterval(checkStatusTimer);
-					activeFastStartTimers.delete(checkStatusTimer);
-					return;
-				}
-				if (isOKList.every((value) => value)) {
-					server.entity.queueStart();
-					clearInterval(checkStatusTimer);
-					activeFastStartTimers.delete(checkStatusTimer);
-				}
-			}, 250);
-			activeFastStartTimers.add(checkStatusTimer);
-		} else {
-			// 不需要上传，直接开始
+		const isRemote = server.entity.ip !== 'localhost';
+		if (!isRemote && !server.data.uploadFiles.length) {
 			server.entity.queueStart();
+			return;
 		}
+		// 远程服务必须等待上传条目完成且全部新增任务离开 initializing / [uploading] 占位态再启动队列
+		let elapsedChecks = 0;
+		const checkStatusTimer = setInterval(() => {
+			elapsedChecks++;
+			const disconnected = server.entity.status !== ServiceBridgeStatus.Connected;
+			if (disconnected || elapsedChecks > 2400) {
+				clearInterval(checkStatusTimer);
+				activeFastStartTimers.delete(checkStatusTimer);
+				return;
+			}
+			const relatedUploads = server.data.uploadFiles.filter((u) => validIds.includes(u.taskId));
+			const hasActiveUpload = relatedUploads.some((u) => !u.cancelled && ['waiting', 'reading', 'hashing', 'uploading', 'paused'].includes(u.status));
+			const hasPendingInitTask = validIds.some((id) => {
+				const t = server.data.tasks[id];
+				if (!t) return elapsedChecks < 8; // 等待 tasklistUpdate/taskUpdate 到达
+				if (t.status === TaskStatus.initializing) return true;
+				const files = t.after?.input?.files || [];
+				return files.some((f) => String(f?.filePath || '').startsWith('[uploading]'));
+			});
+			// 给远程 addUploadTask 注册留至少 2 次轮询缓冲（500ms）
+			if (isRemote && elapsedChecks < 2 && relatedUploads.length === 0) {
+				return;
+			}
+			if (!hasActiveUpload && !hasPendingInitTask) {
+				server.entity.queueStart();
+				clearInterval(checkStatusTimer);
+				activeFastStartTimers.delete(checkStatusTimer);
+			}
+		}, 250);
+		activeFastStartTimers.add(checkStatusTimer);
 	});
 };
 
@@ -177,11 +197,12 @@ const handleDrop = (event: DragEvent) => {
 		if (rawPaths.length) {
 			addDroppedPaths(rawPaths);
 		} else {
-			appStore.addTasks(event.dataTransfer.files, 'multiTask');
+			const p = appStore.addTasks(event.dataTransfer.files, multiInputMode.value ? 'multiInput' : 'multiTask') as Promise<number[]>;
+			startAddedTasksIfNeeded(p);
 		}
 	} else if (event.dataTransfer?.items) {
 		const text = event.dataTransfer?.getData('text/plain');
-		const rawPaths = text.replaceAll('\r\n', '\n').split('\n').map((line) => line.trim()).filter(Boolean);
+		const rawPaths = text.replaceAll('\r\n', '\n').split('\n').map(stripOuterQuotes).filter(Boolean);
 		if (rawPaths.some(hasKnownExtension)) {
 			addDroppedPaths(rawPaths);
 		} else {

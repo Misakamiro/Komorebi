@@ -25,6 +25,7 @@ const props = defineProps<{
 	durationSec?: number;
 	sourceWidth?: number;
 	sourceHeight?: number;
+	saveHandler?: (payload: VisualEditorAppliedPayload) => Promise<{ ok: boolean; error?: string }>;
 }>();
 
 export interface VisualEditorAppliedPayload {
@@ -158,7 +159,7 @@ const positionToPercent = (pos?: string): { x: number; y: number } => {
 	}
 };
 const initWm = (): KomorebiWatermarkConfig => {
-	const w = appStore.komorebi.video.watermark;
+	const w = getInitialTargetVideoPreset().watermark;
 	const fallbackPos = positionToPercent(w?.position);
 	return {
 		mode: w && (w.mode === 'text' || w.mode === 'image') ? w.mode : 'none',
@@ -183,11 +184,11 @@ const parseInitSec = (raw?: string, fallback = 0) => {
 	return hasKnownDuration.value ? Math.min(totalDur.value, parsed) : parsed;
 };
 const userModifiedTrim = ref(false);
-const trimStartSec = ref(parseInitSec(appStore.komorebi.video.trimStart, 0));
-const trimEndSec = ref(parseInitSec(appStore.komorebi.video.trimEnd, totalDur.value));
+const trimStartSec = ref(parseInitSec(getInitialTargetVideoPreset().trimStart, 0));
+const trimEndSec = ref(parseInitSec(getInitialTargetVideoPreset().trimEnd, totalDur.value));
 
 watch(totalDur, (nextDur) => {
-	if (!userModifiedTrim.value && !appStore.komorebi.video.trimEnd?.trim()) {
+	if (!userModifiedTrim.value && !getInitialTargetVideoPreset().trimEnd?.trim()) {
 		trimEndSec.value = nextDur;
 	} else if (hasKnownDuration.value) {
 		trimEndSec.value = Math.min(nextDur, trimEndSec.value);
@@ -196,14 +197,20 @@ watch(totalDur, (nextDur) => {
 });
 
 // Rotate / Flip / Color state
-const rotateState = ref<KomorebiRotateMode>(appStore.komorebi.video.rotate || 'none');
-const flipState = ref<KomorebiFlipMode>(appStore.komorebi.video.flip || 'none');
-const colorState = ref<Required<Pick<KomorebiColorConfig, 'brightness' | 'contrast' | 'saturation' | 'gamma'>>>({
-	brightness: appStore.komorebi.video.color?.brightness ?? 0,
-	contrast: appStore.komorebi.video.color?.contrast ?? 1,
-	saturation: appStore.komorebi.video.color?.saturation ?? 1,
-	gamma: appStore.komorebi.video.color?.gamma ?? 1,
-});
+const initColor = () => {
+	const c = getInitialTargetVideoPreset().color;
+	return {
+		brightness: c?.brightness ?? 0,
+		contrast: c?.contrast ?? 1,
+		saturation: c?.saturation ?? 1,
+		gamma: c?.gamma ?? 1,
+	};
+};
+const rotateState = ref<KomorebiRotateMode>(getInitialTargetVideoPreset().rotate || 'none');
+const flipState = ref<KomorebiFlipMode>(getInitialTargetVideoPreset().flip || 'none');
+const colorState = ref<Required<Pick<KomorebiColorConfig, 'brightness' | 'contrast' | 'saturation' | 'gamma'>>>(initColor());
+const saving = ref(false);
+const saveError = ref('');
 
 const previewCssTransform = computed(() => {
 	// Only apply CSS rotation/flip preview on the Color/Rotate tab; Mask/Crop tabs strictly stay in FFmpeg's pre-rotate source coordinate space
@@ -550,7 +557,8 @@ const computedCropPixels = computed<KomorebiCropRect | undefined>(() => {
 	};
 });
 
-const applyAndClose = () => {
+const applyAndClose = async () => {
+	if (saving.value) return;
 	const floorEven = (n: number) => Math.max(16, Math.floor(n / 2) * 2);
 	const boxes: KomorebiPrivacyBox[] = masks.value.map((m) => {
 		const x = Math.max(0, Math.min(Math.max(0, srcW.value - 16), Math.floor(((m.xPct / 100) * srcW.value) / 2) * 2));
@@ -575,7 +583,7 @@ const applyAndClose = () => {
 	const nextTrimStart = trimStartSec.value > 0.1 ? formatTrimSeconds(trimStartSec.value) : '';
 	const nextTrimEnd = trimEndSec.value < totalDur.value - 0.1 ? formatTrimSeconds(trimEndSec.value) : '';
 	const nextColor: KomorebiColorConfig = {
-		...(appStore.komorebi.video.color || {}),
+		...(getInitialTargetVideoPreset().color || {}),
 		...colorState.value,
 	};
 	const payload: VisualEditorAppliedPayload = {
@@ -590,6 +598,21 @@ const applyAndClose = () => {
 		flip: flipState.value,
 		color: nextColor,
 	};
+	if (props.saveHandler) {
+		saving.value = true;
+		saveError.value = '';
+		try {
+			const res = await props.saveHandler(payload);
+			if (!res?.ok) {
+				saveError.value = res?.error || '保存失败：任务可能已开始运行或不可编辑，请停止任务后再试。';
+				return;
+			}
+			emit('close');
+		} finally {
+			saving.value = false;
+		}
+		return;
+	}
 	emit('applied', payload);
 	emit('close');
 };
@@ -602,11 +625,24 @@ const toggleHdrPreview = () => {
 watch(() => [props.filePath, props.taskId] as const, () => {
 	frameDataUrl.value = '';
 	frameError.value = '';
+	saveError.value = '';
 	decodedW.value = undefined;
 	decodedH.value = undefined;
 	frameIsHdr.value = false;
 	frameToneMapped.value = false;
 	userModifiedOverlays.value = false;
+	userModifiedTrim.value = false;
+	const targetPreset = getInitialTargetVideoPreset();
+	masks.value = initMasks();
+	selectedMaskId.value = masks.value[0]?.id || '';
+	cropState.value = initCrop();
+	cropAspectLock.value = null;
+	wmState.value = initWm();
+	trimStartSec.value = parseInitSec(targetPreset.trimStart, 0);
+	trimEndSec.value = parseInitSec(targetPreset.trimEnd, totalDur.value);
+	rotateState.value = targetPreset.rotate || 'none';
+	flipState.value = targetPreset.flip || 'none';
+	colorState.value = initColor();
 	if (hasVideoSource.value) {
 		void loadFrameAt(trimStartSec.value > 0 ? trimStartSec.value : (totalDur.value > 4 ? Math.round(totalDur.value * 0.3 * 10) / 10 : 0));
 	}
@@ -903,6 +939,7 @@ onBeforeUnmount(() => {
 				<label><span>{{ t.gamma }} ({{ colorState.gamma.toFixed(2) }})</span><input type="range" min="0.6" max="1.8" step="0.05" v-model.number="colorState.gamma" /></label>
 			</div>
 
+			<div v-if="saveError" class="ve-save-error">⚠️ {{ saveError }}</div>
 			<footer class="ve-foot">
 				<div class="ve-summary-chips">
 					<span v-if="masks.length" class="sum-chip">🕵️ {{ t.maskCount(masks.length) }}</span>
@@ -911,8 +948,8 @@ onBeforeUnmount(() => {
 					<span v-if="trimStartSec > 0.1 || trimEndSec < totalDur - 0.1" class="sum-chip">🎞️ {{ formatTrimSeconds(trimStartSec) }} - {{ formatTrimSeconds(trimEndSec) }}</span>
 				</div>
 				<div class="ve-foot-actions">
-					<button type="button" class="ve-btn" @click="emit('close')">{{ t.cancelBtn }}</button>
-					<button type="button" class="ve-btn primary" @click="applyAndClose">{{ t.applyBtn }}</button>
+					<button type="button" class="ve-btn" :disabled="saving" @click="emit('close')">{{ t.cancelBtn }}</button>
+					<button type="button" class="ve-btn primary" :disabled="saving" @click="applyAndClose">{{ saving ? '...' : t.applyBtn }}</button>
 				</div>
 			</footer>
 		</div>
@@ -921,6 +958,15 @@ onBeforeUnmount(() => {
 </template>
 
 <style lang="less" scoped>
+.ve-save-error {
+	padding: 8px 12px;
+	border-radius: 8px;
+	background: var(--dangerBg);
+	border: 1px solid var(--dangerBorder);
+	color: var(--dangerText);
+	font-size: 12px;
+	line-height: 1.45;
+}
 .ve-backdrop {
 	position: fixed;
 	inset: 0;

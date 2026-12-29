@@ -80,16 +80,17 @@ export class NcmDump extends (EventEmitter as new () => TypedEventEmitter<NcmDum
 			const content = typeof data === 'string' ? data : this.stderrDecoder.write(data);
 			this.handleData(content, true);
 		});
-		this.process!.on('close', (code) => {
+		this.process!.on('close', (code, signal) => {
 			const tailOut = this.stdoutDecoder.end();
 			if (tailOut) this.handleData(tailOut, false);
 			const tailErr = this.stderrDecoder.end();
 			if (tailErr) this.handleData(tailErr, true);
 			this.isClosed = true;
+			const exitCode = code !== null ? code : (signal ? 1 : 0);
 			if (!this.requireStop) {
-				this.runningResult = code === 0 ? 'success' : 'failed';
+				this.runningResult = exitCode === 0 ? 'success' : 'failed';
 			}
-			this.emit('closed', code ?? 0, this.runningResult);
+			this.emit('closed', exitCode, this.runningResult);
 		});
 	}
 
@@ -225,6 +226,10 @@ export class NcmDump extends (EventEmitter as new () => TypedEventEmitter<NcmDum
 	async pause(): Promise<void> {
 		if (this.isClosed || this.paused) {
 			return;
+		}
+		if (this.pauseInFlight) {
+			this.pauseRequested = true;
+			return this.pauseInFlight;
 		}
 		this.pauseRequested = true;
 		if (!this.process) {

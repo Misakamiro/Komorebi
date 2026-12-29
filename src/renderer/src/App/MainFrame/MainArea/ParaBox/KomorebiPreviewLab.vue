@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useAppStore } from '@renderer/stores/appStore';
 import { getKomorebiStudioText } from '@common/komorebiStudioI18n';
+import type { KomorebiVideoPreset } from '@common/komorebiPresets';
 import { formatSize } from '@common/utils';
 
 const props = defineProps<{
@@ -10,13 +11,42 @@ const props = defineProps<{
 	durationSec?: number;
 }>();
 
+export interface PreviewLabApplyPatch {
+	rateControlMode: KomorebiVideoPreset['rateControlMode'];
+	customCrf?: number;
+	targetVideoBitrateKbps?: number;
+	targetSizeMB?: number;
+}
+
 const emit = defineEmits<{
 	(e: 'close'): void;
-	(e: 'adjustCrf', delta: number): void;
+	(e: 'applyPreset', patch: PreviewLabApplyPatch): void;
 }>();
 
 const appStore = useAppStore();
 const t = computed(() => getKomorebiStudioText(appStore.frontendSettings.language).previewLab);
+
+const buildInitialPreviewPreset = (): KomorebiVideoPreset => {
+	const base: KomorebiVideoPreset = JSON.parse(JSON.stringify(appStore.komorebi.video));
+	if (props.taskId !== undefined) {
+		const task = appStore.currentServer?.data.tasks[props.taskId];
+		if (task?.after?.extra?.komorebiWorkflow === 'video-compress' && task.after.extra.komorebiPreset) {
+			const tp = task.after.extra.komorebiPreset as KomorebiVideoPreset;
+			// 多选时面板会剥离单文件裁切/打码，试压副本必须合并目标任务自己的裁切/打码与单文件视觉参数
+			if (tp.cropRect) base.cropRect = JSON.parse(JSON.stringify(tp.cropRect));
+			if (tp.privacyBoxes?.length) base.privacyBoxes = JSON.parse(JSON.stringify(tp.privacyBoxes));
+			if (tp.watermark && tp.watermark.mode !== 'none' && (!base.watermark || base.watermark.mode === 'none')) {
+				base.watermark = JSON.parse(JSON.stringify(tp.watermark));
+			}
+			if (tp.rotate && tp.rotate !== 'none' && (!base.rotate || base.rotate === 'none')) base.rotate = tp.rotate;
+			if (tp.flip && tp.flip !== 'none' && (!base.flip || base.flip === 'none')) base.flip = tp.flip;
+		}
+	}
+	return base;
+};
+
+const workingPreset = ref<KomorebiVideoPreset>(buildInitialPreviewPreset());
+const hasTweaked = ref(false);
 
 const safeDuration = computed(() => (props.durationSec && props.durationSec > 1 ? props.durationSec : 30));
 const startSec = ref(Math.round(Math.max(0, safeDuration.value > 8 ? safeDuration.value * 0.35 : 0) * 10) / 10);
@@ -34,9 +64,18 @@ const innerSplitPercent = computed(() => {
 });
 
 const supportsCrfTweak = computed(() => {
-	const c = appStore.komorebi.video.container;
-	const codec = appStore.komorebi.video.codec;
+	const c = workingPreset.value.container;
+	const codec = workingPreset.value.codec;
 	return c !== 'gif' && c !== 'amv' && codec !== 'mpeg4';
+});
+
+const draftTweakBadge = computed(() => {
+	if (!hasTweaked.value) return '';
+	const v = workingPreset.value;
+	if (v.rateControlMode === 'target-size' && v.targetSizeMB) return `目标 ${v.targetSizeMB} MB`;
+	if ((v.rateControlMode === 'vbr' || v.rateControlMode === 'cbr') && v.targetVideoBitrateKbps) return `${v.targetVideoBitrateKbps} kbps`;
+	if (v.rateControlMode === 'crf' && v.customCrf !== undefined) return `CRF ${v.customCrf}`;
+	return '';
 });
 
 watch([clipLen, safeDuration], () => {
@@ -98,7 +137,7 @@ const runPreview = async () => {
 		const res = await server.entity.runPreviewEncode({
 			taskId: props.taskId,
 			filePath: props.filePath,
-			preset: JSON.parse(JSON.stringify(appStore.komorebi.video)),
+			preset: JSON.parse(JSON.stringify(workingPreset.value)),
 			startSec: startSec.value,
 			durationSec: clipLen.value,
 			computeVmaf: computeVmaf.value,
@@ -112,8 +151,44 @@ const runPreview = async () => {
 };
 
 const tweakAndRetry = async (delta: number) => {
-	emit('adjustCrf', delta);
+	const v = workingPreset.value;
+	if (v.container === 'gif' || v.container === 'amv' || v.codec === 'mpeg4') return;
+	// 仅在独立试压副本上微调，绝不直接篡改共享预设或实时写入任务；且保留原有目标体积/码率模式
+	if (v.rateControlMode === 'target-size' && typeof v.targetSizeMB === 'number' && v.targetSizeMB > 0) {
+		const factor = delta < 0 ? 1.2 : 0.8;
+		v.targetSizeMB = Math.max(1, Math.min(20000, Math.round(v.targetSizeMB * factor * 10) / 10));
+	} else if ((v.rateControlMode === 'vbr' || v.rateControlMode === 'cbr') && typeof v.targetVideoBitrateKbps === 'number' && v.targetVideoBitrateKbps > 0) {
+		const factor = delta < 0 ? 1.2 : 0.8;
+		v.targetVideoBitrateKbps = Math.max(100, Math.min(200000, Math.round(v.targetVideoBitrateKbps * factor)));
+	} else {
+		const qIdx = Math.max(0, Math.min(3, (v.quality || 2) - 1));
+		const baseMap: Record<string, number[]> = {
+			av1: [26, 32, 38, 44],
+			vp9: [26, 31, 36, 42],
+			hevc: [22, 26, 30, 34],
+			h264: [20, 23, 27, 31],
+		};
+		const maxCrf = (v.codec === 'av1' || v.codec === 'vp9') ? 63 : 51;
+		const fallbackCrf = (baseMap[v.codec] || baseMap.h264)[qIdx];
+		const cur = (v.rateControlMode === 'crf' && Number.isFinite(v.customCrf)) ? v.customCrf! : fallbackCrf;
+		v.rateControlMode = 'crf';
+		v.customCrf = Math.max(10, Math.min(maxCrf, Math.round(cur + delta)));
+	}
+	hasTweaked.value = true;
 	await runPreview();
+};
+
+const confirmAndClose = () => {
+	if (hasTweaked.value) {
+		const v = workingPreset.value;
+		emit('applyPreset', {
+			rateControlMode: v.rateControlMode,
+			customCrf: v.customCrf,
+			targetVideoBitrateKbps: v.targetVideoBitrateKbps,
+			targetSizeMB: v.targetSizeMB,
+		});
+	}
+	emit('close');
 };
 
 onMounted(() => {
@@ -217,9 +292,10 @@ onMounted(() => {
 			</div>
 
 			<div class="lab-footer">
+				<span v-if="draftTweakBadge" class="draft-badge">试调草稿：{{ draftTweakBadge }}</span>
 				<button type="button" class="lab-btn" :disabled="loading || !supportsCrfTweak" @click="tweakAndRetry(-2)">{{ t.sharperBtn }}</button>
 				<button type="button" class="lab-btn" :disabled="loading || !supportsCrfTweak" @click="tweakAndRetry(2)">{{ t.smallerBtn }}</button>
-				<button type="button" class="lab-btn primary" @click="emit('close')">{{ t.closeBtn }}</button>
+				<button type="button" class="lab-btn primary" @click="confirmAndClose">{{ hasTweaked ? '应用试调并返回' : t.closeBtn }}</button>
 			</div>
 		</div>
 	</div>

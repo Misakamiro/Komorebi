@@ -1,22 +1,41 @@
 # Komorebi 项目交接文档（Handoff）
 
-> 更新时间：2026-12-28  
+> 更新时间：2026-12-29  
 > 工作目录：`e:\视频转换器`  
-> 当前版本：`package.json` = `5.43.4`（`buildNumber = 29`）  
+> 当前版本：`package.json` = `5.43.5`（`buildNumber = 30`）  
 > 分支：`main`  
-> 当前状态：**已完成 `v5.43.4` 安全与稳定性深度加固（覆盖 6 项代码审查 Bot 实测缺陷 + 18 项深挖 P0/P1 问题，共 24 项），`tsc --noEmit` 0 错误，全部 24 个自动化与实机 FFmpeg 测试套件 100% 通过，`release/Komorebi_5.43.4.exe`、`release/Komorebi_5.43.4_win-x64_portable.zip` 与 `release/update.json` 已重新生成。**
+> 当前状态：**已完成 `v5.43.5` 全仓深度取证审计修复（合并 26 项全仓取证缺陷 + Bot 复审 6 项新增边界缺陷，共计 32 项：4 P0、20 P1、8 P2），`tsc --noEmit` 0 错误，全部 25 个自动化与实机 FFmpeg 测试套件 100% 通过，`release/Komorebi_5.43.5.exe`、`release/Komorebi_5.43.5_win-x64_portable.zip` 与 `release/update.json` 已重新生成。**
 
 ---
 
-## 1. 当前版本（`5.43.4`）核心验收基线
+## 1. 当前版本（`5.43.5`）核心验收基线
 
 - **最新验收产物**：
-  - `release/Komorebi_5.43.4.exe`（Windows x64 标准安装程序）
-  - `release/Komorebi_5.43.4_win-x64_portable.zip`（免安装便携包）
+  - `release/Komorebi_5.43.5.exe`（Windows x64 标准安装程序）
+  - `release/Komorebi_5.43.5_win-x64_portable.zip`（免安装便携包）
   - `release/win-unpacked/Komorebi.exe`（解包直跑目录）
   - `release/update.json`（零 GitHub REST API 限流的静态更新清单，随 Release 附件一并上传）
 
-### 本轮（`5.43.4`）安全与稳定性深度加固摘要（24 项）
+### 本轮（`5.43.5`）全仓取证审计修复摘要（32 项）
+1. **进程信号、暂停防冻结与状态机回执（`FFmpegInvoke.ts`、`NcmDumpInvoke.ts`、`FFBoxService.ts`、`uiBridge.ts`）**：
+   - 修复被信号强杀（`code === null`）的 FFmpeg/ncmdump 被 `code ?? 0` 误判为退出码 `0`（成功）的 P0 漏洞；在 `pause()` 增加 `pauseInFlight` 防重入锁，杜绝 Windows 连续双击暂停导致 `NtSuspendProcess` 引用计数为 2 永久冻结进程。
+   - 引入单调 `taskRunTokens` 并在 `taskReset`/`taskDelete`/`taskPause` 立即撤销 `taskRunTokens` 与 `activeNcmRunTokens`，彻底消除重置/重启竞态重复写同输出文件与已重置 NCM 仍删源文件的隐患；`initSettings()` 补齐 `await initFFmpeg()`。
+   - `setParameters()` 与 `PUT /api/v1/tasks/parameters` 返回逐任务回执 `{ appliedIds, skipped }`，明确区分已写入与因任务进入运行/暂停态被跳过。
+2. **远程安全沙箱、无损转封装、拼接与 5 秒试压校准（`FFBoxService.ts`、`komorebiPresets.ts`、`updater.ts`、`watchFolderManager.ts`、`webhookManager.ts`）**：
+   - 远程任务经 `sanitizeRemoteOutputParams` 剥离全部 `.custom` 与非缓存目录本地路径，封堵 `--host 0.0.0.0` 任意文件读写；`normalizeKomorebiTaskBeforeStart` 对纯音频不兼容转封装不再置 `komorebiFallbackTried = true`，恢复秒级无损 `-c:v copy`；`setCmdText` 读取动态 `entry.start` 修复超 512 KB 丢日志。
+   - `concatMediaFiles` 提前探测全部输入流拓扑，第 1 段无音轨 + 第 2 段有音轨时自动跳过直拷走补静音重编码，不再输出整段无声成品。
+   - `runPreviewEncode` 在 `target-size` 模式下按最终导出总时长（含原 trim 与倍速）换算等效视频码率，消除 5 秒试压码率虚高 12 倍的问题。
+   - 抽出共享 `detectKomorebiHdrTransfer`，严格依据 HDR 传递函数（`smpte2084`/`arib-std-b67`/`hlg`/`pq`/HDR 元数据）识别，不再将 BT.2020 SDR 误判为 PQ。
+   - `WatchFolderManager` `markExistingFilesAsSeen` 按 `workflow` 仅对媒体文件计数且上限提至 200,000（避免 20,000 个非媒体文本文件截断旧媒体基线），`setRules` 原地变更目录/递归/工作流时清理旧 `pending`；`WebhookManager` 校验 `filter.task_id` 且重启用时重置 `failureCount`；`uiBridge` WS 升级捕获非法 URL；`updater.ts` 严格校验 `release.html_url` 防镜像钓鱼跳转。
+3. **主进程 IPC、远程上传、画布/试压与 UI 交互全面修复（`src/main/index.ts`、`src/renderer/`）**：
+   - `getLocalFileStats` 经 `resolveSafeLocalFilePath` 并返回纯对象 `{ size, atimeMs, birthtimeMs, mtimeMs }`，彻底修复 Electron IPC 丢失 `fs.Stats` Date getter 导致远程上传 100% 崩溃的 P0 漏洞；`transferManager2` 引入 `cancelUploadFile` + `file.cancelled` 全链路中止，消灭删任务/关标签页/Worker 异常后的僵尸上传与 `undefined` 哈希。
+   - `KomorebiVisualEditor` 接入异步 `saveHandler`，必须收到后端 `appliedIds` 确认后才更新表单与关闭画布，写入失败或任务刚进入运行态被跳过时保留草稿并弹窗提示；全部编辑态（水印/裁剪/旋转/调色）统一读目标任务并在切任务时重置。
+   - `KomorebiPreviewLab` 使用独立 `workingPreset` 试调副本（合并目标任务单文件裁切/打码、保持原目标体积/码率模式），关闭不污染主预设、点「应用试调并返回」才写回。
+   - 提升 `Msgbox` `z-index` 至 `1500`（不再被更新/画布弹窗遮挡）；修复 `ServiceBridge` 并发重连失聪与旧 `ws.onclose` 清会话、`isHardwareProbeReady` 校验 `hardwareProbed`、AVI/AMV 回填恢复、`DragFilesOverlay` 远程 `fastStartMode` 抢跑、`addTasks` 跨服切换污染、远程下载 `#`/`?`/`%` 编码与浏览器 `sessionId`、Windows 带引号路径粘贴、监控规则切服竞态、以及放宽 11.2 小时遗留 `maxWorkingDuration` 限制。
+
+---
+
+## 2. 历代版本（`5.43.4`）安全与稳定性深度加固摘要（24 项）
 1. **安装器、自动更新器与 Electron 主进程（`config/installer.nsh`、`src/main/updater.ts`、`src/main/index.ts`）**：
    - **安装器进程隔离**：移除 `customInit` 与全局 `taskkill /F /IM ffmpeg.exe / ncmdump.exe`，改在 `customCheckAppRunning` 与 `customUnInstall` 通过 `$INSTDIR` 路径前缀精确结束 Komorebi 自身目录内进程，彻底避免误杀 OBS / HandBrake / yt-dlp 等外部 FFmpeg 任务。
    - **更新器官方优先 + 校验和防伪造**：`checkForUpdates` 优先直连官方 `update.json` 与 GitHub API，防止镜像缓存旧版遮挡官方新版；仅当官方渠道均不可达时回退镜像发现版本，且绝不采信非官方镜像返回的 SHA-256（`.exe` 缺官方校验和时强制 fail-closed 拦截）；新增 `Content-Length` 截断包检测与 `onInstallerLaunchFailed` 启动失败回滚钩子（拉起安装器失败时恢复 `isQuitting`/`blockWindowClose` 并重启后端服务）。

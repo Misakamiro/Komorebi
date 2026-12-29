@@ -130,12 +130,12 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 	let fileSize = 0;
 	let accessTime = 0, createTime = 0, modifyTime = 0;
 	if (typeof input === 'string') {
-		const stats = await nodeBridge.getLocalFileStats(input);
+		const stats: any = await nodeBridge.getLocalFileStats(input);
 		if (stats) {
-			fileSize = stats.size;
-			accessTime = stats.atime.getTime();
-			createTime = stats.birthtime.getTime();
-			modifyTime = stats.mtime.getTime();
+			fileSize = Number(stats.size) || 0;
+			accessTime = Number(stats.atimeMs ?? stats.atime?.getTime?.() ?? 0) || 0;
+			createTime = Number(stats.birthtimeMs ?? stats.birthtime?.getTime?.() ?? 0) || 0;
+			modifyTime = Number(stats.mtimeMs ?? stats.mtime?.getTime?.() ?? 0) || 0;
 		}
 	} else {
 		fileSize = input.size;
@@ -155,6 +155,7 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 	});
 
 	const segment = fileSize < 1 * 1000 * 1000 * 1000 ? 4 * 1000 * 1000 : 20 * 1000 * 1000;	// 小文件使用小分段，便于控制续传；大文件使用大分段，提高性能。但不能用太大的分段，否则在校验阶段会 OOM
+	const expectedChunkCount = Math.ceil(fileSize / segment);
 	// 基础信息收集完成，返回 file，剩余校验和上传工作在 timeout 后进行
 	setTimeout(async () => {
 		const releaseIdleWorkers = (activeCount: number) => {
@@ -164,6 +165,9 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 				hashWorkerRunningList.splice(0, hashWorkerRunningList.length);
 			}
 		};
+		if (file.cancelled) {
+			return;
+		}
 		try {
 		const appStore = useAppStore();
 		const finalizeUploadFile = (nextStatus: UploadFile['status']) => {
@@ -171,9 +175,13 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 			file.readTask = undefined;
 			file.hashTask = undefined;
 			file.uploadTask = undefined;
+			if (file.cancelled) {
+				return;
+			}
 			const siblings = server.data.uploadFiles.filter((uploadItem) => uploadItem.taskId === file.taskId);
 			const hasActiveSibling = siblings.some((uploadItem) => (
 				uploadItem !== file
+				&& !uploadItem.cancelled
 				&& ['waiting', 'reading', 'hashing', 'uploading', 'paused'].includes(uploadItem.status)
 			));
 			if (nextStatus !== 'paused' && !hasActiveSibling) {
@@ -194,8 +202,9 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 			concurrency: 1,
 			taskName: 'readFile',
 			task: async (sts) => {
-				// 利用 sts.count 可以方便地通过运行次序知道自己应该读取哪一块，但这个值要在函数开始时马上存下来，否则会变
-				// TODO 添加分块秒传校验逻辑
+				if (file.cancelled) {
+					throw '读取任务已取消';
+				}
 				const taskIndex = sts.count;
 				const offset = taskIndex * segment;
 				const chunkSize = Math.min(segment, fileSize - offset);
@@ -204,6 +213,9 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 				}
 				if (memUsed >= memLimit) {
 					await new Promise((resolve) => setTimeout(resolve, 150));	// 等待哈希转锁
+				}
+				if (file.cancelled) {
+					throw '读取任务已取消';
 				}
 				let buffer: ArrayBuffer;
 				const chunk: UploadChunk = {
@@ -264,7 +276,7 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 			concurrency: cpuCount,
 			taskName: 'hashFile',
 			task: async (sts) => {
-				if (readDone === 'cancelled') {
+				if (file.cancelled || readDone === 'cancelled') {
 					throw '哈希计算即将中止'
 				}
 				if (!readDoneChunkIndexes.length) {
@@ -298,6 +310,8 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 							};
 							worker.onerror = () => {
 								hashWorkerRunningList[idleWorkerIndex] = false;
+								readDone = 'cancelled';
+								ts1.stop();
 								reject(`【${notHashedIndex}】哈希计算错误`);
 							};
 							try {
@@ -307,6 +321,8 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 								);
 							} catch (postErr) {
 								hashWorkerRunningList[idleWorkerIndex] = false;
+								readDone = 'cancelled';
+								ts1.stop();
 								reject(postErr);
 							}
 						});
@@ -314,7 +330,6 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 				} else {
 					await new Promise((resolve) => setTimeout(resolve, 150));	// worker 均忙碌，稍后重试
 				}
-				// await new Promise(r => setTimeout(r, 1500));
 			}
 		})
 		file.hashTask = ts2;
@@ -322,18 +337,27 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 		// 等待所有 hash 完成
 		await new Promise((resolve, reject) => {
 			ts2.on('allDone', () => {
-				if (readDone !== 'cancelled') {
+				const allHashed = !file.cancelled
+					&& readDone === 'done'
+					&& file.chunks.length === expectedChunkCount
+					&& file.chunks.every((chunk) => Boolean(chunk?.hash));
+				if (allHashed) {
 					console.log(`【${file.fileBaseName}】哈希全部完成`);
 					releaseIdleWorkers(ts2.globalPool.size);
 					resolve(0);
 				} else {
 					console.log(`【${file.fileBaseName}】上传中止`);
+					ts1.stop();
 					file.status = 'error';
 					releaseIdleWorkers(ts2.globalPool.size);
 					reject(new Error('upload_cancelled'));
 				}
 			});
 		});
+
+		if (file.cancelled) {
+			throw new Error('upload_cancelled');
+		}
 
 		// 获取到所有分片后，拼接 hash 并检查
 		const concatedHash = CryptoJS.enc.Utf8.parse(file.chunks.map(c => c.hash).join(''));
@@ -349,6 +373,9 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 			}),
 		});
 		const responseText = await response.text();
+		if (file.cancelled) {
+			throw new Error('upload_cancelled');
+		}
 		if (!response.ok) {
 			throw new Error(`检查整文件缓存失败 (HTTP ${response.status})`);
 		}
@@ -356,6 +383,7 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 		if (content[0]) {
 			console.log(fileBaseName, '已缓存');
 			try {
+				if (file.cancelled) throw new Error('upload_cancelled');
 				await server.entity.mergeUploaded(taskId, file.chunks.map((chunk) => chunk.hash), fileBaseName, inputName, { accessTime, createTime, modifyTime });
 				for (const chunk of file.chunks) {
 					chunk.buffer = undefined;		// 释放内存
@@ -380,6 +408,9 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 				}),
 			});
 			const responseText = await response.text();
+			if (file.cancelled) {
+				throw new Error('upload_cancelled');
+			}
 			if (!response.ok) {
 				throw new Error(`检查分片缓存失败 (HTTP ${response.status})`);
 			}
@@ -390,6 +421,9 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 				concurrency: 2,
 				taskName: 'uploadFile',
 				task: async (sts) => {
+					if (file.cancelled) {
+						throw '上传任务已取消';
+					}
 					const chunkIndex = sts.count;
 					if (chunkIndex >= file.chunks.length) {
 						throw '上传任务即将结束';
@@ -493,10 +527,15 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 			});
 			file.uploadTask = ts3;
 			ts3.on('allDone', async () => {
+				if (file.cancelled) {
+					finalizeUploadFile('error');
+					return;
+				}
 				if (file.chunks.every((chunk) => chunk.status === 'finished')) {
 					// 全部上传完成，等待服务端真正合并成功后再标记完成；不依赖易竞态的 taskUpdate 事件计数
 					console.log(`【${file.fileBaseName}】文件分片上传完成，等待服务端合并`);
 					try {
+						if (file.cancelled) throw new Error('upload_cancelled');
 						await server.entity.mergeUploaded(file.taskId, file.chunks.map((chunk) => chunk.hash), file.fileBaseName, inputName, { accessTime, createTime, modifyTime });
 						finalizeUploadFile('finished');
 					} catch (mergeErr) {
@@ -525,19 +564,46 @@ export async function addUploadTask(server: Server, input: string | File, taskId
 			file.readTask = undefined;
 			file.hashTask = undefined;
 			file.uploadTask = undefined;
-			const hasActiveSibling = server.data.uploadFiles.some((uploadItem) => (
-				uploadItem !== file
-				&& uploadItem.taskId === file.taskId
-				&& ['waiting', 'reading', 'hashing', 'uploading', 'paused'].includes(uploadItem.status)
-			));
-			if (finalStatus !== 'paused' && !hasActiveSibling) {
-				try {
-					server.entity.setUploadStatus(taskId, false);
-				} catch {}
+			if (!file.cancelled) {
+				const hasActiveSibling = server.data.uploadFiles.some((uploadItem) => (
+					uploadItem !== file
+					&& !uploadItem.cancelled
+					&& uploadItem.taskId === file.taskId
+					&& ['waiting', 'reading', 'hashing', 'uploading', 'paused'].includes(uploadItem.status)
+				));
+				if (finalStatus !== 'paused' && !hasActiveSibling) {
+					try {
+						server.entity.setUploadStatus(taskId, false);
+					} catch {}
+				}
 			}
 		}
 	}, 0);
 	return file;
+}
+
+export function cancelUploadFile(file: {
+	cancelled?: boolean;
+	status: UploadFile['status'];
+	chunks?: Array<{ abortController?: { abort: () => void }; buffer?: ArrayBuffer } | undefined>;
+	readTask?: { stop: () => void };
+	hashTask?: { stop: () => void };
+	uploadTask?: { stop: () => void };
+}): void {
+	file.cancelled = true;
+	file.status = 'error';
+	file.readTask?.stop();
+	file.hashTask?.stop();
+	file.uploadTask?.stop();
+	for (const chunk of file.chunks || []) {
+		if (chunk) {
+			try { chunk.abortController?.abort(); } catch {}
+			chunk.buffer = undefined;
+		}
+	}
+	file.readTask = undefined;
+	file.hashTask = undefined;
+	file.uploadTask = undefined;
 }
 
 export function pauseUploadTask(file: UploadFile) {

@@ -337,17 +337,20 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 		this.process!.stderr!.on('data', (data: Buffer | string) => {
 			this.stdoutProcessing(typeof data === 'string' ? data : this.stderrDecoder.write(data));
 		});
-		this.process!.on('close', (code) => {
+		this.process!.on('close', (code, signal) => {
 			const tailOut = this.stdoutDecoder.end();
 			const tailErr = this.stderrDecoder.end();
 			if (tailOut) this.stdoutBuffer += tailOut;
 			if (tailErr) this.stdoutBuffer += tailErr;
 			this.flushStdoutBuffer();
 			this.isClosed = true;
-			if (this.sawVideoFinish && !this.requireStop && !this.messages.find((message) => message.type === 'error') && this.runningResult !== 'failed') {
+			const exitCode = code !== null ? code : (signal ? 1 : 0);
+			if (exitCode !== 0 && !this.requireStop) {
+				this.runningResult = 'failed';
+			} else if (exitCode === 0 && this.sawVideoFinish && !this.requireStop && !this.messages.find((message) => message.type === 'error') && this.runningResult !== 'failed') {
 				this.runningResult = 'success';
 			}
-			this.emit('closed', code ?? 0, this.runningResult);
+			this.emit('closed', exitCode, this.runningResult);
 			if (this.mode === 'getCodecs') {
 				this.emit('codecs', this.codecsResult, this.encoderDetail);
 			} else if (this.mode === 'getFormats') {
@@ -1106,6 +1109,10 @@ export class FFmpeg extends (EventEmitter as new () => TypedEventEmitter<FFmpegI
 	async pause(): Promise<void> {
 		if (this.isClosed || this.paused) {
 			return;
+		}
+		if (this.pauseInFlight) {
+			this.pauseRequested = true;
+			return this.pauseInFlight;
 		}
 		this.pauseRequested = true;
 		if (!this.process) {

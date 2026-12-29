@@ -233,8 +233,25 @@ export class WebhookManager {
 
 	// #region CRUD 操作
 
+	private sanitizeFilter(rawFilter: Webhook['filter']): Webhook['filter'] {
+		if (rawFilter === undefined || rawFilter === null) {
+			return undefined;
+		}
+		if (typeof rawFilter !== 'object' || Array.isArray(rawFilter)) {
+			throw new Error('Webhook filter must be an object');
+		}
+		if (rawFilter.task_id !== undefined) {
+			if (!Array.isArray(rawFilter.task_id) || rawFilter.task_id.some((v) => typeof v !== 'number' || !Number.isFinite(v))) {
+				throw new Error('Webhook filter.task_id must be an array of numbers');
+			}
+			return { ...rawFilter, task_id: [...rawFilter.task_id] };
+		}
+		return { ...rawFilter };
+	}
+
 	create(data: CreateWebhookRequest): Webhook {
 		validateWebhookUrlSyntax(data.url);
+		const safeFilter = this.sanitizeFilter(data.filter);
 		const id = crypto.randomUUID();
 		const webhook: Webhook = {
 			id,
@@ -242,7 +259,7 @@ export class WebhookManager {
 			url: String(data.url).trim(),
 			secret: data.secret,
 			events: Array.isArray(data.events) ? data.events : [],
-			filter: data.filter,
+			filter: safeFilter,
 			enabled: data.enabled ?? true,
 			createdAt: Date.now(),
 			failureCount: 0,
@@ -267,17 +284,26 @@ export class WebhookManager {
 		if (data.url !== undefined) {
 			validateWebhookUrlSyntax(data.url);
 		}
+		const safeFilter = data.filter !== undefined ? this.sanitizeFilter(data.filter) : undefined;
 
 		// 先从索引中移除
 		this.removeFromIndex(id, webhook);
 
 		// 更新字段
 		if (data.name !== undefined) webhook.name = data.name;
-		if (data.url !== undefined) webhook.url = String(data.url).trim();
+		if (data.url !== undefined) {
+			webhook.url = String(data.url).trim();
+			webhook.failureCount = 0;
+		}
 		if (data.secret !== undefined) webhook.secret = data.secret;
 		if (data.events !== undefined) webhook.events = Array.isArray(data.events) ? data.events : [];
-		if (data.filter !== undefined) webhook.filter = data.filter;
-		if (data.enabled !== undefined) webhook.enabled = data.enabled;
+		if (data.filter !== undefined) webhook.filter = safeFilter;
+		if (data.enabled !== undefined) {
+			webhook.enabled = data.enabled;
+			if (data.enabled) {
+				webhook.failureCount = 0;
+			}
+		}
 
 		// 重新建立索引
 		this.rebuildIndex(id, webhook);
@@ -363,7 +389,7 @@ export class WebhookManager {
 			if (!webhook || !webhook.enabled) continue;
 
 			const filterTaskIds = webhook.filter?.task_id;
-			if (!filterTaskIds || filterTaskIds.includes(taskId)) {
+			if (!Array.isArray(filterTaskIds) || filterTaskIds.includes(taskId)) {
 				toTrigger.push(webhook);
 			}
 		}

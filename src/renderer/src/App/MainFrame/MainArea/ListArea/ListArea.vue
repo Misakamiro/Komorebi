@@ -252,32 +252,37 @@ const handleTaskBatchContextMenu = (event: MouseEvent) => {
 			...(appStore.currentServer.entity.ip !== 'localhost' ? [
 				{ type: 'normal' as const, icon: <span>⬇️</span>, label: '下载输出文件', value: '下载输出文件', tooltip: '将所有已完成任务输出文件下载到指定文件夹', onClick: () => {
 					const entity = appStore.currentServer.entity;
-					const tasks = [...appStore.selectedTask].map((taskId) => appStore.currentServer.data.tasks[taskId]);
+					const tasks = [...appStore.selectedTask].map((taskId) => appStore.currentServer.data.tasks[taskId]).filter(Boolean);
 					if (nodeBridge.env === 'electron') {
 						const downloadList = [];
 						for (const task of tasks) {
-							for (const [s_index, filePath] of Object.entries(task.outputFiles)) {
-								const newFileBaseName = getOutputFileBaseName(task.after.outputs[+s_index].mux, task.taskName);
-								const url = `http://${entity.ip}:${entity.port}/download/${filePath}`;
+							for (const [s_index, filePath] of Object.entries(task.outputFiles || {})) {
+								const output = task.after?.outputs?.[+s_index];
+								if (!output || !filePath) continue;
+								const newFileBaseName = getOutputFileBaseName(output.mux, task.taskName);
+								const url = `http://${entity.ip}:${entity.port}/download/${encodeURIComponent(filePath)}`;
 								let fileTime = undefined;
-								const output = task.after.outputs[+s_index];
-								const mux = output.mux;
-								if (mux.keepFileTime) {
-									let { accessTime, createTime, modifyTime, ok } = getOutputFileTime(task, +s_index);
+								if (output.mux?.keepFileTime) {
+									let { accessTime, createTime, modifyTime } = getOutputFileTime(task, +s_index);
 									fileTime = { accessTime, createTime, modifyTime };
 								}
 								downloadList.push({ url, finalFileBaseName: newFileBaseName, fileTime });
 								appStore.downloadMap.set(url, appStore.currentServer.data.id);
-							}							
+							}
 						}
-						nodeBridge.ipcRenderer?.send('downloadFiles', { sessionId: entity.sessionId, files: downloadList });
+						if (downloadList.length) {
+							nodeBridge.ipcRenderer?.send('downloadFiles', { sessionId: entity.sessionId, files: downloadList });
+						}
 					} else {
+						const sessionQuery = entity.sessionId ? `&sessionId=${encodeURIComponent(entity.sessionId)}` : '';
 						for (const task of tasks) {
-							for (const [s_index, filePath] of Object.entries(task.outputFiles)) {
-								const newFileBaseName = getOutputFileBaseName(task.after.outputs[+s_index].mux, task.taskName);
+							for (const [s_index, filePath] of Object.entries(task.outputFiles || {})) {
+								const output = task.after?.outputs?.[+s_index];
+								if (!output || !filePath) continue;
+								const newFileBaseName = getOutputFileBaseName(output.mux, task.taskName);
 								const url = `http://${entity.ip}:${entity.port}/download/${encodeURIComponent(filePath)}`;
 								const elem = document.createElement('a');
-								elem.href = `${url}?fileBaseName=${encodeURIComponent(newFileBaseName)}`;
+								elem.href = `${url}?fileBaseName=${encodeURIComponent(newFileBaseName)}${sessionQuery}`;
 								elem.click();
 							}
 						}

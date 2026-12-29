@@ -15,6 +15,7 @@ import {
 	defaultKomorebiRemuxPreset,
 	defaultKomorebiVideoPreset,
 	getKomorebiAudioSceneDefinition,
+	getKomorebiMediaHints,
 	getKomorebiVideoSceneDefinition,
 	KomorebiAudioPreset,
 	KomorebiAudioScene,
@@ -52,7 +53,8 @@ import { parseFFmpegCodecsToCodecsList, parseFFmpegFiltersToFiltersList, parseFF
 import { clearServerRuntimeTimers, handleCmdUpdate, handleFFmpegInfo, handleProgressUpdate, handleTasklistUpdate, handleNotificationUpdate, handleTaskUpdate, handleWorkingStatusUpdate } from '@renderer/logic/eventsHandler';
 import { getKomorebiWorkflowForPaths, isKomorebiDroppablePath, isKomorebiKnownInputPath } from '@common/mediaExtensions';
 import nodeBridge from '@renderer/bridges/nodeBridge';
-import { addUploadTask } from '../logic/transferManager2';
+import { addUploadTask, cancelUploadFile } from '../logic/transferManager2';
+import { validateAndFixKomorebiVideoPreset } from '@common/komorebiValidator';
 import { getLimitaion } from '../logic/limitaions';
 import Popup from '@renderer/components/Popup/Popup';
 
@@ -394,11 +396,13 @@ export const useAppStore = defineStore('app', {
 							const inputName = `[uploading] ${fileBaseName}`
 							let promise: Promise<number> = 这.addTask(
 								trimExt(fileBaseName),
-								[needUpload ? inputName : (typeof input === 'string' ? input : input.path)]
+								[needUpload ? inputName : (typeof input === 'string' ? input : input.path)],
+								server as any,
 							);	// 远程文件先用占位名建任务，本地文件直接用路径建任务。
 							if (needUpload) {
 								// addTask 后后端会先发 tasklistUpdate，再 resolve addTask；上传流程不依赖完整 task 内容。
 								promise.then(async (taskId) => {
+									if (typeof taskId !== 'number' || taskId < 0) return;
 									const file = await addUploadTask(server as any, input, taskId, fileBaseName, inputName);
 									server.data.uploadFiles.push(file);
 								}).catch((uploadErr) => {
@@ -421,8 +425,13 @@ export const useAppStore = defineStore('app', {
 					const firstFileBaseName = typeof supportedInputItems[0] === 'string' ? trimExt(getPathBaseName(supportedInputItems[0])) : supportedInputItems[0]?.name;
 					const taskId = await 这.addTask(
 						firstFileBaseName ? trimExt(firstFileBaseName) : `新任务 ${new Date().toISOString()}`,
-						[]
+						[],
+						server as any,
 					);
+					if (typeof taskId !== 'number' || taskId < 0) {
+						allTimerFinish();
+						return;
+					}
 					newlyAddedTaskIds.push(Promise.resolve(taskId));
 
 					const inputPaths: string[] = [];
@@ -489,11 +498,11 @@ export const useAppStore = defineStore('app', {
 		 * 娣诲姞浠诲姟
 		 * path 灏嗚嚜鍔ㄦ坊鍔犲埌 params 涓幓
 		 * @param path 杈撳叆鏂囦欢鐨勮矾寰勩€傝嫢涓鸿繙绋嬩换鍔″垯闇€瀹氫箟涓€涓崰浣嶇锛屽畬鎴愪笂浼犲悗閫氳繃 service.mergeUploaded 淇鏂囦欢鍚?		 */
-		addTask(fileName: string, paths: string[]): Promise<number> {
+		addTask(fileName: string, paths: string[], targetServer?: Server): Promise<number> {
 			const 这 = useAppStore();
-			const currentBridge = 这.currentServer?.entity;
+			const currentBridge = targetServer?.entity || 这.currentServer?.entity;
 			if (!currentBridge) {
-				return;
+				return Promise.resolve(-1);
 			}
 			const params: OutputParams = JSON.parse(JSON.stringify(这.buildKomorebiParamsForInputs(paths, { stripPerFileEdits: true }) || 这.globalParams));
 			params.input.files = paths.map((path, index) => ({
@@ -602,44 +611,71 @@ export const useAppStore = defineStore('app', {
 			targetTaskId: number | undefined,
 			patch: Partial<KomorebiVideoPreset>,
 			options?: { silent?: boolean },
-		): Promise<boolean> {
+		): Promise<{ ok: boolean; reason?: 'invalid' | 'active' | 'unsupported' | 'network'; error?: string; preset?: KomorebiVideoPreset }> {
 			const store = useAppStore();
 			const silent = !!options?.silent;
 			const targetServer = store.currentServer;
 			if (!targetServer?.data || targetTaskId === undefined || targetTaskId < 0) {
-				return false;
+				return { ok: false, reason: 'invalid', error: '未选中有效的视频任务。' };
 			}
 			const task = targetServer.data.tasks[targetTaskId];
 			const editableStatuses = new Set([TaskStatus.idle, TaskStatus.idle_queued, TaskStatus.finished, TaskStatus.error]);
-			if (!task || task.kind === 'ncm' || !editableStatuses.has(task.status)) {
-				if (!silent) {
-					Popup({ message: '当前目标任务不可编辑或正在运行中，无法写入单文件裁切/打码设置。', level: NotificationLevel.warning });
-				}
-				return false;
+			if (!task || task.kind === 'ncm') {
+				const msg = '当前目标任务不支持视频画布编辑。';
+				if (!silent) Popup({ message: msg, level: NotificationLevel.warning });
+				return { ok: false, reason: 'unsupported', error: msg };
+			}
+			if (!editableStatuses.has(task.status)) {
+				const msg = '该任务正在运行或已暂停，无法保存打码/裁切设置，请先停止任务后重新应用。';
+				if (!silent) Popup({ message: msg, level: NotificationLevel.warning });
+				return { ok: false, reason: 'active', error: msg };
 			}
 			const inputs = (task.after?.input?.files || [])
 				.map((file) => file.filePath)
 				.filter(Boolean) as string[];
+			const primaryInputPath = inputs[0] || '';
+			if (
+				task.after?.extra?.komorebiWorkflow === 'audio-convert'
+				|| (primaryInputPath && !primaryInputPath.startsWith('[') && !isKomorebiDroppablePath('video-compress', primaryInputPath))
+			) {
+				const msg = '纯音频任务不支持视频打码/裁切编辑。';
+				if (!silent) Popup({ message: msg, level: NotificationLevel.warning });
+				return { ok: false, reason: 'unsupported', error: msg };
+			}
 			const existingPreset = task.after?.extra?.komorebiWorkflow === 'video-compress'
 				? (task.after.extra.komorebiPreset as KomorebiVideoPreset | undefined)
 				: undefined;
 			const basePreset: KomorebiVideoPreset = existingPreset
 				? JSON.parse(JSON.stringify(existingPreset))
 				: { ...store.komorebi.video, cropRect: undefined, privacyBoxes: undefined };
-			const mergedPreset = normalizeKomorebiVideoPreset({
+			const normalized = normalizeKomorebiVideoPreset({
 				...basePreset,
 				...patch,
 			});
-			const built = buildKomorebiVideoParams(inputs, mergedPreset);
+			const primaryBefore = task.before?.find((inp) => inp?.streams?.some((s) => `${s.type || ''}`.toLowerCase() === 'video')) || task.before?.[0];
+			const mediaHints = getKomorebiMediaHints(primaryBefore);
+			const { preset: validatedPreset } = validateAndFixKomorebiVideoPreset(normalized, {
+				mediaHints,
+				availableEncoders: targetServer.data.ffmpegInfo?.availableHardwareEncoders || [],
+				sourceDurationSec: mediaHints.durationSec,
+			});
+			const built = buildKomorebiVideoParams(inputs, validatedPreset);
 			clearKomorebiCpuFallbackState(built);
 			clearKomorebiRemuxFallbackState(built);
 			try {
-				await targetServer.entity.setParameters([targetTaskId], [built]);
-			} catch (error) {
-				if (!silent) {
-					Popup({ message: `保存画布编辑失败：${error instanceof Error ? error.message : String(error)}`, level: NotificationLevel.error });
+				const res = await targetServer.entity.setParameters([targetTaskId], [built]);
+				if (!res.appliedIds.includes(targetTaskId)) {
+					const skip = res.skipped.find((s) => s.taskId === targetTaskId);
+					const msg = skip?.reason === 'active'
+						? '该任务已开始运行，后端未写入新打码/裁切设置，请停止任务后重新应用。'
+						: '后端未应用本次画布编辑，请确认任务仍存在且处于可编辑状态。';
+					if (!silent) Popup({ message: msg, level: NotificationLevel.warning });
+					return { ok: false, reason: skip?.reason === 'active' ? 'active' : 'invalid', error: msg };
 				}
-				return false;
+			} catch (error) {
+				const msg = `保存画布编辑失败：${error instanceof Error ? error.message : String(error)}`;
+				if (!silent) Popup({ message: msg, level: NotificationLevel.error });
+				return { ok: false, reason: 'network', error: msg };
 			}
 			const freshTask = targetServer.data.tasks[targetTaskId];
 			if (freshTask) {
@@ -650,7 +686,7 @@ export const useAppStore = defineStore('app', {
 					freshTask.dashboard_smooth.progress = 0;
 				}
 			}
-			return true;
+			return { ok: true, preset: validatedPreset };
 		},
 		async applyKomorebiNormalPreset(target: 'global' | 'selected' | 'all' = 'selected', options?: { silent?: boolean }): Promise<void> {
 			const store = useAppStore();
@@ -705,7 +741,10 @@ export const useAppStore = defineStore('app', {
 					return true;
 				});
 				if (!ids.length) {
-					if (!silent) {
+					if (silent) {
+						// 选中任务均处于运行/暂停态时，仍持久化全局默认参数供后续新任务使用
+						store.persistKomorebiGlobalDefaults();
+					} else {
 						Popup({ message: target === 'all' ? '没有可应用当前预设的空闲兼容任务（已跳过 NCM、运行中或不兼容格式任务）。' : '没有可更新的选中任务。', level: NotificationLevel.warning });
 					}
 					return;
@@ -739,8 +778,10 @@ export const useAppStore = defineStore('app', {
 					return taskParams;
 				}).filter(Boolean) as OutputParams[];
 				if (paramsList.length === ids.length) {
+					let appliedSet: Set<number>;
 					try {
-						await targetServer.entity.setParameters(ids, paramsList);
+						const res = await targetServer.entity.setParameters(ids, paramsList);
+						appliedSet = new Set(res.appliedIds);
 					} catch (error) {
 						if (!silent) {
 							Popup({ message: `应用参数失败：${error instanceof Error ? error.message : String(error)}`, level: NotificationLevel.error });
@@ -748,6 +789,7 @@ export const useAppStore = defineStore('app', {
 						return;
 					}
 					ids.forEach((id, index) => {
+						if (!appliedSet.has(id)) return;
 						const task = targetServer.data.tasks[id];
 						if (task) {
 							task.after = paramsList[index];
@@ -794,7 +836,7 @@ export const useAppStore = defineStore('app', {
 			const store = useAppStore();
 			const inputs = rawInputs
 				.map((input: any) => typeof input === 'string' ? input : input.path)
-				.map((input) => (input || '').trim())
+				.map((input) => (input || '').trim().replace(/^["']|["']$/g, ''))
 				.filter(Boolean);
 			const expanded: string[] = [];
 			const categorized = await nodeBridge.getPathsCategorized(inputs.join('\n'));
@@ -972,11 +1014,7 @@ export const useAppStore = defineStore('app', {
 			for (const taskId of taskIds) {
 				const uploadFiles = server.data.uploadFiles.filter((uploadFile) => uploadFile.taskId === taskId);
 				for (const uploadFile of uploadFiles) {
-					uploadFile.readTask?.stop();
-					uploadFile.hashTask?.stop();
-					uploadFile.uploadTask?.stop();
-					const uploadingChunks = uploadFile.chunks.filter((chunk) => chunk.status === 'uploading');
-					uploadingChunks.forEach((chunk) => chunk.abortController?.abort());
+					cancelUploadFile(uploadFile);
 				}
 				server.entity.taskDelete(taskId);
 			}
@@ -1349,22 +1387,25 @@ export const useAppStore = defineStore('app', {
 				server.entity.getProperties(),
 				server.entity.getWorkingStatus(),
 			]);
-			const text = await versionResponse.text();
-					server.data.version = text;
-					if (['3.0', '4.0', '4.1', '4.2', '4.3', '4.4', '4.5', '5.0', '5.1', '5.2'].includes(text)) {
-						// 4.3 鐗堟湰鏇存柊浜嗕换鍔＄鐞嗘柟寮?						// 5.0 鐗堟湰鏇存柊浜嗕换鍔″弬鏁版暟鎹粨鏋?						// 5.1 鐗堟湰鏇存柊浜嗕换鍔″悕
-						// 5.3 鐗堟湰鏇存柊浜?API
-						Popup({ message: `服务端版本 ${text} 与客户端版本 ${version} 不兼容，请更换服务端或客户端。`, level: NotificationLevel.warning });
-					} else if (text !== version) {
-						Popup({ message: `服务端版本 ${text} 与客户端版本 ${version} 不一致，部分操作可能异常。`, level: NotificationLevel.warning });
-					}
+			const text = versionResponse.ok ? (await versionResponse.text()).trim() : '';
+			if (text) {
+				server.data.version = text;
+				if (['3.0', '4.0', '4.1', '4.2', '4.3', '4.4', '4.5', '5.0', '5.1', '5.2'].includes(text)) {
+					Popup({ message: `服务端版本 ${text} 与客户端版本 ${version} 不兼容，请更换服务端或客户端。`, level: NotificationLevel.warning });
+				} else if (text !== version) {
+					Popup({ message: `服务端版本 ${text} 与客户端版本 ${version} 不一致，部分操作可能异常。`, level: NotificationLevel.warning });
+				}
+			}
 
 			// properties
 			server.data.os = properties.os;
 			server.data.isSandboxed = properties.isSandboxed;
 			server.data.machineId = properties.machineId;
 			server.data.functionLevel = properties.functionLevel;
-			server.data.ffmpegInfo = properties.ffmpegInfo;
+			// 避免旧 HTTP 快照覆盖已经由 WebSocket 推到的 hardwareProbed: true 结果
+			if (!(server.data.ffmpegInfo?.hardwareProbed && !properties.ffmpegInfo?.hardwareProbed)) {
+				server.data.ffmpegInfo = properties.ffmpegInfo;
+			}
 			if (server.entity.ip === 'localhost' && Number.isFinite(properties.maxThreads) && properties.maxThreads >= 1) {
 				this.serviceSettings.maxThreads = properties.maxThreads;
 			}
@@ -1412,6 +1453,10 @@ export const useAppStore = defineStore('app', {
 			const index = 这.servers.findIndex((server) => server.data.id === serverId);
 			if (index > -1) {
 				const targetServer = 这.servers[index];
+				for (const uploadFile of targetServer.data.uploadFiles || []) {
+					cancelUploadFile(uploadFile);
+				}
+				targetServer.data.uploadFiles = [];
 				clearServerRuntimeTimers(targetServer.data);
 				targetServer.entity.removeAllListeners();
 				targetServer.entity.disconnect();
@@ -1442,6 +1487,8 @@ export const useAppStore = defineStore('app', {
 				}
 			};
 			destroy();
+			// 若已有进行中的旧连接，先断开并重置状态，避免并发 connect() 静默忽略导致监听器失聪
+			entity.disconnect();
 			return new Promise((resolve, reject) => {
 				entity.on('connected', async () => {
 					server.data.name = ip === 'localhost' ? 'Local server' : ip;

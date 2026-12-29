@@ -152,7 +152,7 @@ const Comp = defineComponent((props: P) => {
 			}
 			// console.log('开始遍历');
 			const finalList: string[] = [];
-			const lines = text.value.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+			const lines = text.value.split('\n').map((line) => line.trim().replace(/^["']|["']$/g, '')).filter((line) => line !== '');
 			for (let i = 0; i < lines.length; i++) {
 				if (['lf', 'r'].includes(categorized.value.lineResults[i])) {
 					finalList.push(lines[i]);

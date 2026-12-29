@@ -237,6 +237,7 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 			}, this.connectTimeoutMs);
 
 			ws.onopen = async function (event) {
+				if (这.ws !== ws) return;
 				console.log(`serviceBridge: WebSocket 连接成功`, event);
 				这.status = ServiceBridgeStatus.Connected;
 				这.emit('connected');
@@ -244,31 +245,32 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 			};
 
 			ws.onclose = function (event) {
-				// close 事件在 error 事件后触发
-				if (这.status === ServiceBridgeStatus.Connected) {
+				if (这.ws !== ws) return;
+				const wasConnected = 这.status === ServiceBridgeStatus.Connected;
+				这.ws = null;
+				if (wasConnected) {
 					// 掉线
 					这.status = ServiceBridgeStatus.Disconnected;
 				} else {
-					// 未连接成功，由 onerror 处理过，这里不需处理
+					// 未连接成功，由 onerror 处理过或握手被远端关闭
 					if (!settled) {
 						finish(false, 'WebSocket 连接已关闭');
 					}
 				}
 				这.sessionId = undefined;
 				这.functionLevel = NaN;
-				if (这.status === ServiceBridgeStatus.Disconnected) {
+				if (wasConnected) {
 					这.emit('disconnected');
 				}
 			};
 
 			ws.onerror = function (event) {
+				if (这.ws !== ws) return;
 				finish(false, 'WebSocket 连接失败');
-				// return;
 			};
 
 			ws.onmessage = function (event) {
-				// console.log(`serviceBridge: ws://${这.ip}:${这.port}/ 服务器发来消息`, event);
-				// 这.emit('message', event);
+				if (这.ws !== ws) return;
 				这.handleWsEvents(event);
 			};
 		});
@@ -377,8 +379,18 @@ export class ServiceBridge extends (EventEmitter as new () => TypedEventEmitter<
 		return this.httpRequest<void>('PUT', `/api/v1/tasks/${id}/upload-status`, { isUploading });
 	}
 
-	public setParameters(ids: number[], params: OutputParams[]): Promise<void> {
-		return this.httpRequest<void>('PUT', `/api/v1/tasks/parameters`, { ids, params });
+	public async setParameters(
+		ids: number[],
+		params: OutputParams[],
+	): Promise<{ appliedIds: number[]; skipped: Array<{ taskId: number; reason: 'missing' | 'ncm' | 'active' }> }> {
+		const res = await this.httpRequest<any>('PUT', `/api/v1/tasks/parameters`, { ids, params });
+		if (Array.isArray(res?.appliedIds)) {
+			return {
+				appliedIds: res.appliedIds,
+				skipped: Array.isArray(res.skipped) ? res.skipped : [],
+			};
+		}
+		return { appliedIds: [...ids], skipped: [] };
 	}
 
 	public trailLimit_stopTranscoding(id: number, reason: 'media' | 'working', byFrontend?: boolean): Promise<void> {

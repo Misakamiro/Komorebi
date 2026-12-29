@@ -30,6 +30,7 @@ export interface UploadFile {
 	blob?: File;	// 拖入文件输入
 	size?: number;	// B
 	status: 'waiting' | 'reading' | 'hashing' | 'uploading' | 'paused' | 'finished' | 'error';
+	cancelled?: boolean;
 	readTask?: SingleTaskScheduler;		// 用于暂停
 	hashTask?: SingleTaskScheduler;
 	uploadTask?: SingleTaskScheduler;
