@@ -153,7 +153,11 @@ export const isKomorebiAmfInitializationMessage = (message: string) => (
 	|| /AMFQueryVersion failed/i.test(message)
 	|| /Failed to create\s+hardware device context\s*\(AMF\)/i.test(message)
 	|| /AMF failed to initiali[sz]e/i.test(message)
-	|| /\[(?:h264|hevc|av1)_amf\b[^\n]*(?:not supported|failed|error)/i.test(message)
+	|| /encoder->Init\([^\n]*failed/i.test(message)
+	|| /\bAMF_(?:NOT_SUPPORTED|INVALID_ARG|FAIL|UNEXPECTED|ACCESS_DENIED|NOT_INITIALIZED)\b/i.test(message)
+	|| /qvbr(?:_quality_level)?[^\n]*(?:not supported|failed|error|invalid)/i.test(message)
+	|| /\[(?:h264|hevc|av1)_amf\b[^\n]*(?:not supported|failed|error|invalid|cannot|unable|init)/i.test(message)
+	|| /Error\s+(?:initializing|opening)[^\n]*_(?:amf)\b/i.test(message)
 );
 
 export const isKomorebiNvencInitializationMessage = (message: string) => (
@@ -182,6 +186,37 @@ export const isKomorebiNvencBFrameFailureMessage = (message: string) => (
 	/B frames[^\n]*not supported/i.test(message)
 	|| /InitializeEncoder failed: invalid param/i.test(message)
 );
+
+export const getKomorebiArgsRateControlMode = (args: string[] = []): string | undefined => {
+	const rcIdx = args.indexOf('-rc');
+	return rcIdx >= 0 && rcIdx + 1 < args.length ? args[rcIdx + 1]?.toLowerCase() : undefined;
+};
+
+export const isKomorebiAmfRateControlFailure = (
+	messages: Array<string | Pick<FFmpegMessage, 'message' | 'translatedMessage'>>,
+	args: string[] = [],
+	stopping = false,
+): boolean => {
+	if (stopping) {
+		return false;
+	}
+	const usesAmf = args.some((arg) => /_(?:amf)$/i.test(arg));
+	const rc = getKomorebiArgsRateControlMode(args);
+	if (!usesAmf || (rc !== 'qvbr' && rc !== 'cqp')) {
+		return false;
+	}
+	const text = messages.map(getKomorebiMessageText).join('\n');
+	if (!text || komorebiCpuFallbackBlockers.some((pattern) => pattern.test(text))) {
+		return false;
+	}
+	return (
+		isKomorebiAmfInitializationMessage(text)
+		|| /Error while opening encoder/i.test(text)
+		|| /Could not open encoder/i.test(text)
+		|| /Task finished with error code:\s*-22/i.test(text)
+		|| /Invalid argument/i.test(text)
+	);
+};
 
 export const isKomorebiHwDecodeFailureMessage = (
 	messages: Array<string | Pick<FFmpegMessage, 'message' | 'translatedMessage'>>,
@@ -245,7 +280,11 @@ export const shouldKomorebiCpuFallback = (
 	const usesNvenc = args.some((arg) => /_(?:nvenc)$/i.test(arg));
 	const usesQsv = args.some((arg) => /_(?:qsv)$/i.test(arg));
 	if (usesAmf) {
-		return isKomorebiAmfInitializationMessage(text);
+		return (
+			isKomorebiAmfInitializationMessage(text)
+			|| /Error while opening encoder/i.test(text)
+			|| /Could not open encoder/i.test(text)
+		);
 	}
 	if (usesNvenc) {
 		return isKomorebiNvencInitializationMessage(text);

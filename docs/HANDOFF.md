@@ -1,22 +1,30 @@
 # Komorebi 项目交接文档（Handoff）
 
-> 更新时间：2026-12-29  
+> 更新时间：2026-12-31  
 > 工作目录：`e:\视频转换器`  
-> 当前版本：`package.json` = `5.43.5`（`buildNumber = 30`）  
+> 当前版本：`package.json` = `5.43.6`（`buildNumber = 31`）  
 > 分支：`main`  
-> 当前状态：**已完成 `v5.43.5` 全仓深度取证审计修复（合并 26 项全仓取证缺陷 + Bot 复审 6 项新增边界缺陷，共计 32 项：4 P0、20 P1、8 P2），`tsc --noEmit` 0 错误，全部 25 个自动化与实机 FFmpeg 测试套件 100% 通过，`release/Komorebi_5.43.5.exe`、`release/Komorebi_5.43.5_win-x64_portable.zip` 与 `release/update.json` 已重新生成。**
+> 当前状态：**已完成 `v5.43.6` AMD AMF 码控级联回退修复（`QVBR → 同卡 CQP → 同卡自适应 VBR → 其他 GPU / CPU` + 按编码器隔离的会话级记忆 + 5 秒试压适配 + Adrenalin 驱动回归报错识别），`tsc --noEmit` 0 错误，全部 26 个自动化与实机 FFmpeg 测试套件 100% 通过，`release/Komorebi_5.43.6.exe`、`release/Komorebi_5.43.6_win-x64_portable.zip` 与 `release/update.json` 已重新生成。**
 
 ---
 
-## 1. 当前版本（`5.43.5`）核心验收基线
+## 1. 当前版本（`5.43.6`）核心验收基线
 
 - **最新验收产物**：
-  - `release/Komorebi_5.43.5.exe`（Windows x64 标准安装程序）
-  - `release/Komorebi_5.43.5_win-x64_portable.zip`（免安装便携包）
+  - `release/Komorebi_5.43.6.exe`（Windows x64 标准安装程序）
+  - `release/Komorebi_5.43.6_win-x64_portable.zip`（免安装便携包）
   - `release/win-unpacked/Komorebi.exe`（解包直跑目录）
   - `release/update.json`（零 GitHub REST API 限流的静态更新清单，随 Release 附件一并上传）
 
-### 本轮（`5.43.5`）全仓取证审计修复摘要（32 项）
+### 本轮（`5.43.6`）修复摘要
+- **AMD AMF QVBR 驱动回归同卡自动回退（`src/common/komorebiPresets.ts`、`src/backend/FFmpegInvoke.ts`、`src/backend/FFBoxService.ts`）**：
+  - 针对部分 AMD Adrenalin 驱动（如 `32.0.32031.5009`）在 `hevc_amf` / `av1_amf` QVBR 模式下必然初始化失败的问题，建立同卡级联回退链 **`QVBR → CQP → 自适应 VBR (vbr_peak) → 其他 GPU / CPU`**，最大限度保留 AMD GPU 硬件加速。
+  - `CQP` 回退按目标编码器映射量化参数（H.264/HEVC 为 `qp_i = qp - 2, qp_p = qp`，AV1 映射至 `0–255`）；次级 `VBR` 回退通过 `computeAdaptiveAmfVbrKbps` 按目标分辨率、帧率、场景与源片码率上限自动计算 `vbr_peak` 码率。
+  - `FFBoxService` 新增按编码器隔离的会话级记忆 `amfFallbackModeByEncoder`（`hevc_amf` 降级不影响 `h264_amf`），同会话后续任务、远程任务及 5 秒试压对比（`runPreviewEncode`）直接生效；新增回归测试 `scripts/test-komorebi-amf-fallback.mjs`。
+
+---
+
+## 2. 历代版本（`5.43.5`）全仓取证审计修复摘要（33 项，含专业工作台常驻输出栏）
 1. **进程信号、暂停防冻结与状态机回执（`FFmpegInvoke.ts`、`NcmDumpInvoke.ts`、`FFBoxService.ts`、`uiBridge.ts`）**：
    - 修复被信号强杀（`code === null`）的 FFmpeg/ncmdump 被 `code ?? 0` 误判为退出码 `0`（成功）的 P0 漏洞；在 `pause()` 增加 `pauseInFlight` 防重入锁，杜绝 Windows 连续双击暂停导致 `NtSuspendProcess` 引用计数为 2 永久冻结进程。
    - 引入单调 `taskRunTokens` 并在 `taskReset`/`taskDelete`/`taskPause` 立即撤销 `taskRunTokens` 与 `activeNcmRunTokens`，彻底消除重置/重启竞态重复写同输出文件与已重置 NCM 仍删源文件的隐患；`initSettings()` 补齐 `await initFFmpeg()`。

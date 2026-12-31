@@ -439,10 +439,13 @@ export interface KomorebiMediaHints {
 	demuxer?: string;
 }
 
+export type KomorebiAmfRateControlFallback = 'cqp' | 'vbr';
+
 export interface KomorebiFFmpegBuildOptions {
 	excludeEncoders?: string[];
 	disableHwDecode?: boolean;
 	disableNvencBFrames?: boolean;
+	amfRateControlFallback?: KomorebiAmfRateControlFallback;
 	twoPassStage?: {
 		pass: 1 | 2;
 		logFilePrefix: string;
@@ -1487,6 +1490,7 @@ export const clearKomorebiCpuFallbackState = (params: Pick<OutputParams, 'extra'
 	delete params.extra.komorebiCpuFallbackTried;
 	delete params.extra.komorebiHwDecodeFallbackTried;
 	delete params.extra.komorebiDisableNvencBFrames;
+	delete params.extra.komorebiAmfRateControlFallback;
 	delete params.extra.komorebiExcludedEncoders;
 	delete params.extra.komorebiActiveEncoder;
 };
@@ -2042,6 +2046,32 @@ const resolveEffectiveKeyint = (preset: KomorebiVideoPreset): number | undefined
 	return undefined;
 };
 
+export const computeAdaptiveAmfVbrKbps = (
+	preset: KomorebiVideoPreset,
+	encoder: string,
+	crfValue: number,
+	mediaHints?: KomorebiMediaHints,
+): number => {
+	const srcW = mediaHints?.videoWidth && mediaHints.videoWidth > 0 ? mediaHints.videoWidth : 1920;
+	const srcH = mediaHints?.videoHeight && mediaHints.videoHeight > 0 ? mediaHints.videoHeight : 1080;
+	const outDim = getKomorebiOutputDimensions(srcW, srcH, preset, 'video');
+	const outPixels = Math.max(16 * 16, outDim.width * outDim.height);
+	const pixelRatio = outPixels / (1920 * 1080);
+	const rawFps = getKomorebiEffectiveFrameRate(preset.frameRate, mediaHints?.videoFps) || mediaHints?.videoFps || 30;
+	const fps = Math.max(10, Math.min(240, Number(rawFps) || 30));
+	const fpsRatio = Math.pow(fps / 30, 0.7);
+	const codecFactor = encoder === 'av1_amf' ? 0.65 : encoder === 'hevc_amf' ? 0.75 : 1.0;
+	const sceneFactor = getKomorebiVideoSceneDefinition(preset.scene).bitrateFactor || 1.0;
+	const crfDelta = 23 - (Number.isFinite(crfValue) ? crfValue : 23);
+	const crfFactor = Math.max(0.32, Math.min(2.5, Math.pow(2, crfDelta / 7)));
+	let kbps = 4200 * Math.pow(pixelRatio, 0.85) * fpsRatio * codecFactor * sceneFactor * crfFactor;
+	if (Number.isFinite(mediaHints?.videoBitrate) && mediaHints!.videoBitrate! > 0) {
+		const sourceCap = Math.max(350, mediaHints!.videoBitrate! * 1.15);
+		kbps = Math.min(kbps, sourceCap);
+	}
+	return Math.max(350, Math.min(60000, Math.round(kbps)));
+};
+
 const appendVideoEncoderArgs = (
 	args: string[],
 	preset: KomorebiVideoPreset,
@@ -2051,6 +2081,8 @@ const appendVideoEncoderArgs = (
 		encoderOverride?: string;
 		zeroCopyFormat?: 'cuda' | 'qsv' | 'd3d11';
 		disableNvencBFrames?: boolean;
+		amfRateControlFallback?: KomorebiAmfRateControlFallback;
+		mediaHints?: KomorebiMediaHints;
 		vbrKbpsOverride?: number;
 		twoPassStage?: { pass: 1 | 2; logFilePrefix: string };
 	},
@@ -2225,6 +2257,7 @@ const appendVideoEncoderArgs = (
 			args.push('-look_ahead', '1');
 		}
 	} else if (encoder.endsWith('_amf')) {
+		const amfFallback = options?.amfRateControlFallback;
 		if (useCqp) {
 			const amfQp = encoder === 'av1_amf'
 				? String(Math.max(0, Math.min(255, Math.round(Number(cqpVal) * 4))))
@@ -2237,6 +2270,29 @@ const appendVideoEncoderArgs = (
 				'-rc', useCbr ? 'cbr' : 'vbr_peak',
 				'-b:v', `${vbrKbps}k`,
 				'-maxrate', `${maxrateKbps}k`,
+				'-quality', amfQuality,
+				'-async_depth', speed === 'low' ? '8' : '16',
+			);
+		} else if (amfFallback === 'cqp') {
+			const baseQp = Math.max(1, Math.min(51, Math.round(Number(crf) || 23)));
+			const amfQpP = encoder === 'av1_amf'
+				? String(Math.max(0, Math.min(255, Math.round(baseQp * 4))))
+				: String(baseQp);
+			const amfQpI = encoder === 'av1_amf'
+				? String(Math.max(0, Math.min(255, Math.round(baseQp * 4) - 8)))
+				: String(Math.max(1, baseQp - 2));
+			args.push('-c:v', encoder, '-usage', 'transcoding', '-rc', 'cqp', '-qp_i', amfQpI, '-qp_p', amfQpP, '-quality', amfQuality);
+		} else if (amfFallback === 'vbr') {
+			const adaptiveKbps = computeAdaptiveAmfVbrKbps(preset, encoder, Number(crf), options?.mediaHints);
+			const adaptiveMaxrate = pc?.maxrateKbps && pc.maxrateKbps >= adaptiveKbps
+				? Math.round(pc.maxrateKbps)
+				: Math.round(adaptiveKbps * 1.5);
+			args.push(
+				'-c:v', encoder,
+				'-usage', 'transcoding',
+				'-rc', 'vbr_peak',
+				'-b:v', `${adaptiveKbps}k`,
+				'-maxrate', `${adaptiveMaxrate}k`,
 				'-quality', amfQuality,
 				'-async_depth', speed === 'low' ? '8' : '16',
 			);
@@ -2910,6 +2966,7 @@ export function buildKomorebiFFmpegArgs(
 	const excludeEncoders = buildOptions?.excludeEncoders ?? (Array.isArray(outputParams.extra?.komorebiExcludedEncoders) ? outputParams.extra.komorebiExcludedEncoders : []);
 	const disableHwDecode = buildOptions?.disableHwDecode ?? !!outputParams.extra?.komorebiHwDecodeFallbackTried;
 	const disableNvencBFrames = buildOptions?.disableNvencBFrames ?? !!outputParams.extra?.komorebiDisableNvencBFrames;
+	const amfRateControlFallback = buildOptions?.amfRateControlFallback ?? (outputParams.extra?.komorebiAmfRateControlFallback as KomorebiAmfRateControlFallback | undefined);
 
 	if (workflow === 'video-compress') {
 		const preset = outputParams.extra.komorebiPreset as KomorebiVideoPreset | undefined;
@@ -3110,6 +3167,8 @@ export function buildKomorebiFFmpegArgs(
 			encoderOverride: resolvedEncoder,
 			zeroCopyFormat,
 			disableNvencBFrames,
+			amfRateControlFallback,
+			mediaHints,
 			vbrKbpsOverride: targetSizeVbrKbps,
 			twoPassStage: buildOptions?.twoPassStage,
 		});
@@ -3372,6 +3431,8 @@ export function buildKomorebiFFmpegArgs(
 				encoderOverride: remuxResolvedEncoder,
 				zeroCopyFormat: remuxZeroCopy,
 				disableNvencBFrames,
+				amfRateControlFallback,
+				mediaHints,
 			});
 			if (isAmv) {
 				appendKomorebiAmvAudioArgs(args, actualPreset.frameRate);

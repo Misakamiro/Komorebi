@@ -30,6 +30,7 @@ import {
 	komorebiHardwareEncoderCandidates,
 	KomorebiEncodeSpeed,
 	KomorebiVideoCodec,
+	type KomorebiAmfRateControlFallback,
 	type KomorebiColorConfig,
 	type KomorebiVideoPreset,
 	resolveKomorebiVideoEncoder,
@@ -49,7 +50,7 @@ import localConfig from '@common/localConfig';
 import { parseFFmpegCodecsToCodecsList, parseFFmpegMuDeMuxersToList } from '@common/params/parser';
 import { getInitialServiceTask, TypedEventEmitter, replaceOutputParams, randomString, getOutputDuration, parseTimeString, getOutputFileTime } from '@common/utils';
 import { getMachineId, log } from './utils';
-import { FFmpeg, isKomorebiHwDecodeFailureMessage, isKomorebiNvencBFrameFailureMessage, shouldKomorebiCpuFallback } from './FFmpegInvoke';
+import { FFmpeg, getKomorebiArgsRateControlMode, isKomorebiAmfInitializationMessage, isKomorebiAmfRateControlFailure, isKomorebiHwDecodeFailureMessage, isKomorebiNvencBFrameFailureMessage, shouldKomorebiCpuFallback } from './FFmpegInvoke';
 import { NcmDump } from './NcmDumpInvoke';
 import { webhookManager } from './utils/webhookManager';
 import { resolveSafeUploadPath } from './uiBridge';
@@ -106,6 +107,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 	private ffmpegScanToken = 0;
 	private ffmpegInitRetryCount = 0;
 	private availableHardwareEncoders: string[] = [];
+	private amfFallbackModeByEncoder: Map<string, KomorebiAmfRateControlFallback> = new Map();
 	private hardwareProbePromise: Promise<void> | null = null;
 	private lastAutoHardwareReprobeAt = 0;
 	private readyPromise: Promise<void> = Promise.resolve();
@@ -208,6 +210,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 	}
 
 	private probeHardwareEncoders(scanToken: number): Promise<void> {
+		this.amfFallbackModeByEncoder.clear();
 		const probingPath = this.ffmpegPath;
 		const isCurrent = () => scanToken === this.ffmpegScanToken && probingPath === this.ffmpegPath;
 		const compiledSet = new Set(this.getCompiledVideoEncoderNames());
@@ -737,8 +740,42 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			const afterPng = path.join(tmpDir, 'after.jpg');
 
 			const params = buildKomorebiVideoParams([resolved], validatedPreset);
-			let args = buildKomorebiFFmpegArgs(params, outClip, encoderNames, false, hints);
+			const previewEncoder = resolveKomorebiVideoEncoder(
+				validatedPreset.codec,
+				encoderNames,
+				false,
+				validatedPreset.hardwareEncoder || 'auto',
+			);
+			const sessionAmfFallback = previewEncoder.endsWith('_amf')
+				? this.amfFallbackModeByEncoder.get(previewEncoder)
+				: undefined;
+			let args = buildKomorebiFFmpegArgs(
+				params,
+				outClip,
+				encoderNames,
+				false,
+				hints,
+				undefined,
+				sessionAmfFallback ? { amfRateControlFallback: sessionAmfFallback } : undefined,
+			);
 			let enc = await this.runFfmpegCapture(args, 45000);
+			if (enc.code !== 0 && previewEncoder.endsWith('_amf')) {
+				const usedRc = getKomorebiArgsRateControlMode(args || []);
+				if (usedRc === 'qvbr') {
+					args = buildKomorebiFFmpegArgs(params, outClip, encoderNames, false, hints, undefined, { amfRateControlFallback: 'cqp' });
+					enc = await this.runFfmpegCapture(args, 45000);
+					if (enc.code === 0) {
+						this.amfFallbackModeByEncoder.set(previewEncoder, 'cqp');
+					}
+				}
+				if (enc.code !== 0 && (usedRc === 'qvbr' || usedRc === 'cqp') && validatedPreset.rateControlMode !== 'cqp') {
+					args = buildKomorebiFFmpegArgs(params, outClip, encoderNames, false, hints, undefined, { amfRateControlFallback: 'vbr' });
+					enc = await this.runFfmpegCapture(args, 45000);
+					if (enc.code === 0) {
+						this.amfFallbackModeByEncoder.set(previewEncoder, 'vbr');
+					}
+				}
+			}
 			if (enc.code !== 0) {
 				// Retry safely with CPU fallback for preview stability
 				args = buildKomorebiFFmpegArgs(params, outClip, [], true, hints);
@@ -1313,11 +1350,42 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 		};
 	}
 
+	private resolveSessionAmfFallback(taskAfter: OutputParams, forceCpu: boolean): KomorebiAmfRateControlFallback | undefined {
+		const explicit = taskAfter.extra?.komorebiAmfRateControlFallback as KomorebiAmfRateControlFallback | undefined;
+		if (explicit) {
+			return explicit;
+		}
+		if (forceCpu) {
+			return undefined;
+		}
+		const workflow = taskAfter.extra?.komorebiWorkflow;
+		let codec: KomorebiVideoCodec | undefined;
+		let requestedVendor: 'auto' | 'nvidia' | 'intel' | 'amd' | 'cpu' = 'auto';
+		if (workflow === 'video-compress') {
+			const preset = taskAfter.extra?.komorebiPreset;
+			codec = preset?.codec;
+			requestedVendor = preset?.hardwareEncoder || 'auto';
+		} else if (workflow === 'remux') {
+			const container = taskAfter.extra?.komorebiPreset?.container;
+			codec = container === 'webm' ? 'av1' : 'h264';
+		}
+		if (!codec) {
+			return undefined;
+		}
+		const excluded = Array.isArray(taskAfter.extra?.komorebiExcludedEncoders) ? taskAfter.extra.komorebiExcludedEncoders : [];
+		const resolved = resolveKomorebiVideoEncoder(codec, this.getAvailableEncoderNames(), false, requestedVendor, excluded);
+		return resolved.endsWith('_amf') ? this.amfFallbackModeByEncoder.get(resolved) : undefined;
+	}
+
 	private buildTaskFFmpegArgs(task: ServiceTask, forceCpu = false, twoPassStage?: { pass: 1 | 2; logFilePrefix: string }): string[] {
 		const outputFile = task.outputFiles?.[0];
 		if (outputFile && task.after.extra?.komorebiWorkflow) {
 			const mediaHints = getKomorebiMediaHints(this.getPrimaryInputInfo(task));
 			this.sanitizeKomorebiTaskPreset(task, mediaHints);
+			const amfRateControlFallback = this.resolveSessionAmfFallback(task.after, forceCpu);
+			const buildOpts = (twoPassStage || amfRateControlFallback)
+				? { ...(twoPassStage ? { twoPassStage } : {}), ...(amfRateControlFallback ? { amfRateControlFallback } : {}) }
+				: undefined;
 			const args = buildKomorebiFFmpegArgs(
 				task.after,
 				outputFile,
@@ -1325,7 +1393,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				forceCpu,
 				mediaHints,
 				undefined,
-				twoPassStage ? { twoPassStage } : undefined,
+				buildOpts,
 			);
 			if (args) {
 				return this.applyKomorebiThreadLimit(args, task);
@@ -1392,6 +1460,10 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 			const mediaHints = getKomorebiMediaHints(this.getPrimaryInputInfo(task));
 			const proxyTask = { ...task, after: safeAfter };
 			this.sanitizeKomorebiTaskPreset(proxyTask, mediaHints);
+			const amfRateControlFallback = this.resolveSessionAmfFallback(safeAfter, forceCpu);
+			const buildOpts = (twoPassStage || amfRateControlFallback)
+				? { ...(twoPassStage ? { twoPassStage } : {}), ...(amfRateControlFallback ? { amfRateControlFallback } : {}) }
+				: undefined;
 			const args = buildKomorebiFFmpegArgs(
 				safeAfter,
 				outputFile,
@@ -1399,7 +1471,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 				forceCpu,
 				mediaHints,
 				`${os.tmpdir()}/FFBoxUploadCache`,
-				twoPassStage ? { twoPassStage } : undefined,
+				buildOpts,
 			);
 			if (args) {
 				return this.applyKomorebiThreadLimit(args, task);
@@ -2801,6 +2873,24 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 							this.scheduleFallbackRetry(id, task);
 							return;
 						}
+						// 阶段 0：AMD AMF 在 QVBR 模式下明确报编码器初始化失败（如 Adrenalin 驱动回归）-> 优先保留同卡与零拷贝，先切 CQP
+						const usedAmfRc = getKomorebiArgsRateControlMode(task.paraArray || []);
+						if (
+							task.after.extra?.komorebiCpuFallback &&
+							usedVideoEncoder?.endsWith('_amf') &&
+							usedAmfRc === 'qvbr' &&
+							task.after.extra?.komorebiAmfRateControlFallback !== 'cqp' &&
+							task.after.extra?.komorebiAmfRateControlFallback !== 'vbr' &&
+							!isStopping &&
+							isKomorebiAmfInitializationMessage(combinedMsgText)
+						) {
+							this.amfFallbackModeByEncoder.set(usedVideoEncoder, 'cqp');
+							task.after.extra.komorebiAmfRateControlFallback = 'cqp';
+							this.setCmdText(id, `\n${usedVideoEncoder} failed to initialize in QVBR mode; retrying on AMD GPU with CQP mode.\n`);
+							this.setNotification(id, `任务「${task.taskName}」AMD 硬件编码（${usedVideoEncoder}）QVBR 模式初始化失败，正在自动切换同卡 CQP 模式重试。`, NotificationLevel.warning);
+							this.scheduleFallbackRetry(id, task);
+							return;
+						}
 						// 阶段 1：零拷贝硬解管线失败 -> 先降级为自动/软件解码 + 同一 GPU 编码器（不放弃 GPU）
 						if (
 							task.after.extra?.komorebiCpuFallback &&
@@ -2812,7 +2902,7 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 							this.scheduleFallbackRetry(id, task);
 							return;
 						}
-						// 阶段 2：旧 N 卡（如 GTX 10 系）HEVC NVENC 不支持 B 帧 -> 去掉 -bf 继续用 NVENC
+						// 阶段 2a：旧 N 卡（如 GTX 10 系）HEVC NVENC 不支持 B 帧 -> 去掉 -bf 继续用 NVENC
 						if (
 							task.after.extra?.komorebiCpuFallback &&
 							usedVideoEncoder?.endsWith('_nvenc') &&
@@ -2824,6 +2914,37 @@ export class FFBoxService extends (EventEmitter as new () => TypedEventEmitter<F
 							task.after.extra.komorebiDisableNvencBFrames = true;
 							this.scheduleFallbackRetry(id, task);
 							return;
+						}
+						// 阶段 2b：AMD AMF 码控级联回退（QVBR -> CQP -> 自适应 VBR），最大限度保住 AMD GPU 硬件编码
+						if (
+							task.after.extra?.komorebiCpuFallback &&
+							usedVideoEncoder?.endsWith('_amf') &&
+							isKomorebiAmfRateControlFailure(newFFmpeg.messages, task.paraArray || [], isStopping)
+						) {
+							if (
+								usedAmfRc === 'qvbr' &&
+								task.after.extra?.komorebiAmfRateControlFallback !== 'cqp' &&
+								task.after.extra?.komorebiAmfRateControlFallback !== 'vbr'
+							) {
+								this.amfFallbackModeByEncoder.set(usedVideoEncoder, 'cqp');
+								task.after.extra.komorebiAmfRateControlFallback = 'cqp';
+								this.setCmdText(id, `\n${usedVideoEncoder} failed in QVBR mode; retrying on AMD GPU with CQP mode.\n`);
+								this.setNotification(id, `任务「${task.taskName}」AMD 硬件编码（${usedVideoEncoder}）QVBR 模式初始化失败，正在自动切换同卡 CQP 模式重试。`, NotificationLevel.warning);
+								this.scheduleFallbackRetry(id, task);
+								return;
+							}
+							if (
+								usedAmfRc === 'cqp' &&
+								task.after.extra?.komorebiAmfRateControlFallback !== 'vbr' &&
+								task.after.extra?.komorebiPreset?.rateControlMode !== 'cqp'
+							) {
+								this.amfFallbackModeByEncoder.set(usedVideoEncoder, 'vbr');
+								task.after.extra.komorebiAmfRateControlFallback = 'vbr';
+								this.setCmdText(id, `\n${usedVideoEncoder} failed in CQP mode; retrying on AMD GPU with adaptive VBR mode.\n`);
+								this.setNotification(id, `任务「${task.taskName}」AMD 硬件编码（${usedVideoEncoder}）CQP 模式初始化失败，正在自动切换同卡 VBR 模式重试。`, NotificationLevel.warning);
+								this.scheduleFallbackRetry(id, task);
+								return;
+							}
 						}
 						// 阶段 3：当前硬件编码器确实初始化失败 -> auto 模式下优先尝试下一个 GPU 厂商，无可用 GPU 再回退 CPU
 						const currentVcodec = task.after.outputs?.[0]?.video?.vcodec;
